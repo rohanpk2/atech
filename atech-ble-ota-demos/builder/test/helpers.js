@@ -75,4 +75,24 @@ function fakeWorkspace(compileResults) {
   };
 }
 
-module.exports = {tempConfig, syntheticFirmware, GOOD_CODE, BAD_PIN_CODE, fakeProvider, fakeWorkspace};
+// A two-role project contract and one conformant application per role, for the project tests.
+const PROJECT_CONTRACT = {
+  keys: [
+    {key: 'demo.power', type: 'bool', description: 'the shared light', writers: ['left', 'right'], readers: ['left', 'right']},
+    {key: 'count.total', type: 'int', writers: ['left'], readers: ['right']},
+  ],
+  events: [{name: 'button.pressed', from: ['left'], to: ['right']}],
+};
+const LEFT_ROLE_CODE = `#include <AtechApp.h>
+static void onEvent(const atech::sync::Event &event) { if (strcmp(event.name, "button.pressed") == 0) {} }
+void appSetup() { atech::sync::onEvent(onEvent); }
+void appLoop() { atech::sync::setBool("demo.power", true); atech::sync::setInt("count.total", 1); atech::sync::emit("button.pressed"); atech::sync::wait(100); }
+`;
+const RIGHT_ROLE_CODE = `#include <AtechApp.h>
+static void onChange(const atech::sync::StateChange &c) { if (strcmp(c.key, "demo.power") == 0) {} }
+static void onEvent(const atech::sync::Event &event) { if (strcmp(event.name, "button.pressed") == 0) {} }
+void appSetup() { atech::sync::onChange(onChange); atech::sync::onEvent(onEvent); }
+void appLoop() { bool on = atech::sync::getBool("demo.power", false); int n = atech::sync::getInt("count.total", 0); (void)on; (void)n; atech::sync::wait(100); }
+`;
+
+module.exports = {tempConfig, syntheticFirmware, GOOD_CODE, BAD_PIN_CODE, fakeProvider, fakeWorkspace, PROJECT_CONTRACT, LEFT_ROLE_CODE, RIGHT_ROLE_CODE};

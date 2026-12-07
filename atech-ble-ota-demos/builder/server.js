@@ -11,6 +11,7 @@ const crypto = require('node:crypto');
 const {loadConfig, loadDotEnv} = require('./lib/config');
 const gpio = require('./lib/gpio-policy');
 const {JobStore} = require('./lib/jobs');
+const {ProjectStore} = require('./lib/projects');
 const {DeviceRegistry} = require('./lib/devices');
 const {DeploymentStore} = require('./lib/lan-ota');
 const {CloudDeviceService} = require('./lib/cloud-devices');
@@ -126,7 +127,7 @@ function deploymentFinished(deployment) {
 }
 
 function createServer({config, jobs, devices = null, deployments = null, cloud = null, cloudDeployments = null, installer = installerModule,
-                       pioVersion = null, simulated = [], signer = null, log = () => {}}) {
+                       projects = null, pioVersion = null, simulated = [], signer = null, log = () => {}}) {
   const handlers = [];
   // One firmware signing key per backend; its public half is baked into every image this backend builds.
   signer = signer || createSigner({file: config.signingKeyFile});
@@ -138,11 +139,21 @@ function createServer({config, jobs, devices = null, deployments = null, cloud =
   deployments = deployments || new DeploymentStore({config, jobs, devices, signer});
   cloud = cloud || new CloudDeviceService({config, devices, log});
   cloudDeployments = cloudDeployments || new CloudDeploymentStore({config, jobs, devices, cloud, signer, log});
+  // Multi-board projects: roles, contracts, assignments and per-role builds (lib/projects.js).
+  projects = projects || new ProjectStore({config, jobs, devices});
   const deviceHandler = createDeviceHandler({cloud, cloudDeployments, signer});
   let lastRefreshAt = 0;
   let refreshPromise = null;
   const forbidden = res => sendJson(res, 403, {error: 'This board belongs to another dashboard user'});
   const forbiddenBuild = res => sendJson(res, 403, {error: 'This build belongs to another dashboard user'});
+  const forbiddenProject = res => sendJson(res, 403, {error: 'This project belongs to another dashboard user'});
+  // The project for a route, or null after answering 404 / 403.
+  const projectFor = (req, res, id) => {
+    const project = projects.get(id);
+    if (!project) { sendJson(res, 404, {error: 'Unknown project'}); return null; }
+    if (!projects.canAccess(id, principalOf(req, config))) { forbiddenProject(res); return null; }
+    return project;
+  };
   const sendCloudError = (res, error) => sendJson(res, Number(error.status) || 500, {error: redactSecrets(error.message), code: error.code || 'error'});
   // A deployment from either store, checked against the caller's principal for cloud jobs.
   const findDeployment = (id, principal) => {
@@ -374,6 +385,46 @@ function createServer({config, jobs, devices = null, deployments = null, cloud =
       if (current && found.store === 'cloud') send('deployment', current); else res.write(': ping\n\n');
     }, 15000);
     req.on('close', () => { clearInterval(keepAlive); unsubscribe(); });
+  });
+
+  // Multi-board projects. A revision builds one job per role (the role's artifact is that job).
+  route('GET', /^\/api\/projects$/, async (req, res) => {
+    sendJson(res, 200, projects.list(principalOf(req, config)));
+  });
+
+  route('POST', /^\/api\/projects$/, async (req, res) => {
+    const body = await readJson(req);
+    try {
+      sendJson(res, 201, projects.create({name: body.name, roles: body.roles, contract: body.contract ?? null, ownerId: principalOf(req, config)}));
+    } catch (error) { sendJson(res, 400, {error: error.message}); }
+  });
+
+  route('GET', /^\/api\/projects\/([0-9a-f]+)$/, async (req, res, [id]) => {
+    const project = projectFor(req, res, id);
+    if (project) sendJson(res, 200, project);
+  });
+
+  route('POST', /^\/api\/projects\/([0-9a-f]+)\/assign$/, async (req, res, [id]) => {
+    const body = await readJson(req);
+    if (!projectFor(req, res, id)) return;
+    try { sendJson(res, 200, projects.assign(id, String(body.role ?? ''), body.deviceId ?? null)); }
+    catch (error) { sendJson(res, 400, {error: error.message}); }
+  });
+
+  route('POST', /^\/api\/projects\/([0-9a-f]+)\/revisions$/, async (req, res, [id]) => {
+    const body = await readJson(req);
+    if (!projectFor(req, res, id)) return;
+    try {
+      const revision = projects.addRevision(id, {prompt: body.prompt, roles: body.roles, contract: body.contract ?? null});
+      const {rev, builds} = projects.buildRevision(id, revision.rev);
+      sendJson(res, 202, {rev, builds});
+    } catch (error) { sendJson(res, 400, {error: error.message}); }
+  });
+
+  route('GET', /^\/api\/projects\/([0-9a-f]+)\/revisions\/(\d+)$/, async (req, res, [id, rev]) => {
+    if (!projectFor(req, res, id)) return;
+    try { sendJson(res, 200, projects.revision(id, Number(rev))); }
+    catch (error) { sendJson(res, 404, {error: error.message}); }
   });
 
   route('GET', /^\/api\/demos\/(\d)$/, async (req, res, [demo]) => {
