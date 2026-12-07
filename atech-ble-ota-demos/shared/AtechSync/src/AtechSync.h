@@ -1,17 +1,18 @@
-// AtechSync.h: board-to-board state synchronization over ESP-NOW, shared by both Atech demos.
-// The portable engine (SyncEngine.h) decides what to send and what to apply; this class is the
-// ESP32 side: ESP-NOW peers and channel policy, AES-128-GCM sealing of every frame with the
-// pairing key, NVS persistence of the peer table and the state table, FreeRTOS queues between
-// the Wi-Fi task, the main loop and the application task, a read/notify GATT status service, a
-// serial console ("sync ..."), and one command entry point used by the Bluetooth setup session,
-// the LAN service and the cloud agent. Part of the protected core; generated code sees only
-// AtechSyncApp.h. The wire limits and timings are mirrored by builder/lib/fake-sync.js.
+// AtechSync.h: board-to-board state synchronization, shared by both Atech demos. The portable engine
+// (SyncEngine.h) decides what to send and what to apply; SyncSession seals and routes its frames over
+// a SyncLink (EspNowLink by default), SyncPersistence keeps the peer and state tables in a
+// SyncStorage (NVS by default) and PeerDirectory names peers; this class composes them on the ESP32
+// and adds the engine lock, the notification queue to the application task, a read/notify GATT
+// status service, a serial console ("sync ...") and one command entry point used by the Bluetooth
+// setup session, the LAN service and the cloud agent. Part of the protected core; generated code
+// sees only AtechSyncApp.h. The wire limits and timings are mirrored by builder/lib/fake-sync.js.
 #pragma once
 
 #include <Arduino.h>
 
 class BLEServer;
 class AtechWifiLan;
+namespace atech { namespace syncproto { class SyncLink; class FrameSealer; class SyncStorage; } }
 
 struct AtechSyncConfig {
   BLEServer *server;                  // optional: status service a7ec0300 (read a7ec0301, notify a7ec0302)
@@ -19,6 +20,10 @@ struct AtechSyncConfig {
   bool (*otaBusy)();                  // true while any OTA transport owns flash: the engine only acknowledges
   const char *preferencesNamespace;   // NVS namespace ("atech_sync")
   bool serialConsole;                 // accept "sync ..." commands on the serial console
+  // Optional transport pieces; null selects the built-in ESP-NOW link, AES-128-GCM sealer and NVS storage.
+  atech::syncproto::SyncLink *link;
+  atech::syncproto::FrameSealer *sealer;
+  atech::syncproto::SyncStorage *storage;
 };
 
 struct AtechSyncResult {

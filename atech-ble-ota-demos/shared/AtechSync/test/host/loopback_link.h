@@ -7,6 +7,7 @@
 #pragma once
 
 #include "SyncLink.h"
+#include "SyncTypes.h"
 
 #include <array>
 #include <cstring>

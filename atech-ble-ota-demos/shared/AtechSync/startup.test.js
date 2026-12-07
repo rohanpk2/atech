@@ -42,4 +42,22 @@ for (const [name, main] of Object.entries(mains)) {
   assert.ok(start < main.indexOf('void loop()'), `${name}: coreStartApp() is inside setup()`);
 }
 
+// ---- the sync callback registry exists before begin(), so an early registration is kept ----
+const wrapper = read('src/AtechSync.cpp');
+const appApi = read('src/AtechSyncApp.h');
+assert.match(wrapper, /SyncAppBridge &appBridge\(\) \{\s*static SyncAppBridge bridge;/, 'the callback registry exists before begin()');
+const onChange = wrapper.match(/bool onChange\(ChangeCallback callback\) \{[\s\S]*?\n\}/);
+assert.ok(onChange, 'atech::sync::onChange must exist');
+assert.match(onChange[0], /appBridge\(\)\.addChangeCallback/, 'onChange registers without g_impl');
+assert.doesNotMatch(onChange[0], /g_impl/, 'onChange never depends on begin() having run');
+const onEvent = wrapper.match(/bool onEvent\(EventCallback callback\) \{[\s\S]*?\n\}/);
+assert.ok(onEvent && /appBridge\(\)\.addEventCallback/.test(onEvent[0]) && !/g_impl/.test(onEvent[0]), 'onEvent registers without g_impl');
+assert.match(appApi, /bool ready\(\);/, 'the app can ask whether the module runs');
+assert.match(appApi, /size_t peerCount\(\);/);
+assert.match(appApi, /const char \*peerIdAt\(size_t index\);/);
+assert.match(wrapper, /EspNowLink/, 'the ESP-NOW adapter is the default link');
+for (const file of ['SyncLink.h', 'SyncSession.cpp', 'EspNowLink.cpp', 'GcmSealer.cpp', 'PreferencesStorage.cpp']) {
+  assert.ok(fs.existsSync(path.join(__dirname, 'src', file)), `src/${file} must exist`);
+}
+
 console.log('Atech startup ordering structure tests passed');
