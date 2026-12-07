@@ -55,6 +55,7 @@ Compiles, passes the automated tests (including host-compiled tests of the board
 - [UNIVERSAL_WIFI_OTA.md](UNIVERSAL_WIFI_OTA.md): firmware signing, the signed update package and the board's hotspot (local Wi-Fi update), enterprise Wi-Fi, captive-portal detection, the transport controller, the eleven test scenarios with expected results, and the limits.
 - [WIFI_BLE_ONBOARDING.md](WIFI_BLE_ONBOARDING.md): one-time Wi-Fi setup over Bluetooth, the end-to-end cloud OTA flow, exact flash, redeploy and validation commands.
 - [BOARD_SYNC.md](BOARD_SYNC.md): board-to-board sync over ESP-NOW: pairing, the shared state, the two-board test procedure, channel modes, security notes.
+- [MULTI_BOARD_PROJECTS.md](MULTI_BOARD_PROJECTS.md): projects with board roles, typed communication contracts, device assignments and one generated firmware per role (backend API, no dashboard yet).
 - [AI_FIRMWARE_BUILDER.md](AI_FIRMWARE_BUILDER.md): what generated code may do, validation, identity and recovery.
 - [WIFI_LAN_OTA.md](WIFI_LAN_OTA.md): Wi-Fi provisioning, deployment protocol, security review, browser support.
 - [CLOUD_WIFI_OTA.md](CLOUD_WIFI_OTA.md): cloud deployments from the hosted dashboard, device API, claiming, rollback, the physical checklist.

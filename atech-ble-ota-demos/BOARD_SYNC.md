@@ -7,12 +7,15 @@ up; rapid changes never loop. The first application is one shared boolean, `demo
 on the onboard LED of both boards and toggled from the BOOT button, the serial console or the
 dashboard.
 
-**Verification status (2026-11-09):** the protocol engine passes 253 host-compiled C++ checks
-(two and three engines on a lossy in-memory bus), the backend and both dashboards pass 231 Node
-tests plus the structure tests, all six PlatformIO environments build, and an independent code
-review's two critical and four important findings were fixed with tests. **Only one ESP32-S3
-is attached to this machine, so nothing below has run on two physical boards.** Section 7 is the
-procedure for doing that; section 9 lists what it has to confirm.
+**Verification status (2026-12-07):** the sync layer now runs through a transport-neutral
+connectivity abstraction (section 2): the ESP-NOW code is an adapter behind `SyncLink`, sealing,
+persistence, peer identity and the application callback registry are separate host-tested units,
+and the application task starts only after every module has begun (the startup-ordering defect of
+the 2026-11-30 audit). Host-compiled C++ checks: 533 (codec/store 132, engine 121, support units 122,
+transport contracts 158); backend: 284 Node tests; firmware: `demo1` base and ai, `demo2` ai compile
+with no warnings in the sync sources. **No board is attached to this machine, so nothing below has run
+on two physical boards.** Section 7 is the procedure; section 7.7 automates it; section 9 lists what
+it has to confirm.
 
 ## 1. What it does
 
@@ -50,15 +53,25 @@ procedure for doing that; section 9 lists what it has to confirm.
 | `shared/AtechSync/src/SyncCodec.h/.cpp` | little-endian body layout of every message, strict decoding |
 | `shared/AtechSync/src/SyncStore.h/.cpp` | the versioned table, digest, NVS blob |
 | `shared/AtechSync/src/SyncEngine.h/.cpp` | the protocol: peers, pairing, acks, retries, dedupe, heartbeats, reconciliation, forwarding |
-| `shared/AtechSync/src/AtechSync.h/.cpp` | ESP32 side: ESP-NOW, GCM, NVS, queues, channel policy, status, GATT, serial, `command()` |
+| `shared/AtechSync/src/SyncLink.h` | the transport-neutral link lifecycle: `begin`, `service`, `ready`, `send`, `addPeer`/`removePeer`, `maxFrame`, `localAddress`, `status`, `end`; the sink that receives sealed frames, send results and link changes |
+| `shared/AtechSync/src/SyncFrame.h/.cpp` | the 17-byte frame header and the `FrameSealer` interface (seal/unseal a body under a 16-byte key) |
+| `shared/AtechSync/src/SyncSession.h/.cpp` | engine-to-link glue: key choice, sealing, the re-pairing retry, `authFailures`/`unknownSenders`/`malformed`/`sendFailures` |
+| `shared/AtechSync/src/SyncStorage.h`, `SyncPersistence.h/.cpp` | named-blob storage interface and the peer/state blob staging (debounced, flushed outside the engine lock) |
+| `shared/AtechSync/src/PeerDirectory.h/.cpp` | logical peer ids independent of the link address; `ATECH-<MAC>` by default, bindable |
+| `shared/AtechSync/src/SyncAppBridge.h/.cpp` | the `atech::sync::onChange/onEvent` registry, alive before `begin()` |
+| `shared/AtechSync/src/EspNowLink.h/.cpp` | the ESP-NOW adapter: driver init with retry, enqueue-only callbacks, peer entries, channel policy, radio hold |
+| `shared/AtechSync/src/GcmSealer.h/.cpp`, `PreferencesStorage.h/.cpp` | AES-128-GCM sealing (mbedtls) and NVS storage, the ESP32 implementations |
+| `shared/AtechSync/src/AtechSync.h/.cpp` | ESP32 composition: the engine lock, the notification queue to the app task, status JSON, GATT, serial, `command()`; selects the built-in link, sealer and storage unless the config injects others |
 | `shared/AtechSync/src/AtechSyncApp.h` | the application API (included by `AtechApp.h`) |
-| `shared/AtechSync/test/host/*.cpp`, `sync.test.js` | host-compiled engine tests |
-| `shared/AtechSync/wiring.test.js` | structure test of the wrapper, the hooks and both demos |
+| `shared/AtechSync/test/host/*.cpp`, `sync.test.js` | host-compiled tests: codec and store, engine, support units, transport contracts (loopback link, fake sealer, two complete stacks) |
+| `shared/AtechSync/wiring.test.js`, `startup.test.js` | structure tests of the ESP32 side, the hooks, both demos and the startup order |
 
-The engine never touches a radio, a clock or storage: the wrapper feeds it time, frames and
-commands, and it answers through two small interfaces (send a body to a MAC; notify a state or
-event change). That is what makes it testable on the host and what will let a Wi-Fi/MQTT
-transport be added later without changing the application API.
+The engine never touches a radio, a clock or storage: the session feeds it time and plaintext
+bodies and it answers through two small interfaces (send a body to an address; notify a state or
+event change). The session seals those bodies and moves them over whatever `SyncLink` it was given;
+the ESP-NOW adapter is the only link today, and a Wi-Fi or relay link would implement the same
+lifecycle with no change to the engine, the session or the application API. Every piece except the
+three ESP32 adapters compiles and runs on the host.
 
 ## 3. Wire format
 
@@ -323,6 +336,8 @@ bool emit(name, payload = "");
 bool onChange(void (*cb)(const StateChange &));  bool onEvent(void (*cb)(const Event &));
 bool wait(ms);                 // delay() that returns true as soon as a change was delivered
 bool peerConnected(); bool paired(); const char *peerId();
+bool ready();                  // the sync module has started; callbacks registered earlier are kept
+size_t peerCount(); const char *peerIdAt(index);   // every paired board by logical id
 ```
 
 Callbacks run on the application task between `appLoop()` passes and inside `wait()`.
