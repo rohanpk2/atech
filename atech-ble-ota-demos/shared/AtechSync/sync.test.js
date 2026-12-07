@@ -27,7 +27,7 @@ if (!compiler) {
   process.exit(0);
 }
 
-const sources = ['SyncCodec.cpp', 'SyncStore.cpp', 'SyncEngine.cpp']
+const sources = ['SyncCodec.cpp', 'SyncStore.cpp', 'SyncEngine.cpp', 'SyncFrame.cpp', 'PeerDirectory.cpp', 'SyncPersistence.cpp', 'SyncAppBridge.cpp']
   .map(name => path.join(src, name)).filter(file => fs.existsSync(file));
 const tests = fs.readdirSync(hostDir).filter(name => name.endsWith('_test.cpp')).sort();
 if (!tests.length) { console.error('no host tests found in', hostDir); process.exit(1); }

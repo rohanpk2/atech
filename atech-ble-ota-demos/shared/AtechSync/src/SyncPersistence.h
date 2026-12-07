@@ -1,0 +1,55 @@
+// SyncPersistence.h: the peer table and the state table of a SyncEngine, as blobs in a SyncStorage.
+// Blob formats are those the ESP32 wrapper has always written to NVS ("peers": count, then per peer
+// address[6] key[16] channel confirmed; "state": SyncStore::serialize), so a board upgraded in place
+// keeps its pairing. Staging (serializing what changed, debounced for the state) is separated from
+// flushing (the storage write) because the owner serializes the first under its engine lock and
+// runs the second outside it: an NVS page erase must never stall the application task.
+// Portable C++ (host-tested with a memory storage).
+#pragma once
+
+#include "SyncEngine.h"
+#include "SyncStorage.h"
+
+namespace atech {
+namespace syncproto {
+
+constexpr size_t PEER_RECORD = 6 + KEY_BYTES + 1 + 1;
+constexpr size_t PEERS_BLOB = 1 + MAX_PEERS * PEER_RECORD;
+constexpr size_t STATE_BLOB = 1 + MAX_KEYS * (1 + MAX_KEY + 1 + 1 + MAX_VALUE + 4 + 6);
+
+class SyncPersistence {
+public:
+  enum class Loaded : uint8_t { Ok, PeersCorrupt, StateCorrupt, Both };
+  static constexpr const char *PEERS_KEY = "peers";
+  static constexpr const char *STATE_KEY = "state";
+
+  explicit SyncPersistence(SyncEngine &engine);
+
+  // Restores stored peers (Offline when confirmed, Pairing otherwise) and the state table into the
+  // engine. A corrupt blob is reported and ignored; the engine is left as it was for that table.
+  Loaded load(SyncStorage &storage);
+
+  void markPeersDirty() { _peersDirty = true; }                // SyncListener::onPeersChanged
+  void noteStoreChanged(uint32_t nowMs);                       // starts the debounce clock at a local write
+  // Under the owner's lock: serializes the peer table when dirty, and the state table once it has
+  // been dirty for PERSIST_DEBOUNCE_MS, into the member buffers.
+  void stage(uint32_t nowMs);
+  // Outside the lock: writes (or removes, for an empty table) every staged blob. True when anything
+  // was written.
+  bool flush(SyncStorage &storage);
+  bool pending() const { return _flushPeers || _flushState; }
+
+private:
+  SyncEngine &_engine;
+  bool _peersDirty;
+  uint32_t _storeDirtySinceMs;
+  bool _flushPeers;
+  bool _flushState;
+  size_t _peersBlobLen;
+  size_t _stateBlobLen;
+  uint8_t _peersBlob[PEERS_BLOB];
+  uint8_t _stateBlob[STATE_BLOB];
+};
+
+}  // namespace syncproto
+}  // namespace atech
