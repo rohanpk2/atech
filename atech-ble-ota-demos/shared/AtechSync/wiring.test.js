@@ -82,7 +82,7 @@ assert.match(appHeader, /#include "AtechSyncApp\.h"/, 'AtechApp.h must include t
 // Core hook: notifications reach the app task between appLoop() calls.
 assert.match(coreHeader, /void coreSetAppIdleHook\(void \(\*hook\)\(\)\);/);
 assert.match(core, /appLoop\(\);\s*\n\s*if \(appIdleHook\) appIdleHook\(\);/, 'the idle hook runs right after appLoop()');
-assert.match(core, /ATECH_CORE_VERSION\[\]\s*=\s*"1\.3\.0"/);
+assert.match(core, /ATECH_CORE_VERSION\[\]\s*=\s*"1\.4\.0"/);
 
 // Wi-Fi: the driver stays started for ESP-NOW even without credentials.
 assert.match(lanHeader, /void setRadioHold\(bool hold\);/);
