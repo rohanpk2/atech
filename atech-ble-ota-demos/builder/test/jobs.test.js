@@ -196,3 +196,14 @@ test('an image without the provisioning service marker fails validation', async 
   assert.match(done.error, /ATECH-PROV/);
   assert.equal(done.firmware, null);
 });
+
+test('the model receives the complete sync API header, not just the core one', () => {
+  const config = tempConfig();
+  const store = new JobStore({config, provider: fakeProvider([])});
+  const header = store.deps.readApiHeader(config);
+  assert.match(header, /AtechAppApi\.h/);
+  assert.match(header, /AtechSyncApp\.h/);
+  assert.match(header, /namespace sync[\s\S]*bool onChange\(ChangeCallback/);
+  assert.match(header, /bool ready\(\);/);
+  assert.ok(header.indexOf('class Led') < header.indexOf('namespace sync'), 'the core API comes first');
+});

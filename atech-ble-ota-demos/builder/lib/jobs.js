@@ -42,8 +42,12 @@ function describeTransition(job) {
   return `job ${job.id} demo ${job.demo} ${job.state}${detail}`;
 }
 
+// The headers generated code compiles against: the core application API followed by the complete
+// shared-state API (AtechApp.h includes both), so the model sees every atech::sync declaration.
 function defaultReadApiHeader(config) {
-  return fs.readFileSync(path.join(config.sharedDir, 'AtechCore', 'src', 'AtechAppApi.h'), 'utf8');
+  const core = fs.readFileSync(path.join(config.sharedDir, 'AtechCore', 'src', 'AtechAppApi.h'), 'utf8');
+  const sync = fs.readFileSync(path.join(config.sharedDir, 'AtechSync', 'src', 'AtechSyncApp.h'), 'utf8');
+  return core.trimEnd() + '\n\n// ---- AtechSyncApp.h (shared state and events with paired boards) ----\n' + sync;
 }
 
 class JobStore {

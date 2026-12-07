@@ -105,3 +105,13 @@ test('the shared state API is allowed while the sync module itself is protected'
   assert.equal(refused.ok, false);
   assert.ok(rules(refused).includes('forbidden-api'));
 });
+
+test('the connectivity SDK classes behind atech::sync are protected by name too', () => {
+  const base = '#include <AtechApp.h>\nvoid appSetup() {}\nvoid appLoop() { delay(10); }\n';
+  for (const name of ['SyncEngine', 'SyncSession', 'EspNowLink', 'GcmSealer', 'SyncLink', 'PeerDirectory']) {
+    const refused = checkSource(base.replace('void appSetup() {}', `${name} *p = nullptr; void appSetup() {}`));
+    assert.equal(refused.ok, false, `${name} must be refused`);
+    assert.ok(refused.violations.some(v => v.rule === 'forbidden-api' && v.message.includes(name)), `${name} names the violation`);
+  }
+  assert.equal(checkSource(base.replace('delay(10);', 'atech::sync::peerIdAt(0); delay(10);')).ok, true);
+});

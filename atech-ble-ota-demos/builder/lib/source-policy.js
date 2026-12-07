@@ -36,6 +36,7 @@ const FORBIDDEN_APIS = [
   [/\btouchRead\s*\(/, 'touch sensing'],
   [/\batech::core\w*/, 'core lifecycle functions'],
   [/\bAtech(BleProv|CloudOta|WifiLan|WifiOta|Core|ImageSink|Sync)\w*/, 'the protected core libraries (Bluetooth setup, cloud OTA, Wi-Fi, identity, board sync); shared state is reached through atech::sync::*'],
+  [/\b(SyncEngine|SyncSession|SyncLink|SyncStore|SyncCodec|SyncPersistence|SyncStorage|SyncAppBridge|PeerDirectory|FrameSealer|EspNowLink|GcmSealer|PreferencesStorage)\b/, 'the connectivity SDK behind the shared state (reach it through atech::sync::* only)'],
 ];
 
 const GPIO_CALLS = /\b(pinMode|digitalWrite|digitalRead|analogRead|analogWrite|ledcAttach|ledcWrite|attachInterrupt)\s*\(\s*(\d+)\s*[,)]/g;

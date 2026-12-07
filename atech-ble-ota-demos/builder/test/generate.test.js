@@ -62,3 +62,11 @@ test('flattenMessages produces one prompt for single-turn CLIs', () => {
   assert.match(text, /A[\s\S]*B[\s\S]*C/);
   assert.match(text, /previous (attempt|answer)/i);
 });
+
+test('system prompt points the model at the complete sync API in the headers', () => {
+  const prompt = buildSystemPrompt({demo: 1, apiHeader: 'X'});
+  assert.match(prompt, /## The headers your file compiles against/);
+  assert.match(prompt, /Every atech::sync function you may call is declared in the headers below/);
+  assert.doesNotMatch(prompt, /\{\{PROJECT_CONTEXT\}\}/, 'the project placeholder is filled (empty for a single-board job)');
+  assert.doesNotMatch(prompt, /\{\{[A-Z_]+\}\}/, 'no placeholder survives');
+});
