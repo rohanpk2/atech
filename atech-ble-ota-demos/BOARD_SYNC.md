@@ -278,6 +278,30 @@ click **Connect another board**, select the second with **Use this board**, clic
 ...**, then toggle. This exercises the backend, the dashboard and the protocol model
 (`builder/lib/fake-sync.js`), not the firmware.
 
+### 7.7 Automated two-board run (the hardware harness)
+
+`shared/tools/two_board_harness.py` runs sections 7.1 to 7.5 from one command against two boards on USB:
+
+```sh
+python3 shared/tools/two_board_harness.py --list                       # the serial ports that look like boards
+python3 shared/tools/two_board_harness.py --flash --demo 1 --env base   # upload, then run every step
+python3 shared/tools/two_board_harness.py --skip-reboot                # without the DTR/RTS reset of board B
+```
+
+Steps, in order, each timed and each with a pass/fail detail: `banner` (both boards answer `sync status`
+with `radio: true`), `unpair-both`, `code-on-A`, `pair-on-B` (both report `-> connected` within 10 s),
+`status-paired`, `set-from-A` (B logs the change within 2 s; the latency is recorded), `toggle-from-B`,
+`rapid-10-toggles` (both boards agree afterwards, `queued` 0, `stats.dropped` 0), `counters-clean`
+(`authFailures`, `unknownSenders`, `rxOverflows` all 0), `reboot-B` (A sees offline then connected, B
+restores its pairing and state from NVS). A failed step skips the rest. The run writes
+`reports/hardware/<UTC timestamp>/report.json`, `report.md`, `serial-A.log` and `serial-B.log`; the report
+is marked `kind: hardware` so it is never confused with the host or simulation results. Exit code 0 means
+every step passed, 1 a step failed, 2 fewer than two boards were found (the report then says `skipped`).
+The step logic is unit-tested with scripted boards: `python3 -I shared/tools/two_board_harness_test.py`.
+
+**Status (2026-12-07):** the harness has only run against its scripted boards and, on this machine, as a
+`skipped` run with no board attached. No two-board hardware result exists yet.
+
 ## 8. Reference
 
 ### Serial console
@@ -333,8 +357,10 @@ rxOverflows, notifyOverflows, sendFailures}`.
 ### Tests
 
 ```sh
-node shared/AtechSync/sync.test.js        # host-compiled engine tests (clang++)
-node shared/AtechSync/wiring.test.js      # structure: wrapper, hooks, both demos
+node shared/AtechSync/sync.test.js        # host-compiled engine, support and transport contract tests (clang++)
+node shared/AtechSync/wiring.test.js      # structure: wrapper, adapters, hooks, both demos
+node shared/AtechSync/startup.test.js     # structure: deferred app start, callback registry before begin()
+python3 -I shared/tools/two_board_harness_test.py   # the hardware harness against scripted boards
 cd builder && npm test                    # backend, simulator, jsdom dashboards (sync.test.js, dashboard-sync.test.js)
 node web-shared/atech-builder.test.js; node demo1-custom-gatt/web/dashboard.test.js; node demo2-bleota-library/web/dashboard.test.js
 cd demo1-custom-gatt && pio run -e base -e updated -e ai   # and demo2-bleota-library
