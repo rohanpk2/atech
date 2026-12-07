@@ -207,3 +207,21 @@ test('the model receives the complete sync API header, not just the core one', (
   assert.match(header, /bool ready\(\);/);
   assert.ok(header.indexOf('class Led') < header.indexOf('namespace sync'), 'the core API comes first');
 });
+
+test('a project job gets the role context and a repair round for a contract violation', async () => {
+  const contract = {keys: [{key: 'demo.power', type: 'bool', writers: ['left', 'right'], readers: ['left', 'right']}], events: []};
+  const project = {id: 'p1', name: 'Doorbell', rev: 1, role: 'left', roles: [{role: 'left', demo: 1}, {role: 'right', demo: 1}], contract};
+  const bad = {name: 'Bad', summary: 's', code: GOOD_CODE.replace('led.set(0, 0, 40);', 'atech::sync::setBool("other.key", true);')};
+  const good = {name: 'Good', summary: 's', code: GOOD_CODE.replace('led.set(0, 0, 40);', 'atech::sync::setBool("demo.power", true);')};
+  const {store, provider, workspace} = makeStore({responses: [bad, good]});
+  const job = store.create({demo: 1, prompt: 'Toggle the light', project});
+  assert.deepEqual(job.project, project);
+  const done = await store.run(job.id);
+  assert.equal(done.state, 'ready', done.error);
+  assert.equal(done.attempt, 2);
+  assert.equal(workspace.compiled.length, 1, 'a contract violation is repaired without compiling');
+  assert.match(provider.calls[0].system, /## Multi-board project[\s\S]*role `left`[\s\S]*`demo\.power`/);
+  assert.match(provider.calls[0].messages[0].content, /role left of project Doorbell \(revision 1\)/);
+  assert.match(provider.calls[1].messages[2].content, /not declared in the project contract/);
+  assert.equal(store.list(1)[0].project.role, 'left');
+});

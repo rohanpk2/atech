@@ -70,3 +70,10 @@ test('system prompt points the model at the complete sync API in the headers', (
   assert.doesNotMatch(prompt, /\{\{PROJECT_CONTEXT\}\}/, 'the project placeholder is filled (empty for a single-board job)');
   assert.doesNotMatch(prompt, /\{\{[A-Z_]+\}\}/, 'no placeholder survives');
 });
+
+test('a project job names its role and revision in the request', () => {
+  const messages = buildMessages({prompt: 'Ring', demo: 1, deviceId: 'ATECH-AABBCCDDEEFF', attempts: [],
+                                  project: {id: 'p1', name: 'Doorbell', rev: 1, role: 'left'}});
+  assert.match(messages[0].content, /device ATECH-AABBCCDDEEFF, role left of project Doorbell \(revision 1\)/);
+  assert.doesNotMatch(buildMessages({prompt: 'Ring', demo: 1, deviceId: '', attempts: []})[0].content, /role/);
+});

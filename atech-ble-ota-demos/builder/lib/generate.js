@@ -35,9 +35,11 @@ function formatDiagnostics(diagnostics) {
     : `${d.severity}: ${d.message}`).join('\n');
 }
 
-function buildMessages({prompt, demo, deviceId, attempts = []}) {
+// project: {name, rev, role} for one role of a multi-board project; the role is named in the request.
+function buildMessages({prompt, demo, deviceId, attempts = [], project = null}) {
   const target = `Atech Demo ${demo} firmware on an ESP32-S3 DevKitC-1 N16R8` +
-                 (deviceId ? `, device ${deviceId}` : '');
+                 (deviceId ? `, device ${deviceId}` : '') +
+                 (project ? `, role ${project.role} of project ${project.name} (revision ${project.rev})` : '');
   const messages = [{
     role: 'user',
     content: `Write the application for this request.\n\nRequest: """${prompt.trim()}"""\n\n` +

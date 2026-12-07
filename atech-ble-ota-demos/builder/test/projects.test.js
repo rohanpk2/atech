@@ -1,0 +1,144 @@
+'use strict';
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const {JobStore} = require('../lib/jobs');
+const {ProjectStore} = require('../lib/projects');
+const {tempConfig, fakeProvider, fakeWorkspace} = require('./helpers');
+
+const CONTRACT = {
+  keys: [
+    {key: 'demo.power', type: 'bool', description: 'the shared light', writers: ['left', 'right'], readers: ['left', 'right']},
+    {key: 'count.total', type: 'int', writers: ['left'], readers: ['right']},
+  ],
+  events: [{name: 'button.pressed', from: ['left'], to: ['right']}],
+};
+const LEFT_CODE = `#include <AtechApp.h>
+static void onEvent(const atech::sync::Event &event) { if (strcmp(event.name, "button.pressed") == 0) {} }
+void appSetup() { atech::sync::onEvent(onEvent); }
+void appLoop() { atech::sync::setBool("demo.power", true); atech::sync::setInt("count.total", 1); atech::sync::emit("button.pressed"); atech::sync::wait(100); }
+`;
+const RIGHT_CODE = `#include <AtechApp.h>
+static void onChange(const atech::sync::StateChange &c) { if (strcmp(c.key, "demo.power") == 0) {} }
+static void onEvent(const atech::sync::Event &event) { if (strcmp(event.name, "button.pressed") == 0) {} }
+void appSetup() { atech::sync::onChange(onChange); atech::sync::onEvent(onEvent); }
+void appLoop() { bool on = atech::sync::getBool("demo.power", false); int n = atech::sync::getInt("count.total", 0); (void)on; (void)n; atech::sync::wait(100); }
+`;
+const ROLES = [{role: 'left', demo: 1, description: 'the button board'}, {role: 'right', demo: 1, description: 'the light board'}];
+
+function makeStores({responses = [], compileResults = [], config = tempConfig()} = {}) {
+  const provider = fakeProvider(responses);
+  const workspace = fakeWorkspace(compileResults);
+  const jobs = new JobStore({config, provider, deps: {prepareWorkspace: workspace.prepareWorkspace, compileWorkspace: workspace.compileWorkspace,
+                                                     readApiHeader: () => '// header\n'}});
+  const projects = new ProjectStore({config, jobs});
+  return {config, provider, workspace, jobs, projects};
+}
+
+test('a project with two roles and a contract is created, persisted and reloaded', () => {
+  const {config, projects} = makeStores();
+  const project = projects.create({name: 'Doorbell', ownerId: 'alice', roles: ROLES, contract: CONTRACT});
+  assert.match(project.id, /^[0-9a-f]{12}$/);
+  assert.equal(project.name, 'Doorbell');
+  assert.deepEqual(project.roles.map(r => r.role), ['left', 'right']);
+  assert.equal(project.contract.keys.length, 2);
+  assert.deepEqual(project.assignments, {});
+  assert.deepEqual(project.revisions, []);
+  assert.ok(fs.existsSync(path.join(config.buildsDir, 'projects', project.id, 'project.json')));
+  const reloaded = new ProjectStore({config});
+  assert.equal(reloaded.get(project.id).name, 'Doorbell');
+  assert.equal(reloaded.list('alice')[0].id, project.id);
+  assert.equal(reloaded.list('bob').length, 0, 'another principal does not see it');
+  assert.equal(reloaded.canAccess(project.id, 'alice'), true);
+  assert.equal(reloaded.canAccess(project.id, 'bob'), false);
+});
+
+test('create validates the name, the roles and the contract against the roles', () => {
+  const {projects} = makeStores();
+  assert.throws(() => projects.create({name: '  ', roles: ROLES}), /name/);
+  assert.throws(() => projects.create({name: 'x', roles: []}), /role/);
+  assert.throws(() => projects.create({name: 'x', roles: [{role: 'Left', demo: 1}]}), /role/);
+  assert.throws(() => projects.create({name: 'x', roles: [{role: 'a', demo: 1}, {role: 'a', demo: 1}]}), /twice|unique|duplicate/i);
+  assert.throws(() => projects.create({name: 'x', roles: [{role: 'a', demo: 3}]}), /demo/);
+  assert.throws(() => projects.create({name: 'x', roles: Array.from({length: 5}, (_, i) => ({role: `r${i}`, demo: 1}))}), /at most 4/);
+  const threeRoleContract = {keys: [{key: 'a.b', type: 'bool', writers: ['left'], readers: ['middle']}]};
+  assert.throws(() => projects.create({name: 'x', roles: ROLES, contract: threeRoleContract}), /unknown-role/);
+});
+
+test('assign binds a role to a board id and refuses unknown roles and malformed ids', () => {
+  const {projects} = makeStores();
+  const project = projects.create({name: 'Doorbell', roles: ROLES});
+  const assigned = projects.assign(project.id, 'left', 'atech-aabbccddeeff');
+  assert.equal(assigned.assignments.left, 'ATECH-AABBCCDDEEFF');
+  assert.throws(() => projects.assign(project.id, 'middle', 'ATECH-AABBCCDDEEFF'), /role/);
+  assert.throws(() => projects.assign(project.id, 'left', 'ATECH-xyz'), /ATECH-/);
+  assert.equal(projects.assign(project.id, 'left', null).assignments.left, undefined);
+  assert.throws(() => projects.assign('nope', 'left', 'ATECH-AABBCCDDEEFF'), /project/i);
+});
+
+test('a revision builds one job per role with the role prompt, the assignment and the project context', async () => {
+  const {projects, jobs, provider} = makeStores({responses: [
+    {name: 'Left', summary: 'left', code: LEFT_CODE},
+    {name: 'Right', summary: 'right', code: RIGHT_CODE},
+  ]});
+  const project = projects.create({name: 'Doorbell', ownerId: 'alice', roles: ROLES, contract: CONTRACT});
+  projects.assign(project.id, 'left', 'ATECH-AABBCCDDEEFF');
+  const revision = projects.addRevision(project.id, {prompt: 'A doorbell: the button board rings the light board',
+                                                      roles: [{role: 'left', prompt: 'Send button.pressed on BOOT'}]});
+  assert.equal(revision.rev, 1);
+  assert.equal(revision.roles.find(r => r.role === 'left').prompt, 'Send button.pressed on BOOT');
+  assert.equal(revision.roles.find(r => r.role === 'right').prompt, 'A doorbell: the button board rings the light board', 'a role without its own prompt gets the project prompt');
+  assert.equal(revision.roles.find(r => r.role === 'left').deviceId, 'ATECH-AABBCCDDEEFF');
+  const {builds, done} = projects.buildRevision(project.id, 1);
+  assert.deepEqual(Object.keys(builds).sort(), ['left', 'right']);
+  await done;
+  const left = jobs.get(builds.left), right = jobs.get(builds.right);
+  assert.equal(left.state, 'ready', left.error);
+  assert.equal(right.state, 'ready', right.error);
+  assert.equal(left.project.role, 'left');
+  assert.equal(left.project.id, project.id);
+  assert.equal(left.project.rev, 1);
+  assert.equal(left.prompt, 'Send button.pressed on BOOT');
+  assert.equal(left.deviceId, 'ATECH-AABBCCDDEEFF');
+  assert.equal(left.ownerId, 'alice');
+  assert.equal(right.deviceId, '');
+  assert.match(provider.calls[0].system, /## Multi-board project[\s\S]*role `left`[\s\S]*`count\.total`/);
+  assert.match(provider.calls[0].messages[0].content, /role left of project Doorbell \(revision 1\)/);
+  const view = projects.revision(project.id, 1);
+  assert.equal(view.builds.left.state, 'ready');
+  assert.equal(view.builds.left.jobId, builds.left);
+  assert.equal(view.builds.left.deviceId, 'ATECH-AABBCCDDEEFF');
+  assert.ok(view.builds.right.firmware.size > 0);
+  assert.deepEqual(view.validation, {ok: true, problems: []});
+  // The revision is part of the persisted project.
+  const reloaded = new ProjectStore({config: projects.config, jobs});
+  assert.equal(reloaded.revision(project.id, 1).builds.right.jobId, builds.right);
+});
+
+test('the cross-board report of a revision names a key its writer never sets', async () => {
+  const lazyLeft = LEFT_CODE.replace('atech::sync::setInt("count.total", 1);', '');
+  const {projects} = makeStores({responses: [
+    {name: 'Left', summary: 'left', code: lazyLeft},
+    {name: 'Right', summary: 'right', code: RIGHT_CODE},
+  ]});
+  const project = projects.create({name: 'Doorbell', roles: ROLES, contract: CONTRACT});
+  projects.addRevision(project.id, {prompt: 'doorbell'});
+  await projects.buildRevision(project.id, 1).done;
+  const view = projects.revision(project.id, 1);
+  assert.equal(view.validation.ok, false);
+  assert.ok(view.validation.problems.some(p => p.rule === 'key-never-written' && p.key === 'count.total'));
+});
+
+test('addRevision validates its input and a contract override', () => {
+  const {projects} = makeStores();
+  const project = projects.create({name: 'Doorbell', roles: ROLES, contract: CONTRACT});
+  assert.throws(() => projects.addRevision(project.id, {prompt: ''}), /prompt/);
+  assert.throws(() => projects.addRevision(project.id, {prompt: 'x', roles: [{role: 'middle', prompt: 'y'}]}), /role/);
+  assert.throws(() => projects.addRevision(project.id, {prompt: 'x', contract: {keys: [{key: 'bad key', type: 'bool', writers: ['left'], readers: ['right']}]}}), /Invalid contract/);
+  const second = projects.addRevision(project.id, {prompt: 'second', contract: {keys: [{key: 'only.key', type: 'int', writers: ['left'], readers: ['right']}]}});
+  assert.equal(second.rev, 1);
+  assert.equal(second.contract.keys[0].key, 'only.key');
+  assert.equal(projects.get(project.id).contract.keys.length, 2, 'a revision override leaves the project contract alone');
+  assert.throws(() => projects.revision(project.id, 7), /revision/i);
+});
