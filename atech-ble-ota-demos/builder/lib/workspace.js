@@ -1,8 +1,11 @@
 'use strict';
 
-// Isolated PlatformIO workspace per demo. The checked-in demo project is the
-// source of truth for the protected core; the workspace receives a fresh copy
-// of it plus the generated app for every job, and is never uploaded over USB.
+// Isolated PlatformIO workspaces. The checked-in demo project is the source of truth for the
+// protected core; a workspace receives a fresh copy of it plus the generated app, and is never
+// uploaded over USB. With a slot (the job id) every build gets its own directory, so two builds of
+// the same demo (two roles of one project, two backends on one disk) never overwrite each other's
+// user_app.cpp or firmware.bin; the library downloads and the build cache stay shared per demo. The
+// slotless per-demo directory remains for callers that never asked for isolation.
 const fs = require('node:fs');
 const fsp = require('node:fs/promises');
 const path = require('node:path');
@@ -27,8 +30,17 @@ function signingKeyFlag(signingKey) {
 // cloudUrl and signingKey: the backend's public origin and signing public key, baked into the
 // [env:ai] build only; the stock environments keep their defaults so the USB baseline is unaffected
 // by a workspace rewrite.
-function rewritePlatformioIni(ini, {sharedDir, cacheDir, cloudUrl = null, signingKey = null}) {
+function rewritePlatformioIni(ini, {sharedDir, cacheDir, libdepsDir = null, cloudUrl = null, signingKey = null}) {
   let out = String(ini);
+  // A shared libdeps_dir keeps per-job workspaces from downloading the libraries again and again.
+  if (libdepsDir) {
+    if (/^\[platformio\]\s*$/m.test(out)) {
+      if (/^libdeps_dir\s*=/m.test(out)) out = out.replace(/^libdeps_dir\s*=.*$/m, `libdeps_dir = ${libdepsDir}`);
+      else out = out.replace(/^\[platformio\]\s*$/m, `[platformio]\nlibdeps_dir = ${libdepsDir}`);
+    } else {
+      out = `[platformio]\nlibdeps_dir = ${libdepsDir}\n\n` + out;
+    }
+  }
   if (/^lib_extra_dirs\s*=/m.test(out)) {
     out = out.replace(/^lib_extra_dirs\s*=.*$/m, `lib_extra_dirs = ${sharedDir}`);
   } else {
@@ -74,14 +86,28 @@ function renderAppBuildHeader({buildId, appName, appVersion, targetDeviceId}) {
   ].join('\n');
 }
 
-function workspaceDir(config, demo) {
-  return path.join(config.buildsDir, 'workspaces', `demo${demo}`);
+// slot: a job id; null keeps the per-demo directory.
+function workspaceDir(config, demo, slot = null) {
+  const suffix = slot ? `-${String(slot).replace(/[^A-Za-z0-9_-]/g, '')}` : '';
+  return path.join(config.buildsDir, 'workspaces', `demo${demo}${suffix}`);
 }
 
-async function prepareWorkspace(demo, {code, meta}, {config = loadConfig()} = {}) {
+function libdepsDir(config, demo) {
+  return path.join(config.buildsDir, 'libdeps', `demo${demo}`);
+}
+
+// Deletes a workspace directory; refuses anything that is not a workspace under the builds dir.
+async function removeWorkspace(dir, {config = loadConfig()} = {}) {
+  const root = path.join(config.buildsDir, 'workspaces');
+  const resolved = path.resolve(String(dir));
+  if (resolved === root || !resolved.startsWith(root + path.sep)) throw new Error(`Refusing to remove ${dir}: not a workspace under ${root}`);
+  await fsp.rm(resolved, {recursive: true, force: true});
+}
+
+async function prepareWorkspace(demo, {code, meta}, {config = loadConfig(), slot = null} = {}) {
   const entry = config.demos[demo];
   if (!entry) throw new Error(`Unknown demo ${demo}`);
-  const dir = workspaceDir(config, demo);
+  const dir = workspaceDir(config, demo, slot);
   const srcDir = path.join(dir, 'src');
   await fsp.mkdir(path.join(srcDir, 'app'), {recursive: true});
 
@@ -89,6 +115,7 @@ async function prepareWorkspace(demo, {code, meta}, {config = loadConfig()} = {}
   await fsp.writeFile(path.join(dir, 'platformio.ini'),
                       rewritePlatformioIni(ini, {sharedDir: config.sharedDir,
                                                  cacheDir: path.join(config.buildsDir, 'cache'),
+                                                 libdepsDir: slot ? libdepsDir(config, demo) : null,
                                                  cloudUrl: config.publicUrl || null, signingKey: config.signingPublicKey || null}));
   await fsp.copyFile(path.join(entry.dir, 'partitions.csv'), path.join(dir, 'partitions.csv'));
   await fsp.cp(path.join(entry.dir, 'src'), srcDir, {
@@ -111,4 +138,5 @@ async function compileWorkspace(demo, dir, {config = loadConfig(), onLine, timeo
           firmwarePath: ok ? firmwarePath : null};
 }
 
-module.exports = {rewritePlatformioIni, renderAppBuildHeader, prepareWorkspace, compileWorkspace, workspaceDir, cloudUrlFlag, signingKeyFlag};
+module.exports = {rewritePlatformioIni, renderAppBuildHeader, prepareWorkspace, compileWorkspace, removeWorkspace, workspaceDir, libdepsDir,
+                  cloudUrlFlag, signingKeyFlag};

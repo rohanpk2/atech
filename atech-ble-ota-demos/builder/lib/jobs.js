@@ -64,6 +64,7 @@ class JobStore {
       validateImage,
       prepareWorkspace: workspace.prepareWorkspace,
       compileWorkspace: workspace.compileWorkspace,
+      removeWorkspace: workspace.removeWorkspace,
       readApiHeader: () => defaultReadApiHeader(config),
       ...deps,
     };
@@ -231,6 +232,9 @@ class JobStore {
     const system = buildSystemPrompt({demo: job.demo, apiHeader: deps.readApiHeader(config), projectContext});
     // A stock job has its code already and nobody to repair it: one attempt, no model call.
     const maxAttempts = job.static ? 1 : config.maxRepairs + 1;
+    // Every job compiles in its own workspace (slot = job id) and releases it when it is done; the
+    // attempt directories keep the sources and build logs.
+    let workspaceDir = null;
 
     try {
       for (let attempt = 1; attempt <= maxAttempts; attempt++) {
@@ -265,7 +269,8 @@ class JobStore {
         this.update(job, {state: 'compiling', stage: 'Compiling with PlatformIO', violations: [], diagnostics: [], logTail: ''});
         const meta = {buildId: job.buildId, appName: generated.name, appVersion: job.appVersion,
                       targetDeviceId: job.deviceId};
-        const {dir} = await deps.prepareWorkspace(job.demo, {code: generated.code, meta}, {config});
+        const {dir} = await deps.prepareWorkspace(job.demo, {code: generated.code, meta}, {config, slot: job.id});
+        workspaceDir = dir;
         const tail = [];
         let lastPush = 0;
         const compiled = await deps.compileWorkspace(job.demo, dir, {config, onLine: line => {
@@ -306,6 +311,8 @@ class JobStore {
       }
     } catch (error) {
       this.update(job, {state: 'failed', stage: 'Failed', error: redactSecrets(error.message || String(error)), firmware: null});
+    } finally {
+      if (workspaceDir) await deps.removeWorkspace(workspaceDir, {config}).catch(() => {});
     }
   }
 }

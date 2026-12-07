@@ -10,7 +10,7 @@ function makeStore({responses, compileResults = [], config = tempConfig()}) {
   const provider = fakeProvider(responses);
   const workspace = fakeWorkspace(compileResults);
   const store = new JobStore({config, provider, deps: {
-    prepareWorkspace: workspace.prepareWorkspace, compileWorkspace: workspace.compileWorkspace,
+    prepareWorkspace: workspace.prepareWorkspace, compileWorkspace: workspace.compileWorkspace, removeWorkspace: workspace.removeWorkspace,
     readApiHeader: () => '// header\n',
   }});
   return {store, provider, workspace, config};
@@ -224,4 +224,23 @@ test('a project job gets the role context and a repair round for a contract viol
   assert.match(provider.calls[0].messages[0].content, /role left of project Doorbell \(revision 1\)/);
   assert.match(provider.calls[1].messages[2].content, /not declared in the project contract/);
   assert.equal(store.list(1)[0].project.role, 'left');
+});
+
+test('each job compiles in its own workspace, removed once the job is done', async () => {
+  const {store, workspace, config} = makeStore({responses: [ok()]});
+  const job = store.create({demo: 1, prompt: 'Blink'});
+  const done = await store.run(job.id);
+  assert.equal(done.state, 'ready', done.error);
+  assert.equal(workspace.prepared[0].slot, job.id);
+  assert.deepEqual(workspace.removed, [path.join(config.buildsDir, 'workspaces', `demo1-${job.id}`)]);
+  assert.ok(!fs.existsSync(workspace.removed[0]));
+  assert.ok(fs.existsSync(path.join(config.buildsDir, 'jobs', job.id, 'firmware.bin')), 'the artifact outlives the workspace');
+});
+
+test('a failed job also releases its workspace', async () => {
+  const {store, workspace} = makeStore({responses: [ok()], compileResults: [{ok: false}, {ok: false}, {ok: false}, {ok: false}]});
+  const done = await store.run(store.create({demo: 2, prompt: 'Blink'}).id);
+  assert.equal(done.state, 'failed');
+  assert.equal(workspace.removed.length, 1);
+  assert.match(workspace.removed[0], /demo2-[0-9a-f]{12}$/);
 });
