@@ -12,6 +12,11 @@ const read = file => fs.readFileSync(path.join(__dirname, file), 'utf8');
 const root = path.join(__dirname, '..', '..');
 const readRoot = (...parts) => fs.readFileSync(path.join(root, ...parts), 'utf8');
 const wrapper = read('src/AtechSync.cpp');
+// The ESP32 side spans the composition (AtechSync.cpp), the ESP-NOW adapter, the GCM sealer, the NVS
+// storage and the persistence blobs; the frame path is the portable SyncSession.
+const espNow = read('src/EspNowLink.cpp');
+const session = read('src/SyncSession.cpp');
+const esp32 = [wrapper, espNow, read('src/GcmSealer.cpp'), read('src/PreferencesStorage.cpp'), read('src/SyncPersistence.cpp')].join('\n');
 const header = read('src/AtechSync.h');
 const appApi = read('src/AtechSyncApp.h');
 const library = JSON.parse(read('library.json'));
@@ -22,7 +27,7 @@ const lanHeader = readRoot('shared', 'AtechWifiLan', 'src', 'AtechWifiLan.h');
 const lan = readRoot('shared', 'AtechWifiLan', 'src', 'AtechWifiLan.cpp');
 
 assert.equal(library.name, 'AtechSync');
-assert.equal(library.version, '1.0.0');
+assert.equal(library.version, '1.1.0');
 
 // GATT status service shared with web-shared/atech-sync.js.
 for (const suffix of ['0300', '0301', '0302']) {
@@ -34,20 +39,20 @@ for (const needle of ['esp_now_init', 'esp_now_register_recv_cb', 'esp_now_regis
                       'esp_now_is_peer_exist', 'esp_wifi_set_channel', 'esp_wifi_get_channel', 'mbedtls_gcm_setkey',
                       'mbedtls_gcm_auth_decrypt', 'mbedtls_gcm_crypt_and_tag', 'esp_fill_random', 'xSemaphoreCreateRecursiveMutex',
                       '"atech_sync"', '"peers"', '"state"', 'setRadioHold(true)', 'coreSetAppIdleHook(']) {
-  assert.ok(wrapper.includes(needle), `AtechSync.cpp must use ${needle}`);
+  assert.ok(esp32.includes(needle), `the ESP32 side of AtechSync must use ${needle}`);
 }
-assert.doesNotMatch(wrapper, /esp_now_set_pmk|encrypt = true/, 'link-layer LMK encryption is not used; frames are sealed with AES-GCM');
+assert.doesNotMatch(esp32, /esp_now_set_pmk|encrypt = true/, 'link-layer LMK encryption is not used; frames are sealed with AES-GCM');
 
 // Callback discipline: the ESP-NOW callbacks only enqueue; the main loop does the crypto.
-const recvCb = wrapper.match(/void AtechSync::Impl::onEspNowReceive\([\s\S]*?\n\}/);
+const recvCb = espNow.match(/void EspNowLink::onEspNowReceive\([\s\S]*?\n\}/);
 assert.ok(recvCb, 'the receive callback must be named onEspNowReceive');
 assert.match(recvCb[0], /xQueueSend\(/, 'the receive callback enqueues');
 assert.doesNotMatch(recvCb[0], /mbedtls|engine\.|Serial\./, 'the receive callback does no crypto, engine work or printing');
-assert.doesNotMatch(wrapper, /xQueueSendFromISR/, 'ESP-NOW callbacks run on a task, not an ISR');
+assert.doesNotMatch(esp32, /xQueueSendFromISR/, 'ESP-NOW callbacks run on a task, not an ISR');
 
 // Unknown senders are dropped before decoding: the key lookup gates the unseal.
-const receivePath = wrapper.match(/void handleFrame\([\s\S]*?\n  \}/);
-assert.ok(receivePath, 'handleFrame must exist');
+const receivePath = session.match(/void SyncSession::onFrame\([\s\S]*?\n\}/);
+assert.ok(receivePath, 'SyncSession::onFrame (the frame path) must exist');
 assert.ok(receivePath[0].indexOf('peerFor(') < receivePath[0].indexOf('unseal('), 'the peer (or pairing) key is chosen before unseal');
 assert.ok(receivePath[0].includes('pairingOpen('), 'an unknown sender is only tried against the open pairing key');
 
@@ -60,7 +65,7 @@ for (const [name, value] of [['HELLO_INTERVAL_MS', 3000], ['CONNECT_TIMEOUT_MS',
 }
 
 // The pairing key is a secret: it is printed only inside the pairing code the user asked for.
-for (const line of wrapper.split('\n').filter(l => /Serial\.print/.test(l))) {
+for (const line of esp32.split('\n').filter(l => /Serial\.print/.test(l))) {
   assert.doesNotMatch(line, /hexEncode\(\w*[kK]ey/, `a Serial line must not print a key: ${line.trim()}`);
 }
 
@@ -82,7 +87,7 @@ assert.match(appHeader, /#include "AtechSyncApp\.h"/, 'AtechApp.h must include t
 // Core hook: notifications reach the app task between appLoop() calls.
 assert.match(coreHeader, /void coreSetAppIdleHook\(void \(\*hook\)\(\)\);/);
 assert.match(core, /appLoop\(\);\s*\n\s*if \(appIdleHook\) appIdleHook\(\);/, 'the idle hook runs right after appLoop()');
-assert.match(core, /ATECH_CORE_VERSION\[\]\s*=\s*"1\.3\.0"/);
+assert.match(core, /ATECH_CORE_VERSION\[\]\s*=\s*"1\.4\.0"/);
 
 // Wi-Fi: the driver stays started for ESP-NOW even without credentials.
 assert.match(lanHeader, /void setRadioHold\(bool hold\);/);
@@ -125,7 +130,7 @@ for (const demo of ['demo1-custom-gatt', 'demo2-bleota-library']) {
   }
   assert.doesNotMatch(app, /#include\s+["<](?!AtechApp\.h)/, `${demo} user_app.cpp includes only AtechApp.h`);
 }
-assert.doesNotMatch(wrapper, /demo\.power|led\./, 'the communication layer knows nothing about the demo application');
+assert.doesNotMatch(esp32, /demo\.power|led\./, 'the communication layer knows nothing about the demo application');
 assert.doesNotMatch(read('src/SyncEngine.cpp'), /demo\.power|button/, 'the engine knows nothing about the demo application');
 
 // The model learns the application API.
@@ -146,10 +151,12 @@ assert.match(wrapper, /String bleStatusJson\(/, 'a compact status for the BLE re
 assert.match(wrapper, /characteristic->setValue\(impl->bleStatusJson\(\)\)/, 'the status characteristic serves the compact payload');
 assert.match(wrapper.match(/String bleStatusJson\([\s\S]*?\n  \}/)[0], /BLE_STATUS_BUDGET/, 'the compact payload enforces the budget while adding state entries');
 // Re-pairing while paired: a PAIR_REQ from a known peer is retried against the open pairing key.
-const frameHandler = wrapper.match(/void handleFrame\([\s\S]*?\n  \}/)[0];
-assert.ok((frameHandler.match(/engine\.pairingKey\(\)/g) || []).length >= 2, 'handleFrame tries the pairing key for a PAIR_REQ from a known peer too');
+const frameHandler = receivePath[0];
+assert.ok((frameHandler.match(/engine\.pairingKey\(\)/g) || []).length >= 2, 'onFrame tries the pairing key for a PAIR_REQ from a known peer too');
 // A channel hop forces a HELLO on the new channel.
-assert.match(wrapper.match(/void setChannel\([\s\S]*?\n  \}/)[0], /engine\.forceHello\(\)/, 'setChannel forces a heartbeat');
+const setChannel = espNow.match(/void EspNowLink::setChannel\([\s\S]*?\n\}/);
+assert.ok(setChannel && /onLinkChanged\(/.test(setChannel[0]), 'setChannel tells the sync layer the link changed');
+assert.match(session.match(/void SyncSession::onLinkChanged\([\s\S]*?\n\}/)[0], /engine\.forceHello\(\)/, 'a link change forces a heartbeat');
 assert.match(read('src/SyncEngine.h'), /void forceHello\(\);/);
 // NVS writes happen outside the engine mutex; lock-timeout fallbacks never read engine state.
 assert.match(wrapper, /void flushPersistence\(/, 'persistence runs in its own step');
@@ -161,5 +168,12 @@ for (const fn of ['String statusJson()', 'String compactStatusJson()', 'String b
   assert.match(body.slice(0, 400), /if \(!guard\.held\) return/, `${fn} honours a lock timeout`);
 }
 assert.match(wrapper, /volatile bool cachedPaired/, 'isPaired/isConnected read cached flags, never the engine without the lock');
+// Link peer entries follow the engine's peer table (both local and remote unpair), never the send path:
+// the engine transmits UNPAIR before it reports the removal, so a removal from the send path would be undone.
+const onPeerBody = wrapper.match(/void onPeer\(const SyncPeer &peer, PeerState previous\) override \{[\s\S]*?\n  \}/);
+assert.ok(onPeerBody, 'Impl::onPeer must exist');
+assert.match(onPeerBody[0], /link->removePeer\(peer\.mac\)/, 'a removed peer leaves the link');
+assert.match(onPeerBody[0], /link->addPeer\(peer\.mac\)/, 'a new peer becomes reachable on the link');
+assert.doesNotMatch(session, /addPeer\(/, 'the session never adds link peers (sending an UNPAIR would re-add the peer being removed)');
 
 console.log('AtechSync wiring structure tests passed');

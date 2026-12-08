@@ -10,7 +10,7 @@ function makeStore({responses, compileResults = [], config = tempConfig()}) {
   const provider = fakeProvider(responses);
   const workspace = fakeWorkspace(compileResults);
   const store = new JobStore({config, provider, deps: {
-    prepareWorkspace: workspace.prepareWorkspace, compileWorkspace: workspace.compileWorkspace,
+    prepareWorkspace: workspace.prepareWorkspace, compileWorkspace: workspace.compileWorkspace, releaseWorkspace: workspace.releaseWorkspace,
     readApiHeader: () => '// header\n',
   }});
   return {store, provider, workspace, config};
@@ -195,4 +195,51 @@ test('an image without the provisioning service marker fails validation', async 
   assert.equal(done.state, 'failed');
   assert.match(done.error, /ATECH-PROV/);
   assert.equal(done.firmware, null);
+});
+
+test('the model receives the complete sync API header, not just the core one', () => {
+  const config = tempConfig();
+  const store = new JobStore({config, provider: fakeProvider([])});
+  const header = store.deps.readApiHeader(config);
+  assert.match(header, /AtechAppApi\.h/);
+  assert.match(header, /AtechSyncApp\.h/);
+  assert.match(header, /namespace sync[\s\S]*bool onChange\(ChangeCallback/);
+  assert.match(header, /bool ready\(\);/);
+  assert.ok(header.indexOf('class Led') < header.indexOf('namespace sync'), 'the core API comes first');
+});
+
+test('a project job gets the role context and a repair round for a contract violation', async () => {
+  const contract = {keys: [{key: 'demo.power', type: 'bool', writers: ['left', 'right'], readers: ['left', 'right']}], events: []};
+  const project = {id: 'p1', name: 'Doorbell', rev: 1, role: 'left', roles: [{role: 'left', demo: 1}, {role: 'right', demo: 1}], contract};
+  const bad = {name: 'Bad', summary: 's', code: GOOD_CODE.replace('led.set(0, 0, 40);', 'atech::sync::setBool("other.key", true);')};
+  const good = {name: 'Good', summary: 's', code: GOOD_CODE.replace('led.set(0, 0, 40);', 'atech::sync::setBool("demo.power", true);')};
+  const {store, provider, workspace} = makeStore({responses: [bad, good]});
+  const job = store.create({demo: 1, prompt: 'Toggle the light', project});
+  assert.deepEqual(job.project, project);
+  const done = await store.run(job.id);
+  assert.equal(done.state, 'ready', done.error);
+  assert.equal(done.attempt, 2);
+  assert.equal(workspace.compiled.length, 1, 'a contract violation is repaired without compiling');
+  assert.match(provider.calls[0].system, /## Multi-board project[\s\S]*role `left`[\s\S]*`demo\.power`/);
+  assert.match(provider.calls[0].messages[0].content, /role left of project Doorbell \(revision 1\)/);
+  assert.match(provider.calls[1].messages[2].content, /not declared in the project contract/);
+  assert.equal(store.list(1)[0].project.role, 'left');
+});
+
+test('each job holds the per-demo workspace for its id and releases it once the job is done', async () => {
+  const {store, workspace, config} = makeStore({responses: [ok()]});
+  const job = store.create({demo: 1, prompt: 'Blink'});
+  const done = await store.run(job.id);
+  assert.equal(done.state, 'ready', done.error);
+  assert.equal(workspace.prepared[0].slot, job.id);
+  assert.deepEqual(workspace.released, [{demo: 1, slot: job.id}]);
+  assert.ok(fs.existsSync(path.join(config.buildsDir, 'jobs', job.id, 'firmware.bin')), 'the artifact lives with the job, not in the workspace');
+  assert.ok(fs.existsSync(path.join(config.buildsDir, 'jobs', job.id, 'attempt-1', 'user_app.cpp')), 'the sources live with the job too');
+});
+
+test('a failed job also releases the workspace', async () => {
+  const {store, workspace} = makeStore({responses: [ok()], compileResults: [{ok: false}, {ok: false}, {ok: false}, {ok: false}]});
+  const done = await store.run(store.create({demo: 2, prompt: 'Blink'}).id);
+  assert.equal(done.state, 'failed');
+  assert.deepEqual(workspace.released, [{demo: 2, slot: done.id}]);
 });

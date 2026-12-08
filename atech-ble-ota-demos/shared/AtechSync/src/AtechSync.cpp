@@ -1,41 +1,45 @@
-// AtechSync.cpp: see AtechSync.h. Frame layout (shared with builder/lib/fake-sync.js, which
-// models the observable behaviour, not the bytes):
+// AtechSync.cpp: see AtechSync.h. The ESP32 composition of the sync layer:
 //
-//   [0xA7 0x53][version 1][type][flags][iv 12] [ciphertext][tag 16]
+//   SyncEngine (portable protocol)  <-- SyncSession (keys, sealing, counters) --> SyncLink (EspNowLink)
+//        ^                                  ^ FrameSealer (GcmSealer)
+//        | SyncPersistence  <-- SyncStorage (PreferencesStorage, NVS "atech_sync": "peers", "state")
+//        | PeerDirectory (logical ids; "ATECH-<MAC>" by default)
+//   this file: the engine lock, the notification queue to the application task (SyncAppBridge),
+//              command(), status JSON, the GATT status service and the serial console.
 //
-// The 17-byte header is the GCM additional data; the key is the 16-byte pairing key of the
-// peer (AES-128). An unknown sender is tried against the open pairing key only for a PAIR_REQ;
-// anything else from an unknown MAC is dropped before any parsing. ESP-NOW's own LMK encryption
-// is deliberately not used (see BOARD_SYNC.md): the GCM layer gives the same protection without
-// the "both sides must switch to encrypted before any frame passes" state that makes the pairing
-// handshake fragile.
+// Frame layout (shared with builder/lib/fake-sync.js, which models the observable behaviour, not the
+// bytes): [0xA7 0x53][version 1][type][flags][iv 12] [ciphertext][tag 16]; see SyncFrame.h. ESP-NOW's
+// own LMK encryption is deliberately not used (see BOARD_SYNC.md): the GCM layer gives the same
+// protection without the "both sides must switch to encrypted before any frame passes" state that
+// makes the pairing handshake fragile.
 #include "AtechSync.h"
 #include "AtechSyncApp.h"
+#include "EspNowLink.h"
+#include "GcmSealer.h"
+#include "PeerDirectory.h"
+#include "PreferencesStorage.h"
+#include "SyncAppBridge.h"
 #include "SyncEngine.h"
+#include "SyncPersistence.h"
+#include "SyncSession.h"
 
 #include <AtechCore.h>
-#include <AtechWifiLan.h>
 #include <BLEDevice.h>
 #include <BLEServer.h>
 #include <BLEUtils.h>
 #if defined(CONFIG_BLUEDROID_ENABLED)
 #include <BLE2902.h>
 #endif
-#include <Preferences.h>
-#include <WiFi.h>
-#include <esp_mac.h>
-#include <esp_now.h>
 #include <esp_random.h>
-#include <esp_wifi.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/queue.h>
 #include <freertos/semphr.h>
-#include <mbedtls/gcm.h>
 
 #include <stdlib.h>
 #include <string.h>
 
 using namespace atech::syncproto;
+using atech::sync::SyncAppBridge;
 
 namespace {
 
@@ -43,30 +47,14 @@ constexpr char SERVICE_UUID[] = "a7ec0300-2e47-4dd2-82a4-9c2cf6eaa001";
 constexpr char STATUS_UUID[] = "a7ec0301-2e47-4dd2-82a4-9c2cf6eaa001";
 constexpr char CHANGE_UUID[] = "a7ec0302-2e47-4dd2-82a4-9c2cf6eaa001";
 constexpr char CODE_PREFIX[] = "ATSYNC1-";
-constexpr size_t RX_QUEUE_DEPTH = 12;
 constexpr size_t NOTIFY_QUEUE_DEPTH = 16;
-constexpr size_t MAX_CALLBACKS = 4;
 constexpr size_t PENDING_CHANGES = 4;
-constexpr uint32_t ESPNOW_RETRY_MS = 2000;
-constexpr uint32_t POLICY_INTERVAL_MS = 250;
 constexpr size_t SERIAL_LINE_MAX = 160;
-constexpr size_t PEER_RECORD = 6 + KEY_BYTES + 1 + 1;
-constexpr size_t PEERS_BLOB = 1 + MAX_PEERS * PEER_RECORD;
-constexpr size_t STATE_BLOB = 1 + MAX_KEYS * (1 + MAX_KEY + 1 + 1 + MAX_VALUE + 4 + 6);
 constexpr TickType_t LOCK_WAIT = pdMS_TO_TICKS(1000);
 // The GATT status read must stay under the attribute cap (512 bytes under NimBLE, 600 under
 // Bluedroid); BLECharacteristic::setValue silently keeps the old value past it.
 constexpr size_t BLE_STATUS_BUDGET = 440;
 const char HEX_DIGITS[] = "0123456789abcdef";
-
-// Posted by the ESP-NOW callbacks (Wi-Fi task) to the main loop.
-struct RxItem {
-  uint8_t kind;          // 0 frame, 1 send status
-  uint8_t mac[6];
-  uint8_t status;
-  uint8_t len;
-  uint8_t data[MAX_FRAME];
-};
 
 // Posted by the engine (main loop or app task, under the lock) to the application task.
 struct Notification {
@@ -78,6 +66,16 @@ struct Notification {
   char value[MAX_VALUE + 1];
   uint8_t source[6];
 };
+
+// The application callback registry. It lives here, outside the module instance, so an appSetup()
+// that runs before AtechSync::begin() (the application task is started by the core) registers into
+// the same table the module later dispatches to.
+SyncAppBridge &appBridge() {
+  static SyncAppBridge bridge;
+  return bridge;
+}
+
+uint32_t clockMillis() { return static_cast<uint32_t>(millis()); }
 
 String hexEncode(const uint8_t *bytes, size_t length, bool upper = false) {
   String out;
@@ -105,16 +103,6 @@ bool hexDecode(const String &text, uint8_t *out, size_t length) {
     out[i] = uint8_t(hi * 16 + lo);
   }
   return true;
-}
-
-void boardId(const uint8_t mac[6], char out[20]) {
-  snprintf(out, 20, "ATECH-%02X%02X%02X%02X%02X%02X", mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
-}
-
-String boardIdString(const uint8_t mac[6]) {
-  char text[20];
-  boardId(mac, text);
-  return String(text);
 }
 
 String percentDecode(const String &text) {
@@ -188,47 +176,34 @@ ValueType inferType(const String &value) {
 
 }  // namespace
 
-struct AtechSync::Impl : public SyncTransport, public SyncListener {
+struct AtechSync::Impl : public SyncListener {
   AtechSyncConfig config = {};
   String preferencesNamespace;
   String error;
   bool initialized = false;
-  bool espNowReady = false;
-  uint32_t nextEspNowAttemptMs = 0;
-  uint32_t nextPolicyMs = 0;
 
+  // The protocol and its transport pieces. The pieces are chosen in begin(): the configuration may
+  // inject any SyncLink, FrameSealer or SyncStorage; the defaults are ESP-NOW, AES-GCM and NVS.
+  SyncSession session;
   SyncEngine engine;
+  SyncPersistence persistence;
+  PeerDirectory directory;
+  GcmSealer gcm;
+  EspNowLink *ownedLink = nullptr;
+  PreferencesStorage *ownedStorage = nullptr;
+  SyncLink *link = nullptr;
+  FrameSealer *sealer = nullptr;
+  SyncStorage *storage = nullptr;
+
   SemaphoreHandle_t lock = nullptr;
-  QueueHandle_t rxQueue = nullptr;
   QueueHandle_t notifyQueue = nullptr;
   uint8_t mac[6] = {};
-  uint8_t ivSalt[4] = {};
-  uint64_t ivCounter = 0;
-  mbedtls_gcm_context gcm;
-  bool gcmReady = false;
-
-  // Persistence (main loop only): blobs are staged under the lock and written to NVS after it.
-  bool peersDirty = false;
-  uint32_t storeDirtySinceMs = 0;
-  bool flushPeers = false;
-  bool flushState = false;
-  size_t peersBlobLen = 0;
-  size_t stateBlobLen = 0;
-  uint8_t peersBlob[PEERS_BLOB];
-  uint8_t stateBlob[STATE_BLOB];
   // Snapshot for callers that must never block on the engine lock.
   volatile bool cachedPaired = false;
   volatile bool cachedConnected = false;
 
   // Pairing code (main loop; read under the lock).
   String pairingCode;
-
-  // Channel policy.
-  uint8_t channel = 0;
-  bool channelMismatch = false;
-  bool staConnected = false;
-  uint32_t lastHopMs = 0;
-  uint8_t hopChannel = 0;
 
   // BLE status service.
   BLECharacteristic *statusChar = nullptr;
@@ -240,25 +215,21 @@ struct AtechSync::Impl : public SyncTransport, public SyncListener {
   char line[SERIAL_LINE_MAX];
   size_t lineLength = 0;
 
-  // Counters the engine does not see.
-  uint32_t authFailures = 0;
-  uint32_t unknownSenders = 0;
-  uint32_t malformedFrames = 0;
-  uint32_t rxOverflows = 0;
+  // Counters the engine and the session do not see.
   uint32_t notifyOverflows = 0;
-  uint32_t sendFailures = 0;
 
-  // Application callbacks (registered and invoked on the app task).
-  atech::sync::ChangeCallback changeCallbacks[MAX_CALLBACKS] = {};
-  size_t changeCallbackCount = 0;
-  atech::sync::EventCallback eventCallbacks[MAX_CALLBACKS] = {};
-  size_t eventCallbackCount = 0;
-  char peerIdText[20] = "";
+  // Logical ids of the paired boards, refreshed on the main loop, read by the application task.
+  char peerIdText[PEER_ID_CAP] = "";
+  char peerIds[MAX_PEERS][PEER_ID_CAP];
+  volatile size_t peerIdCount = 0;
 
-  Impl() : engine(*this, *this) { memset(line, 0, sizeof(line)); }
-  ~Impl() {
-    if (gcmReady) mbedtls_gcm_free(&gcm);
-    if (rxQueue) vQueueDelete(rxQueue);
+  Impl() : session(engine), engine(session, *this), persistence(engine) {
+    memset(line, 0, sizeof(line));
+    memset(peerIds, 0, sizeof(peerIds));
+  }
+  ~Impl() override {
+    if (ownedLink) { ownedLink->end(); delete ownedLink; }
+    delete ownedStorage;
     if (notifyQueue) vQueueDelete(notifyQueue);
     if (lock) vSemaphoreDelete(lock);
   }
@@ -271,68 +242,48 @@ struct AtechSync::Impl : public SyncTransport, public SyncListener {
     ~Guard() { if (held) impl.give(); }
   };
 
-  // ---- sealing -------------------------------------------------------------------------------
+  // ---- identities and link facts ------------------------------------------------------------------
 
-  const uint8_t *keyFor(const uint8_t peerMac[6], Type type, uint32_t nowMs) {
-    const SyncPeer *peer = engine.peerFor(peerMac);
-    if (peer) return peer->key;
-    if (type == Type::PairReq && engine.pairingOpen(nowMs)) return engine.pairingKey();
-    return nullptr;
+  String idString(const uint8_t addr[6]) {
+    char text[PEER_ID_CAP];
+    directory.idFor(addr, text);
+    return String(text);
   }
 
-  bool unseal(const uint8_t *key, const uint8_t *frame, size_t bodyLen, uint8_t *body) {
-    if (mbedtls_gcm_setkey(&gcm, MBEDTLS_CIPHER_ID_AES, key, KEY_BYTES * 8) != 0) return false;
-    return mbedtls_gcm_auth_decrypt(&gcm, bodyLen, frame + 5, IV_BYTES, frame, HEADER, frame + HEADER + bodyLen, TAG,
-                                    frame + HEADER, body) == 0;
+  LinkStatus linkStatus() const {
+    if (link) return link->status();
+    LinkStatus none = {};
+    return none;
   }
 
-  void ensureEspNowPeer(const uint8_t peerMac[6]) {
-    if (esp_now_is_peer_exist(peerMac)) return;
-    esp_now_peer_info_t info = {};
-    memcpy(info.peer_addr, peerMac, 6);
-    info.channel = 0;              // the channel the station is on right now
-    info.ifidx = WIFI_IF_STA;
-    info.encrypt = false;          // sealed above the link layer instead
-    esp_now_add_peer(&info);
-  }
-
-  // SyncTransport: seal the plaintext body and hand it to ESP-NOW.
-  bool send(const uint8_t peerMac[6], Type type, const uint8_t *body, size_t len) override {
-    if (!espNowReady || len > MAX_BODY) return false;
-    const uint8_t *key = keyFor(peerMac, type, millis());
-    if (!key) return false;
-    uint8_t frame[MAX_FRAME];
-    frame[0] = MAGIC0; frame[1] = MAGIC1; frame[2] = PROTOCOL; frame[3] = static_cast<uint8_t>(type); frame[4] = 0;
-    memcpy(frame + 5, ivSalt, 4);
-    ++ivCounter;
-    for (int i = 0; i < 8; ++i) frame[9 + i] = uint8_t(ivCounter >> (8 * i));
-    if (mbedtls_gcm_setkey(&gcm, MBEDTLS_CIPHER_ID_AES, key, KEY_BYTES * 8) != 0) return false;
-    if (mbedtls_gcm_crypt_and_tag(&gcm, MBEDTLS_GCM_ENCRYPT, len, frame + 5, IV_BYTES, frame, HEADER, body, frame + HEADER, TAG,
-                                  frame + HEADER + len) != 0) return false;
-    ensureEspNowPeer(peerMac);
-    const esp_err_t result = esp_now_send(peerMac, frame, HEADER + len + TAG);
-    if (result != ESP_OK) sendFailures++;
-    return result == ESP_OK;
-  }
-
-  // Main loop: a frame from the radio. The sender's key is chosen before anything is decrypted;
-  // only a PAIR_REQ from an unknown MAC is tried against the open pairing key.
-  void handleFrame(const uint8_t *src, const uint8_t *data, size_t len, uint32_t nowMs) {
-    if (len < HEADER + TAG || data[0] != MAGIC0 || data[1] != MAGIC1 || data[2] != PROTOCOL) { malformedFrames++; return; }
-    const Type type = static_cast<Type>(data[3]);
-    const SyncPeer *peer = engine.peerFor(src);
-    const uint8_t *key = peer ? peer->key : nullptr;
-    if (!key && type == Type::PairReq && engine.pairingOpen(nowMs)) key = engine.pairingKey();
-    if (!key) { unknownSenders++; return; }
-    uint8_t body[MAX_BODY];
-    const size_t bodyLen = len - HEADER - TAG;
-    if (!unseal(key, data, bodyLen, body)) {
-      // A board we already know may be pairing again with a fresh code: its PAIR_REQ is sealed
-      // with that code's key, not with the stored one.
-      const bool rePairing = type == Type::PairReq && peer && engine.pairingOpen(nowMs) && unseal(engine.pairingKey(), data, bodyLen, body);
-      if (!rePairing) { authFailures++; return; }
+  LinkPeerHint peerHint() const {
+    LinkPeerHint hint = {};
+    const SyncPeer *peer = engine.peer(0);
+    if (peer) {
+      hint.present = true;
+      memcpy(hint.address, peer->mac, 6);
+      hint.channel = peer->channel;
+      hint.confirmed = peer->confirmed;
+      hint.connected = peer->state == PeerState::Connected;
+      hint.lastRxMs = peer->lastRxMs;
     }
-    engine.receive(src, type, body, bodyLen, nowMs);
+    return hint;
+  }
+
+  // Under the lock: the cached facts the application task and the status readers use without it.
+  void refreshPeerCache() {
+    size_t count = 0;
+    for (size_t i = 0; i < MAX_PEERS; ++i) {
+      const SyncPeer *peer = engine.peer(i);
+      if (!peer) break;
+      directory.idFor(peer->mac, peerIds[count]);
+      ++count;
+    }
+    for (size_t i = count; i < MAX_PEERS; ++i) peerIds[i][0] = 0;
+    peerIdCount = count;
+    if (count) memcpy(peerIdText, peerIds[0], PEER_ID_CAP); else peerIdText[0] = 0;
+    cachedPaired = count != 0;
+    cachedConnected = engine.anyConnected();
   }
 
   // ---- SyncListener (called by the engine under the lock) ---------------------------------------
@@ -363,7 +314,7 @@ struct AtechSync::Impl : public SyncTransport, public SyncListener {
     json += F("\",\"v\":\""); json += jsonEscape(change.entry->value);
     json += F("\",\"t\":\""); json += valueTypeName(change.entry->type);
     json += F("\",\"rev\":"); json += String(change.entry->revision);
-    json += F(",\"by\":\""); json += boardIdString(change.entry->writer);
+    json += F(",\"by\":\""); json += idString(change.entry->writer);
     json += F("\",\"remote\":"); json += change.remote ? F("true") : F("false");
     json += F("}");
     queueChange(json);
@@ -381,164 +332,53 @@ struct AtechSync::Impl : public SyncTransport, public SyncListener {
     json.reserve(120);
     json += F("{\"event\":\""); json += jsonEscape(event.name);
     json += F("\",\"payload\":\""); json += jsonEscape(event.payload);
-    json += F("\",\"from\":\""); json += boardIdString(event.source);
+    json += F("\",\"from\":\""); json += idString(event.source);
     json += F("\",\"remote\":"); json += event.remote ? F("true") : F("false");
     json += F("}");
     queueChange(json);
   }
 
   void onPeer(const SyncPeer &peer, PeerState previous) override {
-    Serial.printf("[sync] peer %s: %s -> %s\n", boardIdString(peer.mac).c_str(), peerStateName(previous), peerStateName(peer.state));
+    Serial.printf("[sync] peer %s: %s -> %s\n", idString(peer.mac).c_str(), peerStateName(previous), peerStateName(peer.state));
+    // The link learns and forgets addresses with the engine's peer table, for a local and a remote
+    // unpair alike. The engine transmits UNPAIR before reporting the removal, so this is the one
+    // place a removal sticks (esp_now_del_peer in the ESP-NOW adapter).
+    if (link) {
+      if (peer.state == PeerState::None) link->removePeer(peer.mac);
+      else link->addPeer(peer.mac);
+    }
     String json;
     json.reserve(80);
-    json += F("{\"peer\":\""); json += boardIdString(peer.mac);
+    json += F("{\"peer\":\""); json += idString(peer.mac);
     json += F("\",\"state\":\""); json += peerStateName(peer.state);
     json += F("\"}");
     queueChange(json);
   }
 
-  void onPeersChanged() override { peersDirty = true; }
+  void onPeersChanged() override { persistence.markPeersDirty(); }
   void onLog(const char *text) override { Serial.printf("[sync] %s\n", text); }
 
-  // ---- persistence (main loop) -------------------------------------------------------------------
-
-  bool openPreferences(Preferences &preferences, bool readOnly) {
-    if (preferences.begin(preferencesNamespace.c_str(), readOnly)) return true;
-    preferences.end();
-    return preferences.begin(preferencesNamespace.c_str(), false);
-  }
+  // ---- persistence -------------------------------------------------------------------------------
 
   void loadPersisted() {
-    Preferences preferences;
-    if (!openPreferences(preferences, true)) { error = F("Could not open sync storage"); return; }
-    size_t n = preferences.getBytesLength("peers");
-    if (n > 0 && n <= PEERS_BLOB && preferences.getBytes("peers", peersBlob, n) == n) {
-      const size_t count = peersBlob[0];
-      if (1 + count * PEER_RECORD == n && count <= MAX_PEERS) {
-        for (size_t i = 0; i < count; ++i) {
-          const uint8_t *record = peersBlob + 1 + i * PEER_RECORD;
-          engine.addStoredPeer(record, record + 6, record[6 + KEY_BYTES], record[7 + KEY_BYTES] != 0);
-        }
-      } else {
-        Serial.println(F("[sync] stored peer table is corrupt; ignoring it"));
-      }
+    const SyncPersistence::Loaded loaded = persistence.load(*storage);
+    if (ownedStorage && ownedStorage->openFailed()) { error = F("Could not open sync storage"); return; }
+    if (loaded == SyncPersistence::Loaded::PeersCorrupt || loaded == SyncPersistence::Loaded::Both) {
+      Serial.println(F("[sync] stored peer table is corrupt; ignoring it"));
     }
-    n = preferences.getBytesLength("state");
-    if (n > 0 && n <= STATE_BLOB && preferences.getBytes("state", stateBlob, n) == n) {
-      if (!engine.store().deserialize(stateBlob, n)) Serial.println(F("[sync] stored state table is corrupt; starting empty"));
-    }
-    preferences.end();
-  }
-
-  // Under the lock: serialize what changed into the member buffers (main loop owned).
-  void stagePersistence(uint32_t nowMs) {
-    if (peersDirty) {
-      peersDirty = false;
-      size_t count = 0;
-      for (size_t i = 0; i < MAX_PEERS; ++i) {
-        const SyncPeer *peer = engine.peer(i);
-        if (!peer) break;
-        uint8_t *record = peersBlob + 1 + count * PEER_RECORD;
-        memcpy(record, peer->mac, 6);
-        memcpy(record + 6, peer->key, KEY_BYTES);
-        record[6 + KEY_BYTES] = peer->channel;
-        record[7 + KEY_BYTES] = peer->confirmed ? 1 : 0;
-        ++count;
-      }
-      peersBlob[0] = uint8_t(count);
-      peersBlobLen = 1 + count * PEER_RECORD;
-      flushPeers = true;
-    }
-    if (engine.storeDirty() && !storeDirtySinceMs) storeDirtySinceMs = nowMs ? nowMs : 1;
-    if (engine.storeDirty() && storeDirtySinceMs && nowMs - storeDirtySinceMs >= PERSIST_DEBOUNCE_MS) {
-      stateBlobLen = engine.store().serialize(stateBlob, sizeof(stateBlob));
-      engine.storePersisted();
-      storeDirtySinceMs = 0;
-      flushState = true;
+    if (loaded == SyncPersistence::Loaded::StateCorrupt || loaded == SyncPersistence::Loaded::Both) {
+      Serial.println(F("[sync] stored state table is corrupt; starting empty"));
     }
   }
 
   // Outside the lock: the NVS writes (milliseconds, more on a page erase) never stall the app task
   // or the Bluetooth host task waiting for the engine.
-  void flushPersistence() {
-    if (!flushPeers && !flushState) return;
-    Preferences preferences;
-    if (!openPreferences(preferences, false)) { flushPeers = flushState = false; return; }
-    if (flushPeers) {
-      flushPeers = false;
-      if (peersBlob[0] == 0) preferences.remove("peers");
-      else preferences.putBytes("peers", peersBlob, peersBlobLen);
-    }
-    if (flushState) {
-      flushState = false;
-      if (stateBlobLen == 0) preferences.remove("state");
-      else preferences.putBytes("state", stateBlob, stateBlobLen);
-    }
-    preferences.end();
-  }
-
-  // ---- ESP-NOW lifecycle and channel policy (main loop) -----------------------------------------
-
-  static void onEspNowReceive(const esp_now_recv_info_t *info, const uint8_t *data, int len);
-  static void onEspNowSent(const esp_now_send_info_t *info, esp_now_send_status_t status);
-
-  void ensureEspNow(uint32_t nowMs) {
-    const wifi_mode_t mode = WiFi.getMode();
-    if (mode == WIFI_OFF) {
-      if (espNowReady) { espNowReady = false; Serial.println(F("[sync] Wi-Fi driver stopped; ESP-NOW paused")); }
-      if (static_cast<int32_t>(nowMs - nextEspNowAttemptMs) < 0) return;
-      nextEspNowAttemptMs = nowMs + ESPNOW_RETRY_MS;
-      if (config.lan) config.lan->setRadioHold(true); else WiFi.mode(WIFI_STA);
-      return;
-    }
-    if (espNowReady || static_cast<int32_t>(nowMs - nextEspNowAttemptMs) < 0) return;
-    nextEspNowAttemptMs = nowMs + ESPNOW_RETRY_MS;
-    const esp_err_t result = esp_now_init();
-    if (result != ESP_OK) { Serial.printf("[sync] esp_now_init failed: %s\n", esp_err_to_name(result)); return; }
-    esp_now_register_recv_cb(onEspNowReceive);
-    esp_now_register_send_cb(onEspNowSent);
-    espNowReady = true;
-    for (size_t i = 0; i < MAX_PEERS; ++i) { const SyncPeer *peer = engine.peer(i); if (peer) ensureEspNowPeer(peer->mac); }
-    Serial.printf("[sync] ESP-NOW ready on %s, channel %u\n", boardIdString(mac).c_str(), channel);
-  }
-
-  void setChannel(uint8_t target) {
-    if (target < 1 || target > 13 || target == channel) return;
-    if (esp_wifi_set_channel(target, WIFI_SECOND_CHAN_NONE) != ESP_OK) {
-      esp_wifi_set_promiscuous(true);
-      esp_wifi_set_channel(target, WIFI_SECOND_CHAN_NONE);
-      esp_wifi_set_promiscuous(false);
-    }
-    channel = target;
-    engine.setChannel(channel);
-    engine.forceHello();   // announce ourselves on the new channel at once
-  }
-
-  void channelPolicy(uint32_t nowMs) {
-    uint8_t primary = 0;
-    wifi_second_chan_t second = WIFI_SECOND_CHAN_NONE;
-    if (esp_wifi_get_channel(&primary, &second) == ESP_OK && primary) { channel = primary; engine.setChannel(channel); }
-    staConnected = config.lan ? config.lan->isConnected() : WiFi.isConnected();
-    const bool apActive = (WiFi.getMode() & WIFI_MODE_AP) != 0;
-    const bool radioFree = !staConnected && !apActive && espNowReady;
-    const SyncPeer *peer = engine.peer(0);
-    channelMismatch = peer && peer->channel && channel && peer->channel != channel && !radioFree;
-    if (!radioFree || !peer) { hopChannel = 0; return; }
-    if (peer->state == PeerState::Connected) { hopChannel = 0; return; }
-    const uint32_t silentMs = peer->lastRxMs ? nowMs - peer->lastRxMs : HOP_AFTER_MS + 1;
-    if (!peer->confirmed || silentMs < HOP_AFTER_MS) {
-      if (peer->channel) setChannel(peer->channel);   // the channel the pairing code or the last HELLO named
-      return;
-    }
-    if (nowMs - lastHopMs < HOP_DWELL_MS) return;
-    hopChannel = hopChannel ? uint8_t(hopChannel % 13 + 1) : (peer->channel ? peer->channel : 1);
-    lastHopMs = nowMs;
-    setChannel(hopChannel);
-  }
+  void flushPersistence() { persistence.flush(*storage); }
 
   // ---- commands -----------------------------------------------------------------------------------
 
   String buildCode(const uint8_t key[KEY_BYTES]) {
+    const uint8_t channel = linkStatus().channel;
     String code = CODE_PREFIX;
     code += hexEncode(mac, 6, true);
     code += '-';
@@ -574,7 +414,7 @@ struct AtechSync::Impl : public SyncTransport, public SyncListener {
     Guard guard(*this);
     if (!guard.held) { why = F("Busy"); return false; }
     if (!engine.set(key.c_str(), type, value.c_str(), millis())) { why = F("The state table is full (16 keys)"); return false; }
-    if (!storeDirtySinceMs) storeDirtySinceMs = millis() ? millis() : 1;
+    persistence.noteStoreChanged(millis());
     return true;
   }
 
@@ -607,15 +447,15 @@ struct AtechSync::Impl : public SyncTransport, public SyncListener {
       if (!engine.pairWith(peerMac, key, peerChannel, millis())) { result.error = F("Peer table full; unpair first"); return result; }
       engine.closePairing();
       pairingCode = "";
-      if (espNowReady) ensureEspNowPeer(peerMac);
+      link->addPeer(peerMac);
       result.ok = true;
-      Serial.printf("[sync] pairing with %s (channel %u); waiting for its answer\n", boardIdString(peerMac).c_str(), peerChannel);
+      Serial.printf("[sync] pairing with %s (channel %u); waiting for its answer\n", idString(peerMac).c_str(), peerChannel);
       return result;
     }
     if (op == "unpair") {
       Guard guard(*this);
       if (!guard.held) { result.error = F("Busy"); return result; }
-      engine.unpairAll(millis());
+      engine.unpairAll(millis());   // onPeer() drops each link entry after its UNPAIR has left
       pairingCode = "";
       result.ok = true;
       Serial.println(F("[sync] unpaired"));
@@ -667,22 +507,24 @@ struct AtechSync::Impl : public SyncTransport, public SyncListener {
     const uint32_t now = millis();
     const SyncPeer *first = engine.peer(0);
     const bool paused = engine.paused();
+    const LinkStatus radio = linkStatus();
+    const SessionCounters &counters = session.counters();
     String json;
     json.reserve(760);
     json += F("{\"sync\":1,\"id\":\""); json += atech::deviceId();
     json += F("\",\"mac\":\""); json += hexEncode(mac, 6, true);
-    json += F("\",\"channel\":"); json += String(channel);
-    json += F(",\"wifi\":"); json += staConnected ? F("true") : F("false");
-    json += F(",\"radio\":"); json += espNowReady ? F("true") : F("false");
+    json += F("\",\"channel\":"); json += String(radio.channel);
+    json += F(",\"wifi\":"); json += radio.networkConnected ? F("true") : F("false");
+    json += F(",\"radio\":"); json += radio.ready ? F("true") : F("false");
     json += F(",\"paused\":"); json += paused ? F("true") : F("false");
     json += F(",\"pairingOpen\":"); json += engine.pairingOpen(now) ? F("true") : F("false");
     json += F(",\"pairingCode\":\""); json += engine.pairingOpen(now) ? pairingCode : String();
     json += F("\",\"paired\":"); json += first ? F("true") : F("false");
     json += F(",\"connected\":"); json += first && first->state == PeerState::Connected ? F("true") : F("false");
-    json += F(",\"peer\":\""); json += first ? boardIdString(first->mac) : String();
+    json += F(",\"peer\":\""); json += first ? idString(first->mac) : String();
     json += F("\",\"peerState\":\""); json += first ? peerStateName(first->state) : "none";
     json += F("\",\"peerChannel\":"); json += String(first ? first->channel : 0);
-    json += F(",\"channelMismatch\":"); json += channelMismatch ? F("true") : F("false");
+    json += F(",\"channelMismatch\":"); json += radio.channelMismatch ? F("true") : F("false");
     json += F(",\"lastAckAgoMs\":"); json += first && first->lastAckMs ? String(now - first->lastAckMs) : String(-1);
     json += F(",\"lastSeenAgoMs\":"); json += first && first->lastRxMs ? String(now - first->lastRxMs) : String(-1);
     json += F(",\"peers\":[");
@@ -690,7 +532,7 @@ struct AtechSync::Impl : public SyncTransport, public SyncListener {
       const SyncPeer *peer = engine.peer(i);
       if (!peer) break;
       if (i) json += ',';
-      json += F("{\"id\":\""); json += boardIdString(peer->mac);
+      json += F("{\"id\":\""); json += idString(peer->mac);
       json += F("\",\"state\":\""); json += peerStateName(peer->state);
       json += F("\",\"confirmed\":"); json += peer->confirmed ? F("true") : F("false");
       json += F(",\"channel\":"); json += String(peer->channel);
@@ -705,7 +547,7 @@ struct AtechSync::Impl : public SyncTransport, public SyncListener {
       json += F("\":{\"v\":\""); json += jsonEscape(entry->value);
       json += F("\",\"t\":\""); json += valueTypeName(entry->type);
       json += F("\",\"rev\":"); json += String(entry->revision);
-      json += F(",\"by\":\""); json += boardIdString(entry->writer);
+      json += F(",\"by\":\""); json += idString(entry->writer);
       json += F("\"}");
     }
     const SyncStats &stats = engine.stats();
@@ -719,12 +561,12 @@ struct AtechSync::Impl : public SyncTransport, public SyncListener {
     json += F(",\"stale\":"); json += String(stats.stale);
     json += F(",\"rejected\":"); json += String(stats.rejected);
     json += F(",\"forwarded\":"); json += String(stats.forwarded);
-    json += F(",\"authFailures\":"); json += String(authFailures);
-    json += F(",\"unknownSenders\":"); json += String(unknownSenders);
-    json += F(",\"malformed\":"); json += String(malformedFrames);
-    json += F(",\"rxOverflows\":"); json += String(rxOverflows);
+    json += F(",\"authFailures\":"); json += String(counters.authFailures);
+    json += F(",\"unknownSenders\":"); json += String(counters.unknownSenders);
+    json += F(",\"malformed\":"); json += String(counters.malformedFrames);
+    json += F(",\"rxOverflows\":"); json += String(radio.rxOverflows);
     json += F(",\"notifyOverflows\":"); json += String(notifyOverflows);
-    json += F(",\"sendFailures\":"); json += String(sendFailures);
+    json += F(",\"sendFailures\":"); json += String(counters.sendFailures);
     json += F("}}");
     return json;
   }
@@ -736,18 +578,19 @@ struct AtechSync::Impl : public SyncTransport, public SyncListener {
     if (!guard.held) return String(F("{\"sync\":1,\"busy\":true}"));
     const uint32_t now = millis();
     const SyncPeer *first = engine.peer(0);
+    const LinkStatus radio = linkStatus();
     String json;
     json.reserve(BLE_STATUS_BUDGET + 16);
     json += F("{\"sync\":1,\"id\":\""); json += atech::deviceId();
     json += F("\",\"paired\":"); json += first ? F("true") : F("false");
     json += F(",\"connected\":"); json += first && first->state == PeerState::Connected ? F("true") : F("false");
-    json += F(",\"peer\":\""); json += first ? boardIdString(first->mac) : String();
+    json += F(",\"peer\":\""); json += first ? idString(first->mac) : String();
     json += F("\",\"peerState\":\""); json += first ? peerStateName(first->state) : "none";
     json += F("\",\"pairingOpen\":"); json += engine.pairingOpen(now) ? F("true") : F("false");
     json += F(",\"code\":\""); json += engine.pairingOpen(now) ? pairingCode : String();
     json += F("\",\"paused\":"); json += engine.paused() ? F("true") : F("false");
-    json += F(",\"channelMismatch\":"); json += channelMismatch ? F("true") : F("false");
-    json += F(",\"channel\":"); json += String(channel);
+    json += F(",\"channelMismatch\":"); json += radio.channelMismatch ? F("true") : F("false");
+    json += F(",\"channel\":"); json += String(radio.channel);
     json += F(",\"lastAckAgoMs\":"); json += first && first->lastAckMs ? String(now - first->lastAckMs) : String(-1);
     json += F(",\"state\":{");
     const SyncStore &store = engine.store();
@@ -778,7 +621,7 @@ struct AtechSync::Impl : public SyncTransport, public SyncListener {
     json.reserve(320);
     json += F("{\"paired\":"); json += first ? F("true") : F("false");
     json += F(",\"connected\":"); json += first && first->state == PeerState::Connected ? F("true") : F("false");
-    json += F(",\"peer\":\""); json += first ? boardIdString(first->mac) : String();
+    json += F(",\"peer\":\""); json += first ? idString(first->mac) : String();
     json += F("\",\"peerState\":\""); json += first ? peerStateName(first->state) : "none";
     json += F("\",\"code\":\""); json += engine.pairingOpen(now) ? pairingCode : String();
     json += F("\",\"state\":{");
@@ -838,7 +681,7 @@ struct AtechSync::Impl : public SyncTransport, public SyncListener {
       const SyncEntry *entry = engine.get(args.c_str());
       if (!entry) Serial.printf("[sync] %s is not set\n", args.c_str());
       else Serial.printf("[sync] %s = %s (%s, revision %lu by %s)\n", entry->key, entry->value, valueTypeName(entry->type),
-                         static_cast<unsigned long>(entry->revision), boardIdString(entry->writer).c_str());
+                         static_cast<unsigned long>(entry->revision), idString(entry->writer).c_str());
       return true;
     }
     if (verb == "event") {
@@ -874,23 +717,18 @@ struct AtechSync::Impl : public SyncTransport, public SyncListener {
   void service() {
     if (!initialized) return;
     const uint32_t now = millis();
-    ensureEspNow(now);
-    RxItem item;
     {
       Guard guard(*this);
       if (guard.held) {
         engine.setPaused(config.otaBusy && config.otaBusy());
-        while (rxQueue && xQueueReceive(rxQueue, &item, 0) == pdTRUE) {
-          if (item.kind == 0) handleFrame(item.mac, item.data, item.len, now);
-          else engine.sendResult(item.mac, item.status == 0, now);
-        }
+        // The link drains its driver queue into the session (and so into the engine) here, on this
+        // task, and runs its channel policy; a channel move comes back as forceHello().
+        link->service(now, peerHint());
+        const LinkStatus radio = link->status();
+        if (radio.channel) engine.setChannel(radio.channel);
         engine.tick(now);
-        if (static_cast<int32_t>(now - nextPolicyMs) >= 0) { nextPolicyMs = now + POLICY_INTERVAL_MS; channelPolicy(now); }
-        stagePersistence(now);
-        const SyncPeer *first = engine.peer(0);
-        if (first) boardId(first->mac, peerIdText); else peerIdText[0] = 0;
-        cachedPaired = first != nullptr;
-        cachedConnected = engine.anyConnected();
+        persistence.stage(now);
+        refreshPeerCache();
       }
     }
     if (pendingCount && changeChar) {
@@ -911,14 +749,14 @@ struct AtechSync::Impl : public SyncTransport, public SyncListener {
   // ---- application task ----------------------------------------------------------------------------
 
   void dispatch(const Notification &n) {
-    char source[20];
-    boardId(n.source, source);
+    char source[PEER_ID_CAP];
+    directory.idFor(n.source, source);
     if (n.kind == 0) {
-      atech::sync::StateChange change = {n.key, valueTypeName(n.type), n.value, n.revision, source, n.remote};
-      for (size_t i = 0; i < changeCallbackCount; ++i) changeCallbacks[i](change);
+      const atech::sync::StateChange change = {n.key, valueTypeName(n.type), n.value, n.revision, source, n.remote};
+      appBridge().dispatchChange(change);
     } else {
-      atech::sync::Event event = {n.key, n.value, source, n.remote};
-      for (size_t i = 0; i < eventCallbackCount; ++i) eventCallbacks[i](event);
+      const atech::sync::Event event = {n.key, n.value, source, n.remote};
+      appBridge().dispatchEvent(event);
     }
   }
 
@@ -951,31 +789,6 @@ void appIdleHook() {
 
 }  // namespace
 
-// Runs on the Wi-Fi task: copy the frame into the queue and return. The main loop authenticates
-// and parses it.
-void AtechSync::Impl::onEspNowReceive(const esp_now_recv_info_t *info, const uint8_t *data, int len) {
-  AtechSync::Impl *impl = g_impl;
-  if (!impl || !impl->rxQueue || !info || !info->src_addr || !data || len <= 0 || len > int(MAX_FRAME)) return;
-  RxItem item;
-  item.kind = 0;
-  memcpy(item.mac, info->src_addr, 6);
-  item.status = 0;
-  item.len = uint8_t(len);
-  memcpy(item.data, data, len);
-  if (xQueueSend(impl->rxQueue, &item, 0) != pdTRUE) impl->rxOverflows++;
-}
-
-void AtechSync::Impl::onEspNowSent(const esp_now_send_info_t *info, esp_now_send_status_t status) {
-  AtechSync::Impl *impl = g_impl;
-  if (!impl || !impl->rxQueue || !info || !info->des_addr || status == ESP_NOW_SEND_SUCCESS) return;
-  RxItem item;
-  item.kind = 1;
-  memcpy(item.mac, info->des_addr, 6);
-  item.status = 1;
-  item.len = 0;
-  xQueueSend(impl->rxQueue, &item, 0);
-}
-
 AtechSync::AtechSync() : _impl(new Impl()) {}
 AtechSync::~AtechSync() { if (g_impl == _impl) g_impl = nullptr; delete _impl; }
 
@@ -985,18 +798,40 @@ bool AtechSync::begin(const AtechSyncConfig &config) {
   impl.config = config;
   impl.preferencesNamespace = config.preferencesNamespace ? config.preferencesNamespace : "atech_sync";
   impl.lock = xSemaphoreCreateRecursiveMutex();
-  impl.rxQueue = xQueueCreate(RX_QUEUE_DEPTH, sizeof(RxItem));
   impl.notifyQueue = xQueueCreate(NOTIFY_QUEUE_DEPTH, sizeof(Notification));
-  if (!impl.lock || !impl.rxQueue || !impl.notifyQueue) { impl.error = F("Could not allocate the sync queues"); return false; }
-  mbedtls_gcm_init(&impl.gcm);
-  impl.gcmReady = true;
-  esp_fill_random(impl.ivSalt, sizeof(impl.ivSalt));
+  if (!impl.lock || !impl.notifyQueue) { impl.error = F("Could not allocate the sync queues"); return false; }
+
+  // Transport pieces: injected, or the built-in ESP-NOW link, AES-GCM sealer and NVS storage.
+  impl.sealer = config.sealer;
+  if (!impl.sealer) {
+    if (!impl.gcm.begin()) { impl.error = F("Could not initialize the frame sealer"); return false; }
+    impl.sealer = &impl.gcm;
+  }
+  impl.storage = config.storage;
+  if (!impl.storage) {
+    impl.ownedStorage = new PreferencesStorage(impl.preferencesNamespace.c_str());
+    impl.storage = impl.ownedStorage;
+  }
+  impl.link = config.link;
+  if (!impl.link) {
+    impl.ownedLink = new EspNowLink(config.lan);
+    impl.link = impl.ownedLink;
+  }
+  impl.session.attach(*impl.sealer, *impl.link);
+  impl.session.setClock(clockMillis);
+  if (!impl.link->begin(impl.session, millis())) { impl.error = F("Could not start the sync link"); return false; }
+  impl.link->localAddress(impl.mac);
+
   uint32_t seed = 0;
   esp_fill_random(&seed, sizeof(seed));
-  esp_read_mac(impl.mac, ESP_MAC_WIFI_STA);
   impl.engine.begin(impl.mac, millis(), seed);
   impl.loadPersisted();
-  if (config.lan) config.lan->setRadioHold(true); else WiFi.mode(WIFI_STA);
+  for (size_t i = 0; i < MAX_PEERS; ++i) {   // stored peers are reachable as soon as the link is
+    const SyncPeer *peer = impl.engine.peer(i);
+    if (!peer) break;
+    impl.link->addPeer(peer->mac);
+  }
+
   if (config.server) {
     BLEService *service = config.server->createService(SERVICE_UUID);
     if (service) {
@@ -1012,9 +847,9 @@ bool AtechSync::begin(const AtechSyncConfig &config) {
   g_impl = &impl;
   atech::coreSetAppIdleHook(appIdleHook);
   impl.initialized = true;
+  impl.refreshPeerCache();
   const SyncPeer *first = impl.engine.peer(0);
   if (first) {
-    boardId(first->mac, impl.peerIdText);
     Serial.printf("[sync] paired with %s (%s, channel %u), %u state key(s) restored\n", impl.peerIdText,
                   first->confirmed ? "confirmed" : "pairing not finished", first->channel, unsigned(impl.engine.store().count()));
   } else {
@@ -1117,20 +952,18 @@ bool emit(const char *name, const char *payload) {
   return g_impl->engine.emit(name, payload ? payload : "", millis());
 }
 
+// Registration goes into the registry that exists before begin(): an appSetup() that runs early
+// (the application task is started by the core) is served once the module runs.
 bool onChange(ChangeCallback callback) {
-  if (!g_impl || !callback || g_impl->changeCallbackCount >= MAX_CALLBACKS) return false;
-  g_impl->changeCallbacks[g_impl->changeCallbackCount++] = callback;
-  return true;
+  return appBridge().addChangeCallback(callback);
 }
 
 bool onEvent(EventCallback callback) {
-  if (!g_impl || !callback || g_impl->eventCallbackCount >= MAX_CALLBACKS) return false;
-  g_impl->eventCallbacks[g_impl->eventCallbackCount++] = callback;
-  return true;
+  return appBridge().addEventCallback(callback);
 }
 
 bool wait(uint32_t ms) {
-  if (!g_impl) { delay(ms); return false; }
+  if (!g_impl || !g_impl->initialized) { delay(ms); return false; }
   return g_impl->drainNotifications(pdMS_TO_TICKS(ms));
 }
 
@@ -1138,6 +971,15 @@ bool peerConnected() { return g_impl && g_impl->cachedConnected; }
 bool paired() { return g_impl && g_impl->cachedPaired; }
 
 const char *peerId() { return g_impl ? g_impl->peerIdText : ""; }
+
+bool ready() { return g_impl && g_impl->initialized; }
+
+size_t peerCount() { return g_impl ? g_impl->peerIdCount : 0; }
+
+const char *peerIdAt(size_t index) {
+  if (!g_impl || index >= g_impl->peerIdCount) return "";
+  return g_impl->peerIds[index];
+}
 
 }  // namespace sync
 }  // namespace atech

@@ -12,6 +12,7 @@ const {validateImage} = require('./image');
 const workspace = require('./workspace');
 const {buildSystemPrompt, buildMessages} = require('./generate');
 const {redactSecrets} = require('./redact');
+const {checkCodeAgainstContract, describeContractForRole, normalizeContract} = require('./contracts');
 
 const STATES = ['queued', 'generating', 'compiling', 'repairing', 'validating', 'ready', 'failed'];
 const MAX_PROMPT = 4000;
@@ -42,8 +43,12 @@ function describeTransition(job) {
   return `job ${job.id} demo ${job.demo} ${job.state}${detail}`;
 }
 
+// The headers generated code compiles against: the core application API followed by the complete
+// shared-state API (AtechApp.h includes both), so the model sees every atech::sync declaration.
 function defaultReadApiHeader(config) {
-  return fs.readFileSync(path.join(config.sharedDir, 'AtechCore', 'src', 'AtechAppApi.h'), 'utf8');
+  const core = fs.readFileSync(path.join(config.sharedDir, 'AtechCore', 'src', 'AtechAppApi.h'), 'utf8');
+  const sync = fs.readFileSync(path.join(config.sharedDir, 'AtechSync', 'src', 'AtechSyncApp.h'), 'utf8');
+  return core.trimEnd() + '\n\n// ---- AtechSyncApp.h (shared state and events with paired boards) ----\n' + sync;
 }
 
 class JobStore {
@@ -55,9 +60,11 @@ class JobStore {
     this.log = log;
     this.deps = {
       checkSource,
+      checkContract: checkCodeAgainstContract,
       validateImage,
       prepareWorkspace: workspace.prepareWorkspace,
       compileWorkspace: workspace.compileWorkspace,
+      releaseWorkspace: workspace.releaseWorkspace,
       readApiHeader: () => defaultReadApiHeader(config),
       ...deps,
     };
@@ -99,12 +106,16 @@ class JobStore {
 
   // ownerId: the dashboard principal that created the build (null before ownership existed);
   // a build is visible and deployable only to its owner, like a device record.
-  create({demo, prompt, deviceId = '', ownerId = null}) {
+  // project: for a build that is one role of a multi-board project (projects.js):
+  // {id, name, rev, role, roles: [{role, demo}], contract}; the prompt gains the role's view of the
+  // contract and the generated code is checked against it like the source policy.
+  create({demo, prompt, deviceId = '', ownerId = null, project = null}) {
     const demoNumber = Number(demo);
     if (!this.config.demos[demoNumber]) throw new Error(`Unknown demo "${demo}"; use 1 or 2`);
     const text = String(prompt ?? '').trim();
     if (!text) throw new Error('A prompt is required');
     if (text.length > MAX_PROMPT) throw new Error(`The prompt must be at most ${MAX_PROMPT} characters`);
+    if (project != null && (typeof project !== 'object' || !String(project.role || '').trim())) throw new Error('A project context needs a role');
     const id = crypto.randomBytes(6).toString('hex');
     const now = new Date().toISOString();
     const job = {
@@ -114,6 +125,7 @@ class JobStore {
       summary: null, code: null, diagnostics: [], violations: [], logTail: '', firmware: null,
       error: null, createdAt: now, updatedAt: now, provider: this.provider?.name || null,
       model: this.provider?.model || null, deployments: [], usage: [],
+      project: project ? JSON.parse(JSON.stringify(project)) : null,
     };
     this.jobs.set(id, job);
     fs.mkdirSync(path.join(this.jobsDir, id), {recursive: true});
@@ -214,16 +226,22 @@ class JobStore {
     const entry = config.demos[job.demo];
     const jobDir = path.join(this.jobsDir, job.id);
     const attempts = [];
-    const system = buildSystemPrompt({demo: job.demo, apiHeader: deps.readApiHeader(config)});
+    const projectContext = job.project
+      ? describeContractForRole(normalizeContract(job.project.contract), job.project.role, (job.project.roles || []).map(r => r.role))
+      : '';
+    const system = buildSystemPrompt({demo: job.demo, apiHeader: deps.readApiHeader(config), projectContext});
     // A stock job has its code already and nobody to repair it: one attempt, no model call.
     const maxAttempts = job.static ? 1 : config.maxRepairs + 1;
+    // The job holds the demo's compile workspace (slot = job id) until it is done; the attempt directories
+    // keep its sources and build logs, the job directory its firmware.
+    let workspaceHeld = false;
 
     try {
       for (let attempt = 1; attempt <= maxAttempts; attempt++) {
         this.update(job, {state: attempt === 1 ? 'generating' : 'repairing', attempt,
                           stage: job.static ? 'Preparing the stock app' : attempt === 1 ? 'Generating firmware with the model'
                                                                        : `Repairing (attempt ${attempt} of ${maxAttempts})`});
-        const messages = buildMessages({prompt: job.prompt, demo: job.demo, deviceId: job.deviceId, attempts});
+        const messages = buildMessages({prompt: job.prompt, demo: job.demo, deviceId: job.deviceId, attempts, project: job.project});
         const generated = job.static ? {name: job.appName, summary: job.summary, code: job.code}
                                      : await provider.generate({system, messages});
         const attemptDir = path.join(jobDir, `attempt-${attempt}`);
@@ -234,11 +252,16 @@ class JobStore {
                           model: generated.model || job.model});
 
         const policy = deps.checkSource(generated.code);
-        if (!policy.ok) {
-          attempts.push({code: generated.code, diagnostics: [], violations: policy.violations, logTail: ''});
-          this.update(job, {violations: policy.violations, diagnostics: []});
+        // A project role's code must also honour the communication contract; a violation is repaired
+        // like a policy violation, before any compile.
+        const contract = job.project && job.project.contract
+          ? deps.checkContract(generated.code, job.project.contract, job.project.role) : {ok: true, violations: []};
+        const violations = [...policy.violations, ...contract.violations.map(v => ({...v, rule: `contract-${v.rule}`}))];
+        if (violations.length) {
+          attempts.push({code: generated.code, diagnostics: [], violations, logTail: ''});
+          this.update(job, {violations, diagnostics: []});
           if (attempt === maxAttempts) {
-            throw new Error(`Generated code violated the policy: ${policy.violations.map(v => v.message).join('; ')}`);
+            throw new Error(`Generated code violated the policy: ${violations.map(v => v.message).join('; ')}`);
           }
           continue;
         }
@@ -246,7 +269,8 @@ class JobStore {
         this.update(job, {state: 'compiling', stage: 'Compiling with PlatformIO', violations: [], diagnostics: [], logTail: ''});
         const meta = {buildId: job.buildId, appName: generated.name, appVersion: job.appVersion,
                       targetDeviceId: job.deviceId};
-        const {dir} = await deps.prepareWorkspace(job.demo, {code: generated.code, meta}, {config});
+        const {dir} = await deps.prepareWorkspace(job.demo, {code: generated.code, meta}, {config, slot: job.id});
+        workspaceHeld = true;
         const tail = [];
         let lastPush = 0;
         const compiled = await deps.compileWorkspace(job.demo, dir, {config, onLine: line => {
@@ -287,6 +311,11 @@ class JobStore {
       }
     } catch (error) {
       this.update(job, {state: 'failed', stage: 'Failed', error: redactSecrets(error.message || String(error)), firmware: null});
+    } finally {
+      if (workspaceHeld) {
+        await deps.releaseWorkspace(job.demo, {config, slot: job.id})
+          .catch(error => this.log(redactSecrets(`job ${job.id} could not release the demo${job.demo} workspace: ${error.message}`)));
+      }
     }
   }
 }

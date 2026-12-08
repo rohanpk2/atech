@@ -5,7 +5,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const {JobStore} = require('../lib/jobs');
 const {createServer} = require('../server');
-const {tempConfig, GOOD_CODE, fakeProvider, fakeWorkspace} = require('./helpers');
+const {tempConfig, GOOD_CODE, fakeProvider, fakeWorkspace, PROJECT_CONTRACT, LEFT_ROLE_CODE, RIGHT_ROLE_CODE} = require('./helpers');
 
 async function boot() {
   const config = tempConfig();
@@ -365,5 +365,75 @@ test('local-credentials gives the owner the hotspot password and the authorizati
   } finally {
     server.closeAllConnections();
     await new Promise(resolve => server.close(resolve));
+  }
+});
+
+test('projects: create, assign, build a revision per role and read the per-role artifacts', async () => {
+  const key = 'project-key-123';
+  const config = tempConfig({dashboardKey: key});
+  const workspace = fakeWorkspace([]);
+  const jobs = new JobStore({config, provider: fakeProvider([{name: 'Left', summary: 'l', code: LEFT_ROLE_CODE}, {name: 'Right', summary: 'r', code: RIGHT_ROLE_CODE}]),
+                             deps: {prepareWorkspace: workspace.prepareWorkspace, compileWorkspace: workspace.compileWorkspace,
+                                    removeWorkspace: workspace.removeWorkspace, readApiHeader: () => '// header'}});
+  const server = createServer({config, jobs, installer: {manifest: () => ({builds: []}), partFile: () => null, ensureBaseBuild: async () => ({dir: '/nowhere'})}});
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  const base = `http://127.0.0.1:${server.address().port}`;
+  const as = (user, p, init = {}) => fetch(base + p, {...init, headers: {'content-type': 'application/json', 'x-atech-key': key, ...(user ? {'x-atech-user': user} : {}), ...(init.headers || {})}});
+  const roles = [{role: 'left', demo: 1, description: 'the button board'}, {role: 'right', demo: 1, description: 'the light board'}];
+  try {
+    const bad = await as('alice', '/api/projects', {method: 'POST', body: JSON.stringify({name: 'Doorbell', roles,
+      contract: {keys: [{key: 'a.b', type: 'bool', writers: ['left'], readers: ['middle']}]}})});
+    assert.equal(bad.status, 400);
+    assert.match((await bad.json()).error, /unknown-role/);
+    const created = await as('alice', '/api/projects', {method: 'POST', body: JSON.stringify({name: 'Doorbell', roles, contract: PROJECT_CONTRACT})});
+    assert.equal(created.status, 201);
+    const project = await created.json();
+    assert.match(project.id, /^[0-9a-f]{12}$/);
+    assert.equal(project.ownerId, 'alice');
+    const assigned = await as('alice', `/api/projects/${project.id}/assign`, {method: 'POST', body: JSON.stringify({role: 'left', deviceId: 'ATECH-AABBCCDDEEFF'})});
+    assert.equal(assigned.status, 200);
+    assert.equal((await assigned.json()).assignments.left, 'ATECH-AABBCCDDEEFF');
+    assert.equal((await as('alice', `/api/projects/${project.id}/assign`, {method: 'POST', body: JSON.stringify({role: 'middle', deviceId: 'ATECH-AABBCCDDEEFF'})})).status, 400);
+
+    const rev = await as('alice', `/api/projects/${project.id}/revisions`, {method: 'POST',
+      body: JSON.stringify({prompt: 'A doorbell: the button board rings the light board', roles: [{role: 'left', prompt: 'Send button.pressed on BOOT'}]})});
+    assert.equal(rev.status, 202);
+    const {rev: number, builds} = await rev.json();
+    assert.equal(number, 1);
+    assert.deepEqual(Object.keys(builds).sort(), ['left', 'right']);
+    let view = null;
+    const deadline = Date.now() + 5000;
+    while (Date.now() < deadline) {
+      view = await (await as('alice', `/api/projects/${project.id}/revisions/1`)).json();
+      if (Object.values(view.builds).every(b => ['ready', 'failed'].includes(b.state))) break;
+      await new Promise(r => setTimeout(r, 20));
+    }
+    assert.equal(view.builds.left.state, 'ready', view.builds.left.error);
+    assert.equal(view.builds.right.state, 'ready', view.builds.right.error);
+    assert.equal(view.builds.left.deviceId, 'ATECH-AABBCCDDEEFF');
+    assert.equal(view.builds.left.jobId, builds.left);
+    assert.ok(view.builds.right.firmware.size > 0);
+    assert.deepEqual(view.validation, {ok: true, problems: []});
+    // Each role's artifact is an ordinary build with its project context.
+    const job = await (await as('alice', `/api/builds/${builds.left}`)).json();
+    assert.equal(job.project.role, 'left');
+    assert.equal(job.project.id, project.id);
+    assert.equal(job.prompt, 'Send button.pressed on BOOT');
+    assert.equal((await as('alice', `/api/builds/${builds.left}/firmware.bin`)).status, 200);
+    // Listing and ownership.
+    assert.deepEqual((await (await as('alice', '/api/projects')).json()).map(p => p.id), [project.id]);
+    assert.deepEqual(await (await as('bob', '/api/projects')).json(), []);
+    for (const [method, p, body] of [['GET', `/api/projects/${project.id}`], ['POST', `/api/projects/${project.id}/assign`, {role: 'left', deviceId: null}],
+                                     ['POST', `/api/projects/${project.id}/revisions`, {prompt: 'x'}], ['GET', `/api/projects/${project.id}/revisions/1`]]) {
+      const response = await as('bob', p, {method, body: body ? JSON.stringify(body) : undefined});
+      assert.equal(response.status, 403, `${method} ${p} as bob`);
+      assert.match((await response.json()).error, /another dashboard user/);
+    }
+    assert.equal((await as('alice', '/api/projects/nope')).status, 404);
+    assert.equal((await as('alice', `/api/projects/${project.id}/revisions/9`)).status, 404);
+    assert.equal((await as('alice', `/api/projects/${project.id}/revisions`, {method: 'POST', body: JSON.stringify({prompt: ''})})).status, 400);
+  } finally {
+    server.closeAllConnections();
+    server.close();
   }
 });

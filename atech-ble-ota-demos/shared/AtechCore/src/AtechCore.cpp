@@ -28,7 +28,7 @@ void appLoop();
 
 namespace {
 
-constexpr char ATECH_CORE_VERSION[] = "1.3.0";
+constexpr char ATECH_CORE_VERSION[] = "1.4.0";
 constexpr char IDENTITY_SERVICE_UUID[] = "a7ec0100-2e47-4dd2-82a4-9c2cf6eaa001";
 constexpr char IDENTITY_CHAR_UUID[] = "a7ec0101-2e47-4dd2-82a4-9c2cf6eaa001";
 constexpr char CONTROL_CHAR_UUID[] = "a7ec0102-2e47-4dd2-82a4-9c2cf6eaa001";
@@ -370,7 +370,7 @@ bool coreBegin(const AtechCoreConfig &userConfig) {
     Serial.printf("[core] SAFE MODE: %lu consecutive crash resets; app disabled\n",
                   static_cast<unsigned long>(crashCounter));
   } else {
-    startAppTask();
+    if (!config.deferApp) startAppTask();   // deferred: coreStartApp() or the first coreLoop()
   }
   return ledMutex && controlQueue;
 }
@@ -394,6 +394,8 @@ void coreAttachBle(BLEServer *server) {
 
 void coreLoop() {
   const uint32_t now = millis();
+  // A main that deferred the app and never called coreStartApp() still gets its app running.
+  if (config.deferApp && !appTask) startAppTask();
 
   if (controlQueue) {
     uint8_t packet[CONTROL_PACKET_SIZE];
@@ -448,6 +450,10 @@ void coreResumeApp() {
 }
 
 bool coreAppRunning() { return appTask && appState == Running; }
+
+void coreStartApp() {
+  startAppTask();
+}
 
 void coreSetAppIdleHook(void (*hook)()) { appIdleHook = hook; }
 

@@ -1,8 +1,16 @@
 'use strict';
 
-// Isolated PlatformIO workspace per demo. The checked-in demo project is the
-// source of truth for the protected core; the workspace receives a fresh copy
-// of it plus the generated app for every job, and is never uploaded over USB.
+// Isolated PlatformIO workspace per demo. The checked-in demo project is the source of truth for the
+// protected core; the workspace receives a fresh copy of it plus the generated app for every job,
+// and is never uploaded over USB.
+//
+// One compile directory per demo, deliberately: PlatformIO/SCons key their build signatures on the
+// project path, so a directory per job starts every build cold (measured 24.5 s per job against
+// 4.2 s incremental on a laptop, and much worse on the 2 GB Droplet). Builds of the same demo never
+// interleave because a job holds the per-demo lock (workspaces/demo<d>.lock, slot = job id) from
+// prepareWorkspace() to releaseWorkspace(); a second job, even from another backend process, is
+// refused rather than allowed to overwrite user_app.cpp or firmware.bin. The per-job artifacts live
+// with the job (jobs/<id>/attempt-N/user_app.cpp, jobs/<id>/firmware.bin), not in the workspace.
 const fs = require('node:fs');
 const fsp = require('node:fs/promises');
 const path = require('node:path');
@@ -12,6 +20,8 @@ const {runPio, parseDiagnostics} = require('./pio');
 const AI_ENV_BLOCK = '\n; AI firmware builder target (added by the backend).\n[env:ai]\n' +
                      'build_flags = ${env.build_flags} -DDEMO_VERSION=3 -DATECH_AI_BUILD=1\n';
 const GENERATED_FILES = new Set(['user_app.cpp', 'app_build.h']);
+// A lock older than this belongs to a job that never finished (a crash mid-compile); it is taken over.
+const LOCK_MAX_AGE_MS = 2 * 60 * 60 * 1000;
 
 // The build flag that tells the firmware's cloud agent where to report; quoted for PlatformIO's
 // shell-style build_flags parsing.
@@ -78,9 +88,59 @@ function workspaceDir(config, demo) {
   return path.join(config.buildsDir, 'workspaces', `demo${demo}`);
 }
 
-async function prepareWorkspace(demo, {code, meta}, {config = loadConfig()} = {}) {
+function lockPath(config, demo) {
+  return path.join(config.buildsDir, 'workspaces', `demo${demo}.lock`);
+}
+
+// {slot, pid, at} of the job holding the demo's workspace, or null.
+function readWorkspaceLock(config, demo) {
+  try {
+    const lock = JSON.parse(fs.readFileSync(lockPath(config, demo), 'utf8'));
+    return lock && typeof lock === 'object' ? lock : null;
+  } catch {
+    return null;
+  }
+}
+
+function processAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try { process.kill(pid, 0); return true; }
+  catch (error) { return error.code === 'EPERM'; }
+}
+
+function lockIsStale(lock) {
+  const age = Date.now() - Date.parse(lock.at);
+  return !processAlive(lock.pid) || !Number.isFinite(age) || age > LOCK_MAX_AGE_MS;
+}
+
+// Takes the demo's workspace for `slot`; refuses while another live job holds it.
+function acquireWorkspaceLock(config, demo, slot) {
+  const file = lockPath(config, demo);
+  fs.mkdirSync(path.dirname(file), {recursive: true});
+  const current = readWorkspaceLock(config, demo);
+  if (current && current.slot !== slot && !lockIsStale(current)) {
+    throw new Error(`Workspace demo${demo} is held by job ${current.slot} (pid ${current.pid} since ${current.at}); ` +
+                    'one build of a demo at a time');
+  }
+  const record = {slot: String(slot), pid: process.pid, at: new Date().toISOString()};
+  const temp = `${file}.${process.pid}.tmp`;
+  fs.writeFileSync(temp, JSON.stringify(record));
+  fs.renameSync(temp, file);
+  return file;
+}
+
+// Releases the demo's workspace when `slot` holds it; a release by anyone else is a no-op.
+async function releaseWorkspace(demo, {config = loadConfig(), slot} = {}) {
+  const current = readWorkspaceLock(config, demo);
+  if (current && current.slot === String(slot)) await fsp.rm(lockPath(config, demo), {force: true});
+}
+
+// slot: the job id that will hold the workspace until releaseWorkspace(); null (the installer, the
+// warm-cache script) prepares without locking.
+async function prepareWorkspace(demo, {code, meta}, {config = loadConfig(), slot = null} = {}) {
   const entry = config.demos[demo];
   if (!entry) throw new Error(`Unknown demo ${demo}`);
+  const lock = slot ? acquireWorkspaceLock(config, demo, slot) : null;
   const dir = workspaceDir(config, demo);
   const srcDir = path.join(dir, 'src');
   await fsp.mkdir(path.join(srcDir, 'app'), {recursive: true});
@@ -97,7 +157,7 @@ async function prepareWorkspace(demo, {code, meta}, {config = loadConfig()} = {}
   });
   await fsp.writeFile(path.join(srcDir, 'app', 'user_app.cpp'), code);
   await fsp.writeFile(path.join(srcDir, 'app', 'app_build.h'), renderAppBuildHeader(meta));
-  return {dir};
+  return {dir, lock};
 }
 
 async function compileWorkspace(demo, dir, {config = loadConfig(), onLine, timeoutMs = 900000} = {}) {
@@ -111,4 +171,5 @@ async function compileWorkspace(demo, dir, {config = loadConfig(), onLine, timeo
           firmwarePath: ok ? firmwarePath : null};
 }
 
-module.exports = {rewritePlatformioIni, renderAppBuildHeader, prepareWorkspace, compileWorkspace, workspaceDir, cloudUrlFlag, signingKeyFlag};
+module.exports = {rewritePlatformioIni, renderAppBuildHeader, prepareWorkspace, compileWorkspace, releaseWorkspace, readWorkspaceLock,
+                  workspaceDir, LOCK_MAX_AGE_MS, cloudUrlFlag, signingKeyFlag};

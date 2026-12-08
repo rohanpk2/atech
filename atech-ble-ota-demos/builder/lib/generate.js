@@ -18,11 +18,15 @@ const DEMO_NOTES = {
   2: '## Demo 2 note\n\nThis image uses the gb88 BLEOTA transport. Nothing about it is visible to your code.',
 };
 
-function buildSystemPrompt({demo, apiHeader}) {
+// projectContext: the multi-board section for a job that belongs to a project (see projects.js); empty
+// for a single-board job.
+function buildSystemPrompt({demo, apiHeader, projectContext = ''}) {
   return SYSTEM_TEMPLATE
     .replace('{{GPIO_POLICY}}', gpio.describe())
     .replace('{{API_HEADER}}', apiHeader.trimEnd())
-    .replace('{{DEMO_NOTES}}', DEMO_NOTES[demo] || '');
+    .replace('{{DEMO_NOTES}}', DEMO_NOTES[demo] || '')
+    .replace('{{PROJECT_CONTEXT}}', projectContext || '')
+    .replace(/\n{3,}/g, '\n\n');
 }
 
 function formatDiagnostics(diagnostics) {
@@ -31,9 +35,11 @@ function formatDiagnostics(diagnostics) {
     : `${d.severity}: ${d.message}`).join('\n');
 }
 
-function buildMessages({prompt, demo, deviceId, attempts = []}) {
+// project: {name, rev, role} for one role of a multi-board project; the role is named in the request.
+function buildMessages({prompt, demo, deviceId, attempts = [], project = null}) {
   const target = `Atech Demo ${demo} firmware on an ESP32-S3 DevKitC-1 N16R8` +
-                 (deviceId ? `, device ${deviceId}` : '');
+                 (deviceId ? `, device ${deviceId}` : '') +
+                 (project ? `, role ${project.role} of project ${project.name} (revision ${project.rev})` : '');
   const messages = [{
     role: 'user',
     content: `Write the application for this request.\n\nRequest: """${prompt.trim()}"""\n\n` +

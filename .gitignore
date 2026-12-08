@@ -14,3 +14,6 @@ atech-ble-ota-demos/.ai-builds/signing/
 node_modules/
 .vercel/
 atech-ble-ota-demos/vercel-frontend/dist/
+
+# two-board hardware harness run reports (shared/tools/two_board_harness.py)
+atech-ble-ota-demos/reports/

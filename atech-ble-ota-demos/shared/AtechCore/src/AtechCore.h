@@ -20,6 +20,9 @@ struct AtechCoreConfig {
   // Optional: true while another verifier (the cloud OTA agent waiting for the backend's
   // acknowledgment) must decide about the pending image instead of the uptime rule.
   bool (*holdAutoConfirm)();
+  // Optional: start the application task on coreStartApp() (or at the first coreLoop()) instead of inside
+  // coreBegin(), so appSetup() runs only after every module of the composition root has begun.
+  bool deferApp;
 };
 
 namespace atech {
@@ -33,6 +36,8 @@ String bleName(const char *prefix);
 
 // Lifecycle (called from each demo's main.cpp)
 bool coreBegin(const AtechCoreConfig &config);
+// Starts the deferred application task (AtechCoreConfig.deferApp); idempotent, a no-op in safe mode.
+void coreStartApp();
 void coreAttachBle(BLEServer *server);
 void coreLoop();
 void coreSuspendApp();

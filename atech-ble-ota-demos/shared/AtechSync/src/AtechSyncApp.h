@@ -64,5 +64,9 @@ bool peerConnected();      // a paired board answered within the last few second
 bool paired();             // a peer is configured (connected or not)
 const char *peerId();      // the first paired board's id, or "" when none
 
+bool ready();              // the sync module has started; callbacks may be registered before that and are kept
+size_t peerCount();        // paired boards, connected or not
+const char *peerIdAt(size_t index);   // the logical id of the index-th paired board, "" past the end
+
 }  // namespace sync
 }  // namespace atech

@@ -477,6 +477,7 @@ void setup() {
   coreConfig.autoConfirmMs = AUTO_CONFIRM_MS;
   coreConfig.otaBusy = otaTransportBusy;
   coreConfig.holdAutoConfirm = cloudHoldsConfirm;
+  coreConfig.deferApp = true;   // appSetup() must not run before the sync module has begun (coreStartApp() below)
   if (!atech::coreBegin(coreConfig)) {
     Serial.println("Atech core initialization failed");
   }
@@ -631,6 +632,9 @@ void setup() {
   if (!wifiOta.isActive()) BLEDevice::startAdvertising();
   Serial.printf("Atech BLE command + OTA firmware ready: %s (%s, %s)\n",
                 FIRMWARE_INFO, BUILD_MARKER, TARGET_MARKER);
+  // Every module has begun (the sync layer in particular), so the application may start now: an
+  // appSetup() that registers atech::sync callbacks finds the module running.
+  atech::coreStartApp();
 }
 
 void loop() {

@@ -84,6 +84,8 @@ Safari has no Web Bluetooth and no Web Serial. Wi-Fi deployment does not need ei
 
 ## HTTP API
 
+Multi-board projects (roles, contracts, one build per role) have their own routes under `/api/projects`; see [MULTI_BOARD_PROJECTS.md](MULTI_BOARD_PROJECTS.md).
+
 | Method and path | Purpose |
 | --- | --- |
 | `GET /api/health` | provider, model, PlatformIO version, LAN URLs |
