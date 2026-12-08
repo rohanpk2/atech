@@ -34,10 +34,14 @@ const KNOWN_IDS = new Set(['aiPrompt', 'aiBuild', 'aiStatus', 'aiBadge', 'aiSumm
   // multi-board projects (atech-projects.js): plan, build per role, assign boards, flash the project, verify
   'projectsPanel', 'projectBadge', 'projectPrompt', 'projectPlan', 'projectPreview', 'projectPreviewName', 'projectPreviewBoards',
   'projectPreviewContract', 'projectCreate', 'projectStatus', 'projectProgress', 'projectProgressBar', 'projectRoles', 'projectAssignHint',
-  'projectFlash', 'projectRetry', 'projectDeployStatus', 'projectDeployPhases', 'projectConnectivity', 'projectVerification', 'projectDiagnostics',
+  'projectFlash', 'projectRetry', 'projectDeployStatus', 'projectVerification', 'projectDiagnostics',
   'projectDiagLog', 'projectList', 'projectApplication',
   // V4: the transport choice and its requirements, the link facts per board, the hardware acceptance status
-  'projectTransport', 'projectTransportHint', 'projectLinkDiag', 'projectHardwareStatus', 'sdkDocsLink']);
+  'projectTransportHint', 'projectLinkDiag', 'projectHardwareStatus', 'sdkDocsLink',
+  // final delivery: the two modes, the four-step multi-board flow, the topology, the board cards, the SDK card
+  'introLine', 'modeSwitch', 'modeSingle', 'modeMulti', 'singleFlow', 'projectTitle', 'projectStepDescribe', 'projectStepPlan',
+  'projectStepAssign', 'projectStepDeploy', 'projectTransports', 'projectTopology', 'projectTopologyNote', 'projectBoards', 'projectGoSingle',
+  'projectCheckedBy', 'sdkPanel', 'sdkReadme', 'sdkApi', 'sdkHeaders', 'sdkExampleEspNow', 'sdkExampleWifi', 'sdkExampleBle', 'sdkTransports', 'sdkSoftware']);
 const referenced = [...source.matchAll(/\$\('([^']+)'\)/g)].map(match => match[1]);
 assert.ok(referenced.length > 10, 'module must address the builder card by element id');
 assert.deepEqual(referenced.filter(id => !KNOWN_IDS.has(id)), [], 'every referenced id must be documented');
@@ -134,5 +138,48 @@ for (const demo of ['demo1-custom-gatt', 'demo2-bleota-library']) {
   assert.ok(/target="_blank"/.test(link[0]) && /rel="noreferrer"/.test(link[0]), `${demo}: the link opens in a new tab without a referrer`);
   assert.match(header, /<a id="sdkDocsLink"[^>]*>SDK docs<\/a>/, `${demo}: the link reads "SDK docs"`);
 }
+
+// The final-delivery structure: a mode switch above two switchable flows, the multi-board flow as
+// four steps, the Developer SDK card between the flows and Advanced, every link into the SDK's
+// GitHub tree, styles on the existing tokens only.
+const SHARED_IDS = ['introLine', 'modeSwitch', 'modeSingle', 'modeMulti', 'singleFlow', 'projectsPanel', 'projectTitle', 'projectStepDescribe',
+  'projectStepPlan', 'projectStepAssign', 'projectStepDeploy', 'projectTransports', 'projectTopology', 'projectTopologyNote', 'projectBoards',
+  'projectGoSingle', 'projectCheckedBy', 'sdkPanel', 'sdkReadme', 'sdkApi', 'sdkHeaders', 'sdkExampleEspNow', 'sdkExampleWifi', 'sdkExampleBle',
+  'sdkTransports', 'sdkSoftware'];
+const GITHUB = 'https://github.com/rohanpk2/atech';
+const builderCss = fs.readFileSync(path.join(__dirname, 'builder.css'), 'utf8');
+for (const demo of ['demo1-custom-gatt', 'demo2-bleota-library']) {
+  const page = fs.readFileSync(path.join(__dirname, '..', demo, 'web', 'index.html'), 'utf8');
+  for (const id of SHARED_IDS) assert.ok(page.includes(`id="${id}"`), `${demo} must contain #${id}`);
+  assert.match(page, /<ol id="singleFlow" class="steps-flow">/, `${demo}: the single-board steps are one switchable block`);
+  assert.match(page, /id="projectStepDescribe"[\s\S]*id="projectStepPlan"[\s\S]*id="projectStepAssign"[\s\S]*id="projectStepDeploy"/, `${demo}: four steps in order`);
+  assert.ok(page.indexOf('id="projectsPanel"') < page.indexOf('id="sdkPanel"') && page.indexOf('id="sdkPanel"') < page.indexOf('id="bleConsole"'),
+            `${demo}: the SDK card sits between the flows and Advanced`);
+  assert.match(page, new RegExp(`id="sdkReadme"[^>]*href="${GITHUB}/blob/main/atech-ble-ota-demos/shared/AtechSync/README\\.md"`), `${demo}: documentation link`);
+  assert.match(page, /id="sdkApi"[^>]*href="[^"]*README\.md#the-synclink-contract"/, `${demo}: API reference link`);
+  assert.match(page, new RegExp(`id="sdkHeaders"[^>]*href="${GITHUB}/tree/main/atech-ble-ota-demos/shared/AtechSync/src"`), `${demo}: header files link`);
+  for (const [id, dir] of [['sdkExampleEspNow', 'EspNowPair'], ['sdkExampleWifi', 'WifiLanPair'], ['sdkExampleBle', 'BlePair']]) {
+    assert.match(page, new RegExp(`id="${id}"[^>]*href="${GITHUB}/tree/main/atech-ble-ota-demos/shared/AtechSync/examples/${dir}"`), `${demo}: example ${dir}`);
+  }
+  for (const id of ['sdkReadme', 'sdkApi', 'sdkHeaders', 'sdkExampleEspNow', 'sdkExampleWifi', 'sdkExampleBle']) {
+    const tag = page.match(new RegExp(`<a id="${id}"[^>]*>`))[0];
+    assert.ok(/target="_blank"/.test(tag) && /rel="noreferrer"/.test(tag), `${demo}: #${id} opens in a new tab without a referrer`);
+  }
+  assert.doesNotMatch(page, /id="methodBle"/, `${demo}: Bluetooth is never a deployment method`);
+  assert.match(page, /id="modeSingle"[^>]*aria-pressed="true"/, `${demo}: single board is the mode at load`);
+  assert.match(page, /id="modeMulti"[^>]*disabled/, `${demo}: the multi-board mode waits for the backend`);
+  assert.doesNotMatch(page + builderCss, /\u2014|\u00b7/, `${demo}: no em dashes or middle dots`);
+}
+for (const cls of ['.modes', '.methods.four', '.project-flow', '.project-head', '.topology', '.board-cards', '.board-card', '.board-rows', '.board-row', '.sdk-grid', '.verification']) {
+  assert.ok(builderCss.includes(cls), `builder.css must style ${cls}`);
+}
+assert.deepEqual((builderCss.match(/#[0-9a-f]{3,8}\b/gi) || []).filter(c => c.toLowerCase() !== '#fff'), [], 'no new colour literals: the tokens of styles.css only');
+assert.match(builderCss, /\.methods\.four \.method strong::before \{ display: none; \}/, 'the connection cards carry no decorative dot');
+assert.match(builderCss, /\.topology \{[^}]*overflow-x: auto/, 'a narrow screen scrolls the drawing inside its box');
+assert.match(builderCss, /\.topology svg \{[^}]*min-width: 480px/, 'the drawing never shrinks below a readable width');
+assert.match(builderCss, /\.phases span, \.cell-state \{[^}]*color: var\(--muted\)/, 'resting chips read at AA contrast');
+assert.match(builderCss, /\.cell::before \{ content: attr\(data-label\); color: var\(--muted\)/, 'the row cells name themselves at every width');
+assert.match(builderCss, /\.cell \{[^}]*overflow-wrap: anywhere/, 'long stage text wraps inside its cell');
+assert.match(builderCss, /\.topology \.arrow-label \{[^}]*paint-order: stroke/, 'arrow labels keep a halo over the lines');
 
 console.log('Atech builder UI structure tests passed');

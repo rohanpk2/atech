@@ -162,10 +162,10 @@
 .method:disabled { cursor: not-allowed; }
 .phases { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 12px; }
 .phases:empty { display: none; }
-.phases span { padding: 3px 9px; border: 1px solid var(--border); border-radius: 999px; background: var(--bg); color: var(--faint); font-size: 12px; }
-.phases span.active { border-color: var(--working-line); background: var(--working-soft); color: var(--working); }
-.phases span.done { border-color: var(--green-line); background: var(--green-soft); color: var(--green-text); }
-.phases span.failed { border-color: var(--red-line); background: var(--red-soft); color: var(--red-text); }
+.phases span, .cell-state { padding: 3px 9px; border: 1px solid var(--border); border-radius: 999px; background: var(--bg); color: var(--muted); font-size: 12px; }
+.phases span.active, .cell-state.active { border-color: var(--working-line); background: var(--working-soft); color: var(--working); }
+.phases span.done, .cell-state.done { border-color: var(--green-line); background: var(--green-soft); color: var(--green-text); }
+.phases span.failed, .cell-state.failed { border-color: var(--red-line); background: var(--red-soft); color: var(--red-text); }
 .checks { display: grid; gap: 4px; margin: 12px 0 0; padding: 0; list-style: none; color: var(--green-text); font-size: 13px; }
 .checks li { display: flex; gap: 8px; align-items: baseline; }
 .checks li::before { content: "\2713"; flex: 0 0 auto; font-weight: 600; }
@@ -199,10 +199,73 @@
   .progress > div { transition-duration: .01ms !important; }
 }
 
-/* Multi-board project panel (atech-projects.js): plan preview, one row per role, group deployment. */
-.projects { margin-top: 20px; }
-.projects .hint { margin: 0; }
-.projects h3, .projects h4 { margin: 10px 0 4px; font-size: 14px; }
+/* ---- Modes: the two flows share the page; one is shown at a time (atech-projects.js) ---- */
+.modes { display: inline-flex; padding: 3px; margin-bottom: 24px; border: 1px solid var(--border-strong); border-radius: 999px; background: var(--bg); }
+.modes button { height: 32px; padding: 0 16px; border: 0; border-radius: 999px; background: none; color: var(--muted); font-size: 13px; font-weight: 500; cursor: pointer; }
+.modes button:hover:not(:disabled):not([aria-pressed="true"]) { color: var(--text); }
+.modes button[aria-pressed="true"] { background: var(--ink); color: #fff; }
+.modes button:disabled { opacity: .4; cursor: not-allowed; }
+
+/* ---- Multi-board flow (atech-projects.js): project head, four steps, connection cards, topology,
+   board cards, per-board status rows ---- */
+.project-flow h3, .project-flow h4 { margin: 10px 0 4px; font-size: 14px; }
+.project-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 4px; }
+.project-head h2 { font-size: 18px; }
+.project-flow > .project-list { margin: 0 0 20px; }
+.project-flow > .project-list:empty { display: none; }
+.methods.four { grid-template-columns: repeat(4, minmax(0, 1fr)); margin-top: 12px; }
+.methods.four .method strong::before { display: none; }
+.topology { margin-top: 12px; padding: 12px; border: 1px solid var(--border); border-radius: 10px; background: var(--surface); overflow-x: auto; }
+.topology svg { display: block; width: 100%; min-width: 480px; height: auto; }
+.topology .node { fill: var(--bg); stroke: var(--border-strong); }
+.topology .node-label { fill: var(--text); font-size: 14px; font-weight: 600; }
+.topology .node-sub, .topology .transport, .topology .arrow-label { fill: var(--muted); font-size: 12px; }
+.topology .arrow-label { paint-order: stroke; stroke: var(--surface); stroke-width: 4px; stroke-linejoin: round; }
+.topology .link { stroke: var(--border); stroke-width: 1; }
+.topology .arrow { stroke: var(--text); stroke-width: 1.5; }
+.topology .arrowhead { fill: var(--text); }
+.topology-note { margin-top: 6px; }
+.board-cards { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+.board-cards:empty { display: none; }
+.board-card { display: grid; gap: 6px; min-width: 0; padding: 10px 12px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface); }
+.board-card.missing { border-style: dashed; }
+.board-card .board-name { display: flex; align-items: center; gap: 8px; min-width: 0; font-size: 14px; font-weight: 600; }
+.board-card .board-name strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.board-card .mono { color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
+.board-card .presence { color: var(--muted); font-size: 12px; }
+.board-card label { display: grid; gap: 4px; }
+.board-card label span { color: var(--muted); font-size: 12px; }
+.board-card select { max-width: 100%; }
+.board-rows { display: grid; gap: 8px; margin-top: 12px; }
+.board-rows:empty { display: none; }
+.board-row { display: grid; grid-template-columns: minmax(0, 1.2fr) repeat(3, minmax(0, 1fr)); gap: 12px; padding: 10px 12px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface); }
+.cell { display: grid; gap: 6px; align-content: start; min-width: 0; color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
+.cell::before { content: attr(data-label); color: var(--muted); font-size: 11px; }
+.cell-role::before { display: none; }
+.cell strong { color: var(--text); font-size: 14px; }
+.cell .progress { margin: 0; }
+.cell-state { justify-self: start; border-radius: var(--radius-sm); }
+
+/* ---- Developer SDK card ---- */
+.sdk { margin-top: 20px; }
+.sdk-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px; }
+.sdk-grid h3, .verification h3 { margin: 0 0 6px; font-size: 13px; font-weight: 600; }
+.sdk-grid ul { display: grid; gap: 4px; margin: 0; padding: 0; list-style: none; font-size: 13px; }
+.sdk-grid a { color: var(--text); }
+.sdk-grid .hint { margin-top: 8px; }
+.verification { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; margin-top: 16px; padding-top: 14px; border-top: 1px solid var(--border); }
+.verification .hint { margin: 0; }
+
+@media (max-width: 900px) {
+  .methods.four { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+
+@media (max-width: 600px) {
+  .methods.four, .board-cards, .sdk-grid, .verification { grid-template-columns: minmax(0, 1fr); }
+  .board-row { grid-template-columns: minmax(0, 1fr); gap: 8px; }
+}
+
+/* Plan preview, role rows and the project list (atech-projects.js). */
 .project-preview { margin-top: 12px; display: grid; gap: 10px; }
 .project-boards, .project-roles, .project-list { display: grid; gap: 8px; margin-top: 10px; }
 .project-board, .project-role, .project-item { display: grid; gap: 6px; padding: 10px 12px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface-2); }
@@ -210,19 +273,13 @@
 .project-role-head strong { font-size: 14px; }
 .project-role-head .spacer { flex: 1; }
 .project-role .progress { margin: 0; }
-.project-pick { display: grid; gap: 4px; }
-.project-pick select { max-width: 100%; }
 .project-chips { display: flex; flex-wrap: wrap; gap: 6px; }
 .project-contract table { width: 100%; border-collapse: collapse; font-size: 13px; }
 .project-contract th, .project-contract td { text-align: left; padding: 4px 6px; border-bottom: 1px solid var(--border); }
 .project-contract th { color: var(--muted); font-weight: 500; }
-.project-connectivity { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px; }
-.project-phases span { white-space: nowrap; }
 .project-item { text-align: left; cursor: pointer; font: inherit; color: var(--text); }
 .project-item:hover { border-color: var(--border-strong); }
 .project-item.selected { border-color: var(--ink); }
 #projectStatus[hidden], #projectDeployStatus[hidden] { display: none; }
-.project-transport { display: flex; align-items: center; gap: 8px; margin-top: 8px; }
-.project-transport select { max-width: 100%; }
 .project-link-diag { margin-top: 6px; }
 

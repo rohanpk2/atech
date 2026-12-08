@@ -6,7 +6,7 @@
   <meta name="theme-color" content="#ffffff">
   <title>Atech Device Console (Demo 2)</title>
   <link rel="stylesheet" href="styles.css?v=4">
-  <link rel="stylesheet" href="/shared/builder.css?v=5">
+  <link rel="stylesheet" href="/shared/builder.css?v=6">
 </head>
 <body>
   <header class="topbar">
@@ -27,11 +27,16 @@
     <div id="compatibility" class="banner" role="alert" hidden></div>
 
     <div class="intro">
-      <h1>Build firmware for your board</h1>
-      <p>Connect a board, describe what it should do, and deploy.</p>
+      <h1>Build firmware for your boards</h1>
+      <p id="introLine">Connect a board, describe what it should do, and deploy.</p>
     </div>
 
-    <ol class="steps-flow">
+    <div id="modeSwitch" class="modes" role="group" aria-label="Mode">
+      <button id="modeSingle" type="button" aria-pressed="true">Single board</button>
+      <button id="modeMulti" type="button" aria-pressed="false" disabled>Multi-board project</button>
+    </div>
+
+    <ol id="singleFlow" class="steps-flow">
       <li id="stepConnect" class="step" data-state="active">
         <div class="step-marker" aria-hidden="true"><span>1</span></div>
         <section class="card" aria-labelledby="connect-heading">
@@ -156,15 +161,15 @@
           <details id="wifiTransportPanel" class="disclosure" hidden>
             <summary>How to connect a new board</summary>
             <div class="disclosure-body">
-              <p class="note">Do this once per board. After it joins your Wi-Fi, every update is wireless, from any browser.</p>
+              <p class="note">Once per board. After it joins your Wi-Fi, every update is wireless, from any browser.</p>
               <ol class="steps">
-                <li>Install the base firmware over USB from the <a href="install.html">USB install</a> page, then power the board.</li>
+                <li>Install the base firmware over USB from the <a href="install.html">USB install</a> page and power the board.</li>
                 <li>In desktop Chrome or Edge, click <strong>Connect Bluetooth</strong> above and pick the board.</li>
-                <li>In <strong>Wi-Fi setup</strong>, click Scan, choose your 2.4 GHz network, enter its password and click <strong>Join Wi-Fi</strong>. The password goes to the board over an encrypted Bluetooth session and nowhere else. The board is claimed for you automatically.</li>
-                <li>Once the board shows as online, it stays reachable through the cloud from any browser, including Safari and your phone.</li>
+                <li>In <strong>Wi-Fi setup</strong>, click Scan, choose your 2.4 GHz network, enter its password and click <strong>Join Wi-Fi</strong>. The password travels to the board over an encrypted Bluetooth session and nowhere else; the board is claimed for you.</li>
+                <li>Once the board is online it stays reachable through the cloud from any browser, Safari and phones included.</li>
               </ol>
-              <p class="hint">No Bluetooth? The board has its own hotspot page. It comes up by itself when the board has no Wi-Fi yet or cannot reach the cloud; otherwise hold the physical <strong>BOOT</strong> button for about 3 seconds, then release it (do not press RST). Join the Wi-Fi network <code>ATECH-&lt;suffix&gt;</code> (the suffix is the board's pairing code; the hotspot password and the OTA authorization code are printed on the serial console at boot), open <a href="http://192.168.4.1" target="_blank" rel="noreferrer">http://192.168.4.1</a> (or <code>http://atech-&lt;suffix&gt;.local/</code>), enter the OTA authorization code, tap Scan, choose your network and tap <strong>Join this network</strong>. Enterprise networks (PEAP, TTLS, EAP-TLS) take their CA certificate there too. On a local backend, click <strong>Find devices</strong> afterwards and pair the board with the same code.</p>
-              <p class="hint">Board stuck offline, or no Wi-Fi at all? Use the <strong>Local Wi-Fi update</strong> in step 3: prepare the signed package here, join the board's hotspot and upload it on the board's page. This dashboard does not upload over the hotspot; the board's own page does, and the board verifies the signature before installing. Bluetooth never carries firmware.</p>
+              <p class="hint">No Bluetooth? Use the board's own hotspot page. It opens by itself while the board has no Wi-Fi or cannot reach the cloud; otherwise hold the physical <strong>BOOT</strong> button for about 3 seconds, then release it (not RST). Join the Wi-Fi network <code>ATECH-&lt;suffix&gt;</code> (the suffix is the board's pairing code; the hotspot password and the OTA authorization code are printed on the serial console at boot), open <a href="http://192.168.4.1" target="_blank" rel="noreferrer">http://192.168.4.1</a> (or <code>http://atech-&lt;suffix&gt;.local/</code>), enter the authorization code, tap Scan, choose your network and tap <strong>Join this network</strong>. Enterprise networks (PEAP, TTLS, EAP-TLS) take their CA certificate there too. On a local backend, click <strong>Find devices</strong> afterwards and pair the board with the same code.</p>
+              <p class="hint">Board offline, or no Wi-Fi at all? Use the <strong>Local Wi-Fi update</strong> in step 3: prepare the signed package here, join the board's hotspot and upload it on the board's page. This dashboard does not upload over the hotspot; the board's own page does, and the board checks the signature before installing. Bluetooth never carries firmware.</p>
             </div>
           </details>
         </section>
@@ -257,47 +262,119 @@
       </li>
     </ol>
 
-    <section id="projectsPanel" class="card projects" aria-labelledby="projects-heading" hidden>
-      <div class="card-head">
-        <h2 id="projects-heading">Multi-board project</h2>
+    <section id="projectsPanel" class="project-flow" aria-label="Multi-board project" hidden>
+      <div class="project-head">
+        <h2 id="projectTitle">New project</h2>
         <span id="projectBadge" class="badge neutral">Idle</span>
       </div>
-      <p class="hint">Describe what two or more boards should do together. The planner proposes the boards, their roles and what they share over ESP-NOW; each board's application is generated and compiled, the boards you assign are flashed one after the other, and the project is checked talking to itself.</p>
-      <textarea id="projectPrompt" class="ai-prompt" rows="3" placeholder="Connect two boards over ESP-NOW. Pressing the button on Board A should toggle the LED on Board B."></textarea>
-      <label class="project-transport"><span class="hint">Boards talk over</span>
-        <select id="projectTransport"><option value="">Let the planner choose</option><option value="esp-now">ESP-NOW</option></select>
-      </label>
-      <p id="projectTransportHint" class="hint"></p>
-      <div class="actions">
-        <button id="projectPlan" class="btn secondary" type="button">Plan</button>
-        <button id="projectCreate" class="btn primary" type="button" disabled>Create and build</button>
-      </div>
-      <p id="projectStatus" class="state neutral" hidden></p>
-      <div id="projectPreview" class="project-preview" hidden>
-        <h3 id="projectPreviewName"></h3>
-        <div id="projectPreviewBoards" class="project-boards"></div>
-        <div id="projectPreviewContract" class="project-contract"></div>
-      </div>
-      <div id="projectProgress" class="progress working" role="progressbar" aria-label="Build progress of every board" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" hidden>
-        <div id="projectProgressBar"></div>
-      </div>
-      <div id="projectRoles" class="project-roles"></div>
-      <p id="projectAssignHint" class="hint" hidden></p>
-      <div class="actions">
-        <button id="projectFlash" class="btn primary" type="button" hidden>Flash the project</button>
-        <button id="projectRetry" class="btn secondary" type="button" hidden>Retry</button>
-      </div>
-      <p id="projectDeployStatus" class="state neutral" hidden></p>
-      <div id="projectDeployPhases" class="phases project-phases" hidden></div>
-      <div id="projectConnectivity" class="project-connectivity" hidden></div>
-      <p id="projectApplication" class="state neutral" hidden></p>
-      <p id="projectVerification" class="note" hidden></p>
-      <details id="projectDiagnostics" class="disclosure" hidden>
-        <summary>Diagnostics</summary>
-        <div class="disclosure-body"><div id="projectDiagLog" class="log" role="log"></div><div id="projectLinkDiag" class="log project-link-diag"></div></div>
-      </details>
-      <p id="projectHardwareStatus" class="hint" hidden></p>
       <div id="projectList" class="project-list"></div>
+
+      <ol class="steps-flow">
+        <li id="projectStepDescribe" class="step" data-state="active">
+          <div class="step-marker" aria-hidden="true"><span>1</span></div>
+          <section class="card" aria-labelledby="project-describe-heading">
+            <div class="card-head"><h2 id="project-describe-heading">Describe the project</h2></div>
+            <p class="note">Say what two or more boards should do together. The planner proposes the boards, their roles and what they share.</p>
+            <textarea id="projectPrompt" class="ai-prompt" rows="3" spellcheck="false" placeholder="Two boards. Pressing the button on the first toggles the LED on the second."></textarea>
+            <div id="projectTransports" class="methods four" role="group" aria-label="Boards talk over"></div>
+            <p id="projectTransportHint" class="hint"></p>
+            <div class="actions">
+              <button id="projectPlan" class="btn secondary" type="button">Plan the project</button>
+            </div>
+            <p id="projectStatus" class="state neutral" hidden></p>
+          </section>
+        </li>
+
+        <li id="projectStepPlan" class="step" data-state="todo">
+          <div class="step-marker" aria-hidden="true"><span>2</span></div>
+          <section class="card" aria-labelledby="project-plan-heading">
+            <div class="card-head"><h2 id="project-plan-heading">Review the plan</h2></div>
+            <div id="projectPreview" class="project-preview" hidden>
+              <h3 id="projectPreviewName"></h3>
+              <div id="projectTopology" class="topology" hidden></div>
+              <p id="projectTopologyNote" class="hint topology-note" hidden></p>
+              <div id="projectPreviewBoards" class="project-boards"></div>
+              <div id="projectPreviewContract" class="project-contract"></div>
+            </div>
+            <div class="actions">
+              <button id="projectCreate" class="btn primary" type="button" disabled>Create and build</button>
+            </div>
+          </section>
+        </li>
+
+        <li id="projectStepAssign" class="step" data-state="todo">
+          <div class="step-marker" aria-hidden="true"><span>3</span></div>
+          <section class="card" aria-labelledby="project-assign-heading">
+            <div class="card-head"><h2 id="project-assign-heading">Assign boards</h2></div>
+            <div id="projectBoards" class="board-cards"></div>
+            <p id="projectAssignHint" class="hint"></p>
+            <div class="actions">
+              <button id="projectGoSingle" class="btn text" type="button" hidden>Connect a board</button>
+            </div>
+          </section>
+        </li>
+
+        <li id="projectStepDeploy" class="step" data-state="todo">
+          <div class="step-marker" aria-hidden="true"><span>4</span></div>
+          <section class="card" aria-labelledby="project-deploy-heading">
+            <div class="card-head"><h2 id="project-deploy-heading">Build and deploy</h2></div>
+            <div id="projectProgress" class="progress working" role="progressbar" aria-label="Build progress of every board" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" hidden>
+              <div id="projectProgressBar"></div>
+            </div>
+            <div id="projectRoles" class="board-rows"></div>
+            <div class="actions">
+              <button id="projectFlash" class="btn primary" type="button" hidden>Deploy to the boards</button>
+              <button id="projectRetry" class="btn secondary" type="button" hidden>Retry</button>
+            </div>
+            <p id="projectDeployStatus" class="state neutral" hidden></p>
+            <p id="projectApplication" class="state neutral" hidden></p>
+            <p id="projectVerification" class="note" hidden></p>
+            <p id="projectCheckedBy" class="hint" hidden></p>
+            <details id="projectDiagnostics" class="disclosure" hidden>
+              <summary>Details</summary>
+              <div class="disclosure-body"><div id="projectDiagLog" class="log" role="log"></div><div id="projectLinkDiag" class="log project-link-diag"></div></div>
+            </details>
+          </section>
+        </li>
+      </ol>
+    </section>
+
+    <section id="sdkPanel" class="card sdk" aria-labelledby="sdk-heading">
+      <div class="card-head"><h2 id="sdk-heading">Developer SDK</h2></div>
+      <p class="note">AtechSync is the C++ library the boards run: one engine, three connections, the same application code on every one.</p>
+      <div class="sdk-grid">
+        <div>
+          <h3>Read</h3>
+          <ul>
+            <li><a id="sdkReadme" href="https://github.com/rohanpk2/atech/blob/main/atech-ble-ota-demos/shared/AtechSync/README.md" target="_blank" rel="noreferrer">Documentation</a></li>
+            <li><a id="sdkApi" href="https://github.com/rohanpk2/atech/blob/main/atech-ble-ota-demos/shared/AtechSync/README.md#the-synclink-contract" target="_blank" rel="noreferrer">API reference</a></li>
+            <li><a id="sdkHeaders" href="https://github.com/rohanpk2/atech/tree/main/atech-ble-ota-demos/shared/AtechSync/src" target="_blank" rel="noreferrer">Header files</a></li>
+          </ul>
+        </div>
+        <div>
+          <h3>Examples</h3>
+          <ul>
+            <li><a id="sdkExampleEspNow" href="https://github.com/rohanpk2/atech/tree/main/atech-ble-ota-demos/shared/AtechSync/examples/EspNowPair" target="_blank" rel="noreferrer">ESP-NOW pair</a></li>
+            <li><a id="sdkExampleWifi" href="https://github.com/rohanpk2/atech/tree/main/atech-ble-ota-demos/shared/AtechSync/examples/WifiLanPair" target="_blank" rel="noreferrer">Wi-Fi LAN pair</a></li>
+            <li><a id="sdkExampleBle" href="https://github.com/rohanpk2/atech/tree/main/atech-ble-ota-demos/shared/AtechSync/examples/BlePair" target="_blank" rel="noreferrer">Bluetooth LE pair</a></li>
+          </ul>
+          <p class="hint">The same app.cpp runs in all three.</p>
+        </div>
+        <div>
+          <h3>Connections this backend offers</h3>
+          <ul id="sdkTransports" hidden></ul>
+        </div>
+      </div>
+      <div class="verification">
+        <div>
+          <h3>Checked by software</h3>
+          <p id="sdkSoftware" class="hint">Every application is compiled, the applications of one project are checked against each other, and every deployment is verified by asking the boards whether they talk. The backend's simulated boards exercise all of this without hardware.</p>
+        </div>
+        <div>
+          <h3>Validated on hardware</h3>
+          <p id="projectHardwareStatus" class="hint" hidden></p>
+        </div>
+      </div>
     </section>
 
     <details id="bleConsole" class="disclosure section">
@@ -371,8 +448,8 @@
   <script src="/shared/atech-identity.js?v=4"></script>
   <script src="/shared/atech-provision.js?v=1"></script>
   <script src="/shared/atech-sync.js?v=1"></script>
-  <script src="/shared/atech-projects.js?v=1"></script>
-  <script src="/shared/atech-builder.js?v=6"></script>
+  <script src="/shared/atech-projects.js?v=2"></script>
+  <script src="/shared/atech-builder.js?v=7"></script>
   <script src="bleota-client.js?v=4"></script>
   <script src="app.js?v=4"></script>
 </body>

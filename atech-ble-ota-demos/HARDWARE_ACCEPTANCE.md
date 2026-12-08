@@ -58,7 +58,7 @@ Pass: `banner`, `network-profile`, `unpair-both`, `code-on-A`, `pair-on-B`, `sta
 One prompt, both applications generated, compiled, deployed and verified, then confirmed over the
 serial consoles.
 
-1. Plan and build: in the dashboard's project panel (or `POST /api/projects/plan`) with the prompt
+1. Plan and build: in the dashboard's Multi-board project mode (or `POST /api/projects/plan`) with the prompt
    *"Connect two boards over ESP-NOW. Pressing the button on Board A should toggle the LED on Board
    B."* Both role builds must reach `ready` and the revision's cross-board validation must be ok.
 2. Assign the two paired boards to the two roles and flash the project (the group deployment,
@@ -180,7 +180,7 @@ with three connections (two peers and the phone) if a third board is available.
 | 8. generated Bluetooth LE application | pending | | | `--link ble --run-label ble`; connect time, negotiated MTU, BOOT on A toggles LED on B over Bluetooth: not observed |
 | 9. Bluetooth LE under disconnection, phone coexistence and OTA | pending | | | `--link ble --run-label ble-ota`, `ble-bench`; reconnection after range loss, phone connected while paired, heap with three connections: not observed |
 
-The dashboard's project panel shows this table's state from the reports directory
+The dashboard's Developer SDK card shows this table's state under Validated on hardware from the reports directory
 (`GET /api/hardware-acceptance`): pass the run label to the harness so each row finds its report.
 
 ## Already proven without hardware (for orientation, not acceptance)

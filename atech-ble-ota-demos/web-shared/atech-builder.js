@@ -139,7 +139,7 @@
     const usePolling = cfg.transport === 'poll';
     const hosted = Boolean(cfg.hosted);
     const pollMs = Number(cfg.pollMs) || POLL_MS;
-    const devicePollMs = hosted ? HOSTED_DEVICE_POLL_MS : DEVICE_POLL_MS;
+    const devicePollMs = Number(cfg.devicePollMs) || (hosted ? HOSTED_DEVICE_POLL_MS : DEVICE_POLL_MS);   // devicePollMs: tests only
     const provPollMs = Number(cfg.provPollMs) || PROV_POLL_MS;
     function apiUrl(path) { return apiBase + path; }
     const reach = device => deviceVia(device, hosted);

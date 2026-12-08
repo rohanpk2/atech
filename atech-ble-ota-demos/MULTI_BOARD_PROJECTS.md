@@ -231,17 +231,43 @@ one project revision and has one step per role.
 Options (`config.group`): `stepTimeoutMs` 300000, `discoveryWaitMs` 60000, `pairAssistAfterMs` 20000,
 `propagationTimeoutMs` 15000, `pollMs` 250, `attempts` 3, `retryDelaysMs` [2000, 5000].
 
-## 7. The dashboard panel
+## 7. The dashboard: two modes
 
-Both dashboards (`web-shared/atech-projects.js`, mounted by the builder module) have a **Multi-board
-project** card: the prompt, **Plan** (the preview: boards with roles, descriptions and hardware chips,
-the shared state and events as tables, or why the plan cannot be built), **Create and build** (one
-row per role with a bar, a badge and the build stage, plus a board picker filled from the boards
-paired in step 1), **Flash the project** (one chip per board, the deployment stage, connectivity
-badges per board, the verification sentence, a diagnostics expander with the step errors in words)
-and **Retry** after a failure. Existing projects are listed, newest first, and selectable. Progress is
-polled through the same `api()` helper as the build card, so the hosted dashboard works the same way,
-and the panel stays hidden on a backend without the project routes. No code is shown.
+Both dashboards open in **Single board** mode (the three-step builder) and offer a **Multi-board
+project** mode beside it; the switch appears once the backend has answered `/api/projects`, and an
+older backend without the project routes leaves the page as the single-board page. The mode is kept
+per browser, and `#multi-board` or `#single-board` in the address opens a mode directly. The
+multi-board flow (`web-shared/atech-projects.js`, mounted by the builder module) is four steps under
+a project head (the project's name and one badge: Idle, Planning, Plan ready, Refused, Building,
+Build failed, Built, Deploying, Verifying, Verified, Failed, Cancelled, Interrupted):
+
+1. **Describe the project**: the prompt and the connection cards, Auto first and then one card per
+   entry of `GET /api/transports` in the registry's order (name, board limit, whether Wi-Fi is
+   needed; the hint repeats the registry's requirements word for word). **Plan the project** previews.
+2. **Review the plan**: the plan drawn as a topology (one SVG: the boards as nodes, the connection
+   named on the link, one arrow per direction the contract uses, labelled with the keys and events
+   that travel; assigned boards are named under their roles), the boards with their hardware, the
+   shared state and events as tables, or why the plan cannot be built. **Create and build** starts
+   one build per role from the previewed plan, never a second plan.
+3. **Assign boards**: one card per paired board of this demo (presence dot and words, name, id, how
+   it is reachable, "not on Wi-Fi" for a Wi-Fi LAN project) with a **Runs** picker of the roles of
+   its demo; a board that held another role is cleared from it first; a role of the other demo is
+   assigned from that demo's dashboard, and the hint says so. The cards follow the registry while
+   the flow is open.
+4. **Build and deploy**: one row per role with its board and three cells, Build (the stage with a
+   bar), Deploy (the group deployment step) and Link (what the verification saw: Connected, Paired
+   but not talking, Not paired, Unreachable, Stranger, Old version); **Deploy to the boards**, the
+   deployment line, the application check, how the boards found each other, a line saying what the
+   result is evidence of ("Checked by this backend on your boards. This is a software check, not
+   hardware validation.", or the simulated-boards caveat), **Retry** after a failure, and a Details
+   expander with the step errors in words and each board's link facts.
+
+Existing projects are listed under the head, newest first, and selectable. Progress is polled
+through the same `api()` helper as the build card, so the hosted dashboard works the same way. No
+code is shown. Below both flows a **Developer SDK** card links the AtechSync README, the `SyncLink`
+contract, the headers and the three examples, lists the connections this backend offers (from the
+registry) and separates what software checks from what hardware has validated
+(`GET /api/hardware-acceptance`).
 
 ## 8. HTTP API
 
@@ -370,12 +396,13 @@ two tables to each other). `GET /api/transports` serves it.
   networks are refused naming both addresses); a board whose address is unknown, one that only reports
   to the cloud, passes with an entry in `group.warnings`. For `ble` there is no network rule.
   Verification requires each board's reported `link.kind` to match the transport's firmware id.
-- **Dashboard.** The panel lets the planner choose the connection from the request unless the user
-  insists on one of the transports (each shown with its requirements), names the connection in the
-  plan preview, marks boards that report no Wi-Fi when the project is Wi-Fi LAN, lists each board's link
-  facts (kind, address, channel, connections, MTU) and the group's warnings in the diagnostics, and shows the hardware
-  acceptance status (`GET /api/hardware-acceptance`: the latest two-board harness report per run label
-  under `reports/hardware`, pending when none exists).
+- **Dashboard.** The connection cards (Auto, then the registry's entries) let the planner choose the
+  connection from the request unless the user insists on one; the hint shows that transport's
+  requirements; the plan preview names the connection and draws it; boards that report no Wi-Fi are
+  marked when the project is Wi-Fi LAN; each board's link facts (kind, address, channel, connections,
+  MTU) and the group's warnings appear in the Details expander; the Developer SDK card shows the
+  hardware acceptance status (`GET /api/hardware-acceptance`: the latest two-board harness report per
+  run label under `reports/hardware`, pending when none exists).
 - **Conformance.** `shared/AtechSync/test/host/link_conformance.h` runs one set of scenarios against
   the loopback link (the host stand-in for ESP-NOW), the UDP link on a fake network and the Bluetooth
   link on a fake Bluetooth world (at the 247-byte and the 23-byte MTU): 20 % loss, duplication,

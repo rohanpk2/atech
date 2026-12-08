@@ -84,7 +84,7 @@ Safari has no Web Bluetooth and no Web Serial. Wi-Fi deployment does not need ei
 
 ## HTTP API
 
-Multi-board projects (one prompt planned into roles and a contract over ESP-NOW or Wi-Fi LAN, one build per role, group deployment of every board with connectivity and application verification) have their own routes under `/api/projects`, `/api/group-deployments`, `/api/transports` and `/api/hardware-acceptance`; see [MULTI_BOARD_PROJECTS.md](MULTI_BOARD_PROJECTS.md).
+Multi-board projects (one prompt planned into roles and a contract over ESP-NOW, Wi-Fi LAN or Bluetooth LE, one build per role, group deployment of every board with connectivity and application verification; the dashboards' Multi-board project mode) have their own routes under `/api/projects`, `/api/group-deployments`, `/api/transports` and `/api/hardware-acceptance`; see [MULTI_BOARD_PROJECTS.md](MULTI_BOARD_PROJECTS.md).
 
 | Method and path | Purpose |
 | --- | --- |
