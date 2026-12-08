@@ -59,6 +59,8 @@ struct LoopbackFixture {
   // The radio's context changed (a channel move): the link reports it and the sync layer re-announces.
   void changeAddressOfB() { sb.session.onLinkChanged(g_now); }
   void failSends(bool fail) { bus.failSends = fail; }
+  uint32_t strangersRefused() const { return 0; }    // a broadcast medium refuses nobody; the session does
+  uint32_t duplicatesAbsorbed() const { return 0; }  // frames travel whole; the session's guard drops the copies
 };
 
 int main() {

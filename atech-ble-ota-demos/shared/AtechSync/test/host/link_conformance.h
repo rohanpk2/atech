@@ -2,7 +2,9 @@
 // against two complete stacks (engine, session, discovery, directory) on a medium with faults: the
 // loopback link (the host stand-in that shares EspNowLink's contract) and the UDP link on a fake
 // datagram network. A fixture type F provides the medium, three stacks (a, b, and c, a stranger until
-// it joins) and the fault knobs; see the two conformance_*_test.cpp files for the shape.
+// it joins), the fault knobs, strangersRefused() (connections the link itself refused for naming another
+// project; 0 on media without connections) and duplicatesAbsorbed() (repeated chunks the link ignored; 0
+// on media that carry whole frames); see the conformance_*_test.cpp files for the shape.
 #pragma once
 #include "check.h"
 #include "PeerDirectory.h"
@@ -124,7 +126,9 @@ struct Suite {
     CHECK_STR(value(f.b(), "dup.key"), "true");
     // A duplicated frame carries the IV of the original: the session's replay guard drops it before the
     // engine sees it (the engine's own dedupe handles a sender's retransmissions, which carry new IVs).
-    CHECK(f.b().session.counters().replays >= 1);
+    // A link that carries frames in chunks absorbs a repeated chunk itself, so the session may never see
+    // the copy: either the guard dropped copies or the link did.
+    CHECK(f.b().session.counters().replays >= 1 || f.duplicatesAbsorbed() >= 1);
     CHECK_EQ(f.b().engine.stats().duplicates, 0u);
   }
 
@@ -168,7 +172,9 @@ struct Suite {
     f.run(6000);
     CHECK(f.a().engine.peerFor(MAC_C) == nullptr);
     CHECK(f.c().engine.peerFor(MAC_A) == nullptr);
-    CHECK(f.a().session.counters().discoverRejected >= 1);
+    // A stranger is refused at the session (its DISCOVER never unseals) or, on a connection-oriented
+    // link, at the link itself (its IDENT names another project): one of the two must have happened.
+    CHECK(f.a().session.counters().discoverRejected >= 1 || f.strangersRefused() >= 1);
     CHECK_EQ(f.a().discovery.discovered(), 0u);
   }
 
