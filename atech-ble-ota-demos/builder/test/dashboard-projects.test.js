@@ -113,15 +113,19 @@ function boardRecord(id, name, demo, ip) {
 }
 const DEVICES = demo => ({devices: [boardRecord(A, 'Board A', demo, '10.0.0.5'), boardRecord(B, 'Board B', demo, '10.0.0.6')]});
 
-async function bootDashboard(demo, {routes = {}, calls = []} = {}) {
+// hash: appended to the page url (the mode can be linked); storage: localStorage seeded before the
+// scripts run; brokenStorage: a localStorage whose every access throws (a private window).
+async function bootDashboard(demo, {routes = {}, calls = [], hash = '', storage = null, brokenStorage = false} = {}) {
   const webDir = config.demos[demo].webDir;
   const html = fs.readFileSync(path.join(webDir, 'index.html'), 'utf8');
   const errors = [];
   const virtualConsole = new VirtualConsole();
   virtualConsole.on('jsdomError', error => errors.push(error.message || String(error)));
-  const dom = new JSDOM(html, {url: `https://atech.example.vercel.app/demo${demo}/`, runScripts: 'outside-only', virtualConsole});
+  const dom = new JSDOM(html, {url: `https://atech.example.vercel.app/demo${demo}/${hash}`, runScripts: 'outside-only', virtualConsole});
   const {window} = dom;
   openWindows.push(window);
+  if (storage) for (const [key, value] of Object.entries(storage)) window.localStorage.setItem(key, value);
+  if (brokenStorage) Object.defineProperty(window, 'localStorage', {get() { throw new Error('denied'); }, configurable: true});
   window.fetch = fakeFetch({'/api/health': {ok: true, provider: 'anthropic', model: 'm'}, '/api/devices': {devices: []}, ...routes}, calls);
   window.TextDecoder = TextDecoder;
   window.TextEncoder = TextEncoder;
@@ -161,7 +165,7 @@ for (const demo of [1, 2]) {
                                              groupView('succeeded', ['succeeded', 'succeeded'], {verification: VERIFIED})]),
       '/api/group-deployments': [],
     };
-    const {doc, errors, window} = await bootDashboard(demo, {routes, calls});
+    const {doc, errors, window} = await bootDashboard(demo, {routes, calls, hash: '#multi-board'});
     assert.deepEqual(errors, [], errors.join(' | '));
     assert.equal(doc.getElementById('projectsPanel').hidden, false, 'the backend has project routes, so the panel shows');
     const transport = doc.getElementById('projectTransport');
@@ -261,7 +265,7 @@ test('an existing project is listed and selectable; a failed group shows diagnos
     '/api/group-deployments/g1/retry': () => { retried = true; return {status: 202, body: groupView('queued', ['succeeded', 'queued'])}; },
     '/api/group-deployments': [],
   };
-  const {doc, errors} = await bootDashboard(1, {routes, calls});
+  const {doc, errors} = await bootDashboard(1, {routes, calls, hash: '#multi-board'});
   const list = doc.getElementById('projectList');
   assert.equal(list.querySelectorAll('button').length, 1, 'the existing project is listed');
   assert.match(list.textContent, /Doorbell/);
@@ -301,7 +305,7 @@ test('a failed application check is shown apart from a healthy connection', asyn
                                                                                  error: 'Deployed and connected, but the application check failed: event not seen'}),
     '/api/group-deployments': [],
   };
-  const {doc, errors} = await bootDashboard(1, {routes, calls});
+  const {doc, errors} = await bootDashboard(1, {routes, calls, hash: '#multi-board'});
   doc.getElementById('projectList').querySelector('button').click();
   await wait(100);
   doc.getElementById('projectFlash').click();
@@ -316,12 +320,53 @@ test('a failed application check is shown apart from a healthy connection', asyn
   assert.deepEqual(errors, [], errors.join(' | '));
 });
 
-test('a backend without project routes keeps the panel hidden and says nothing', async () => {
-  const calls = [];
-  const {doc, errors} = await bootDashboard(2, {routes: {}, calls});
+const MODE_ROUTES = {'/api/projects': [], '/api/transports': TRANSPORTS, '/api/hardware-acceptance': HARDWARE_PENDING};
+
+test('modes: the page boots single, the switch opens the multi-board flow, the choice is stored and the hash wins', async () => {
+  const {doc, window, errors} = await bootDashboard(1, {routes: MODE_ROUTES});
+  assert.equal(doc.body.dataset.mode, 'single');
+  assert.equal(doc.getElementById('singleFlow').hidden, false);
   assert.equal(doc.getElementById('projectsPanel').hidden, true);
-  assert.ok(calls.some(c => c.url === '/api/projects'), 'the panel asked once');
+  assert.equal(doc.getElementById('modeMulti').disabled, false, 'the backend has project routes');
+  assert.equal(doc.getElementById('modeSwitch').hidden, false);
+  doc.getElementById('modeMulti').click();
+  assert.equal(doc.body.dataset.mode, 'multi');
+  assert.equal(doc.getElementById('singleFlow').hidden, true);
+  assert.equal(doc.getElementById('projectsPanel').hidden, false);
+  assert.equal(doc.getElementById('modeMulti').getAttribute('aria-pressed'), 'true');
+  assert.equal(doc.getElementById('modeSingle').getAttribute('aria-pressed'), 'false');
+  assert.match(doc.getElementById('introLine').textContent, /two or more boards/);
+  assert.equal(window.localStorage.getItem('atechMode1'), 'multi');
+  doc.getElementById('modeSingle').click();
+  assert.equal(doc.body.dataset.mode, 'single');
+  assert.equal(doc.getElementById('projectsPanel').hidden, true);
+  assert.match(doc.getElementById('introLine').textContent, /Connect a board/);
+  const again = await bootDashboard(1, {routes: MODE_ROUTES, storage: {atechMode1: 'multi'}});
+  assert.equal(again.doc.body.dataset.mode, 'multi', 'the stored mode is restored');
+  assert.equal(again.doc.getElementById('projectsPanel').hidden, false);
+  const hashed = await bootDashboard(1, {routes: MODE_ROUTES, storage: {atechMode1: 'multi'}, hash: '#single-board'});
+  assert.equal(hashed.doc.body.dataset.mode, 'single', 'the hash wins over the stored mode');
+  assert.deepEqual(errors.concat(again.errors, hashed.errors), []);
+});
+
+test('modes: a backend without project routes hides the switch, keeps the single-board page and says nothing', async () => {
+  const calls = [];
+  const {doc, errors} = await bootDashboard(2, {routes: {}, calls, storage: {atechMode2: 'multi'}});
+  assert.equal(doc.getElementById('modeSwitch').hidden, true);
+  assert.equal(doc.getElementById('projectsPanel').hidden, true);
+  assert.equal(doc.getElementById('singleFlow').hidden, false);
+  assert.equal(doc.body.dataset.mode, 'single');
+  assert.ok(calls.some(c => c.url === '/api/projects'), 'the module asked once');
   assert.doesNotMatch(doc.getElementById('log').textContent, /project/i, 'a missing feature is not an error to show');
+  assert.deepEqual(errors, [], errors.join(' | '));
+});
+
+test('modes: a localStorage that throws leaves the page in single mode and the switch still works', async () => {
+  const {doc, errors} = await bootDashboard(1, {routes: MODE_ROUTES, brokenStorage: true});
+  assert.equal(doc.body.dataset.mode, 'single');
+  doc.getElementById('modeMulti').click();
+  assert.equal(doc.body.dataset.mode, 'multi');
+  assert.equal(doc.getElementById('projectsPanel').hidden, false);
   assert.deepEqual(errors, [], errors.join(' | '));
 });
 
@@ -346,7 +391,7 @@ test('a Bluetooth LE project: the choice reaches the planner, the hint names ran
     '/api/group-deployments/g1': groupView('succeeded', ['succeeded', 'succeeded'], {transport: 'ble', warnings: [], verification: VERIFIED_BLE}),
     '/api/group-deployments': [],
   };
-  const {doc, errors, window} = await bootDashboard(1, {routes, calls});
+  const {doc, errors, window} = await bootDashboard(1, {routes, calls, hash: '#multi-board'});
   const transport = doc.getElementById('projectTransport');
   transport.value = 'ble';
   transport.dispatchEvent(new window.Event('change'));
@@ -397,7 +442,7 @@ test('a Wi-Fi LAN project: the choice reaches the planner, the preview names the
     '/api/group-deployments/g1': groupView('succeeded', ['succeeded', 'succeeded'], {transport: 'wifi-lan', warnings: [], verification: VERIFIED_WIFI}),
     '/api/group-deployments': [],
   };
-  const {doc, errors, window} = await bootDashboard(1, {routes, calls});
+  const {doc, errors, window} = await bootDashboard(1, {routes, calls, hash: '#multi-board'});
   assert.match(doc.getElementById('projectHardwareStatus').textContent, /stock: pass[\s\S]*wifi-lan: fail/i);
   const transport = doc.getElementById('projectTransport');
   transport.value = 'wifi-lan';

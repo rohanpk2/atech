@@ -19,13 +19,20 @@
   const GROUP_RETRYABLE = ['failed', 'cancelled', 'interrupted'];
   const BUILD_FINAL = ['ready', 'failed'];
 
-  function mount({doc, win, api, log = () => {}, devices = () => [], demo, pollMs = DEFAULT_POLL_MS}) {
+  // The intro line under the heading, per mode.
+  const INTRO = {
+    single: 'Connect a board, describe what it should do, and deploy.',
+    multi: 'Describe what two or more boards should do together. The planner proposes the boards, each one gets its own application, and you deploy to all of them at once.',
+  };
+
+  function mount({doc, win, api, log = () => {}, devices = () => [], refreshDevices = null, demo, pollMs = DEFAULT_POLL_MS}) {
     const $ = id => doc.getElementById(id);
     const panel = $('projectsPanel');
     if (!panel || typeof api !== 'function') return null;
     const timers = win || root;
     const state = {projects: [], project: null, rev: null, revision: null, manifest: null, prompt: '', group: null, busy: false,
-                   revisionTimer: null, groupTimer: null, rows: new Map(), transports: [], transport: 'esp-now'};
+                   revisionTimer: null, groupTimer: null, rows: new Map(), transports: [], transport: 'esp-now', mode: 'single'};
+    const MODE_KEY = `atechMode${demo}`;
     const json = body => ({method: 'POST', headers: {'content-type': 'application/json'}, body: JSON.stringify(body)});
     const el = (tag, className, text) => {
       const node = doc.createElement(tag);
@@ -55,6 +62,36 @@
     async function readJson(response) {
       try { return await response.json(); } catch (_) { return {}; }
     }
+
+    // ---------------------------------------------------------------- modes
+    // Two flows share the page; one shows at a time. The hash (#multi-board, #single-board) names a
+    // mode for a link, else the browser's stored choice, else single. Storage may be unavailable.
+    function storedMode() {
+      try { return win.localStorage.getItem(MODE_KEY); } catch (_) { return null; }
+    }
+
+    function initialMode() {
+      const hash = String((win.location && win.location.hash) || '');
+      if (hash === '#multi-board') return 'multi';
+      if (hash === '#single-board') return 'single';
+      const stored = storedMode();
+      return stored === 'multi' || stored === 'single' ? stored : 'single';
+    }
+
+    function setMode(mode) {
+      state.mode = mode === 'multi' ? 'multi' : 'single';
+      $('modeSingle').setAttribute('aria-pressed', String(state.mode === 'single'));
+      $('modeMulti').setAttribute('aria-pressed', String(state.mode === 'multi'));
+      $('singleFlow').hidden = state.mode === 'multi';
+      panel.hidden = state.mode !== 'multi';
+      doc.body.dataset.mode = state.mode;
+      $('introLine').textContent = INTRO[state.mode];
+      try { win.localStorage.setItem(MODE_KEY, state.mode); } catch (_) { /* private mode: the choice lasts this page only */ }
+      onModeChanged();
+    }
+
+    // The board cards follow the registry only while the multi-board flow is on screen.
+    function onModeChanged() {}
 
     // ---------------------------------------------------------------- transports and hardware status
     function transportNamed(id) {
@@ -659,15 +696,20 @@
       } catch (_) { return 0; }
     }
 
-    // The panel shows only when the backend has the project routes: an older backend answers 404
-    // and the dashboard says nothing about a feature it does not have.
+    // The multi-board mode exists only when the backend has the project routes: an older backend
+    // answers 404, the switch disappears and the dashboard says nothing about a feature it lacks.
     async function start() {
       const status = await refreshList();
-      if (status === 404) { panel.hidden = true; return; }
-      panel.hidden = false;
+      if (status === 404) { $('modeSwitch').hidden = true; panel.hidden = true; doc.body.dataset.mode = 'single'; return false; }
+      $('modeMulti').disabled = false;
+      setMode(initialMode());
       if (status !== 200 && status !== 0) setStatus(`The project service answered HTTP ${status}.`, 'error');
+      return true;
     }
 
+    $('modeSingle').addEventListener('click', () => { setMode('single'); });
+    $('modeMulti').addEventListener('click', () => { setMode('multi'); });
+    $('projectGoSingle').addEventListener('click', () => { setMode('single'); });
     $('projectTransport').addEventListener('change', renderTransportHint);
     $('projectPlan').addEventListener('click', () => { plan(); });
     $('projectCreate').addEventListener('click', () => { create(); });
@@ -678,9 +720,10 @@
     });
     setBadge('Idle', 'neutral');
     setStatus('', 'neutral');
+    doc.body.dataset.mode = 'single';
     renderGroup();
-    start().then(() => { if (!panel.hidden) { loadTransports(); loadHardwareStatus(); } });
-    return {state, refresh: refreshList, select, plan, create, flash, retry};
+    start().then(ok => { if (ok) { loadTransports(); loadHardwareStatus(); } });
+    return {state, refresh: refreshList, select, plan, create, flash, retry, setMode};
   }
 
   const api = Object.freeze({mount, BUILD_BADGES, GROUP_BADGES});
