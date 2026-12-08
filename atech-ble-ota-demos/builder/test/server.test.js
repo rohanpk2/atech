@@ -5,7 +5,8 @@ const fs = require('node:fs');
 const path = require('node:path');
 const {JobStore} = require('../lib/jobs');
 const {createServer} = require('../server');
-const {tempConfig, GOOD_CODE, fakeProvider, fakeWorkspace, PROJECT_CONTRACT, LEFT_ROLE_CODE, RIGHT_ROLE_CODE} = require('./helpers');
+const {tempConfig, GOOD_CODE, fakeProvider, fakeWorkspace, PROJECT_CONTRACT, LEFT_ROLE_CODE, RIGHT_ROLE_CODE, DOORBELL_MANIFEST,
+       DOORBELL_LEFT_CODE, DOORBELL_RIGHT_CODE} = require('./helpers');
 
 async function boot() {
   const config = tempConfig();
@@ -435,5 +436,95 @@ test('projects: create, assign, build a revision per role and read the per-role 
   } finally {
     server.closeAllConnections();
     server.close();
+  }
+});
+
+test('one prompt plans a project: preview without creating, then create and build every role', async () => {
+  const config = tempConfig();
+  const workspace = fakeWorkspace([]);
+  const provider = fakeProvider([{name: 'Left', summary: 'l', code: DOORBELL_LEFT_CODE}, {name: 'Right', summary: 'r', code: DOORBELL_RIGHT_CODE}],
+                                {plans: [DOORBELL_MANIFEST, DOORBELL_MANIFEST, {...JSON.parse(JSON.stringify(DOORBELL_MANIFEST)), connection: 'wifi'}]});
+  const jobs = new JobStore({config, provider, deps: {prepareWorkspace: workspace.prepareWorkspace, compileWorkspace: workspace.compileWorkspace,
+                                                    releaseWorkspace: workspace.releaseWorkspace, holdWorkspaceLock: workspace.holdWorkspaceLock, readApiHeader: () => '// header'}});
+  const server = createServer({config, jobs, installer: {manifest: () => ({builds: []}), partFile: () => null, ensureBaseBuild: async () => ({dir: '/nowhere'})}});
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  const base = `http://127.0.0.1:${server.address().port}`;
+  const post = (p, body) => fetch(base + p, {method: 'POST', headers: {'content-type': 'application/json'}, body: JSON.stringify(body)});
+  const prompt = 'Connect two boards over ESP-NOW. Pressing the button on Board A should toggle the LED on Board B.';
+  try {
+    const preview = await post('/api/projects/plan', {prompt, dryRun: true});
+    assert.equal(preview.status, 200);
+    const previewed = await preview.json();
+    assert.equal(previewed.manifest.name, 'Doorbell');
+    assert.equal(previewed.manifest.boards.length, 2);
+    assert.deepEqual(await (await fetch(`${base}/api/projects`)).json(), [], 'a preview creates nothing');
+
+    const created = await post('/api/projects/plan', {prompt});
+    assert.equal(created.status, 202);
+    const body = await created.json();
+    assert.equal(body.manifest.name, 'Doorbell');
+    assert.equal(body.rev, 1);
+    assert.deepEqual(Object.keys(body.builds).sort(), ['left', 'right']);
+    assert.equal(body.project.plan.prompt, prompt);
+    let view = null;
+    const deadline = Date.now() + 5000;
+    while (Date.now() < deadline) {
+      view = await (await fetch(`${base}/api/projects/${body.project.id}/revisions/1`)).json();
+      if (Object.values(view.builds).every(b => ['ready', 'failed'].includes(b.state))) break;
+      await new Promise(r => setTimeout(r, 20));
+    }
+    assert.equal(view.builds.left.state, 'ready', view.builds.left.error);
+    assert.equal(view.builds.right.state, 'ready', view.builds.right.error);
+    assert.equal(view.validation.ok, true);
+
+    const refused = await post('/api/projects/plan', {prompt: 'Two boards over Wi-Fi'});
+    assert.equal(refused.status, 400);
+    const refusal = await refused.json();
+    assert.ok(refusal.errors.some(e => e.rule === 'connection'));
+    assert.match(refusal.error, /connection/i);
+    assert.equal(refusal.manifest.connection, 'wifi');
+    assert.equal((await (await fetch(`${base}/api/projects`)).json()).length, 1, 'a refused plan creates nothing');
+    assert.equal((await post('/api/projects/plan', {prompt: ''})).status, 400);
+  } finally {
+    server.closeAllConnections();
+    server.close();
+  }
+});
+
+test('group deployment routes: deploy a revision, follow it, read the project state', async () => {
+  const {bootGroupFixture} = require('./group-fixture');
+  const f = await bootGroupFixture({ownerId: null});   // no dashboard users: every route runs as 'local'
+  const server = createServer({config: f.config, jobs: f.jobs, devices: f.devices, deployments: f.deployments, projects: f.projects, groups: f.groups,
+                               installer: {manifest: () => ({builds: []}), partFile: () => null, ensureBaseBuild: async () => ({dir: '/nowhere'})}});
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  const base = `http://127.0.0.1:${server.address().port}`;
+  const post = (p, body = {}) => fetch(base + p, {method: 'POST', headers: {'content-type': 'application/json'}, body: JSON.stringify(body)});
+  try {
+    assert.equal((await post(`/api/projects/${f.project.id}/revisions/9/deploy`)).status, 400);
+    const started = await post(`/api/projects/${f.project.id}/revisions/1/deploy`);
+    assert.equal(started.status, 202);
+    const {id, group} = await started.json();
+    assert.equal(group.state, 'queued');
+    assert.equal((await post(`/api/projects/${f.project.id}/revisions/1/deploy`)).status, 409, 'one group deployment per project at a time');
+    const events = await fetch(`${base}/api/group-deployments/${id}/events`);
+    assert.equal(events.headers.get('content-type'), 'text/event-stream');
+    const text = await events.text();
+    assert.match(text, /event: group/);
+    assert.match(text, /event: done/);
+    const final = await (await fetch(`${base}/api/group-deployments/${id}`)).json();
+    assert.equal(final.state, 'succeeded', JSON.stringify(final.steps.map(s => s.error)));
+    assert.equal(final.verification.connectivity.ok, true);
+    const list = await (await fetch(`${base}/api/group-deployments?project=${f.project.id}`)).json();
+    assert.equal(list.length, 1);
+    const project = await (await fetch(`${base}/api/projects/${f.project.id}`)).json();
+    assert.equal(project.active.rev, 1);
+    assert.equal(project.mixed, false);
+    assert.equal((await post(`/api/group-deployments/${id}/retry`)).status, 400, 'nothing to retry');
+    assert.equal((await fetch(`${base}/api/group-deployments/nope`)).status, 404);
+    assert.equal((await post('/api/group-deployments/nope/abort')).status, 404);
+  } finally {
+    server.closeAllConnections();
+    server.close();
+    await f.stop();
   }
 });

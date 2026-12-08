@@ -4,7 +4,7 @@
 // mode. Uses whatever login the CLI already has, so it works on a developer
 // machine without an API key. Single-turn, so repair rounds are flattened.
 const childProcess = require('node:child_process');
-const {GENERATION_SCHEMA, GENERATION_JSON_SCHEMA, flattenMessages} = require('../llm-common');
+const {GENERATION_SCHEMA, GENERATION_JSON_SCHEMA, PLAN_SCHEMA, PLAN_JSON_SCHEMA, flattenMessages} = require('../llm-common');
 
 function cleanEnv(env) {
   const out = {};
@@ -17,12 +17,10 @@ function cleanEnv(env) {
 
 function createClaudeCliProvider({model, spawn = childProcess.spawn, env = process.env,
                                   bin = 'claude', timeoutMs = 900000} = {}) {
-  return {
-    name: 'claude-cli',
-    model,
-    generate({system, messages}) {
+  // One structured call; generate() and plan() differ only in their schema.
+  function structured(schema, jsonSchema, {system, messages}) {
       const prompt = flattenMessages(messages);
-      const args = ['-p', '--output-format', 'json', '--json-schema', JSON.stringify(GENERATION_JSON_SCHEMA),
+      const args = ['-p', '--output-format', 'json', '--json-schema', JSON.stringify(jsonSchema),
                     '--model', model, '--system-prompt', system, '--no-session-persistence'];
       return new Promise((resolve, reject) => {
         let stdout = '';
@@ -62,7 +60,7 @@ function createClaudeCliProvider({model, spawn = childProcess.spawn, env = proce
           if (!output && typeof parsed.result === 'string') {
             try { output = JSON.parse(parsed.result); } catch { output = null; }
           }
-          const check = GENERATION_SCHEMA.safeParse(output);
+          const check = schema.safeParse(output);
           if (!check.success) {
             reject(new Error(`claude CLI output did not match the schema: ${check.error.message}`));
             return;
@@ -72,7 +70,12 @@ function createClaudeCliProvider({model, spawn = childProcess.spawn, env = proce
         child.stdin.on('error', () => { /* child exited early; close handler reports it */ });
         child.stdin.end(prompt);
       });
-    },
+  }
+  return {
+    name: 'claude-cli',
+    model,
+    generate(args) { return structured(GENERATION_SCHEMA, GENERATION_JSON_SCHEMA, args); },
+    plan(args) { return structured(PLAN_SCHEMA, PLAN_JSON_SCHEMA, args); },
   };
 }
 

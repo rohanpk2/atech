@@ -11,6 +11,7 @@ function makeStore({responses, compileResults = [], config = tempConfig()}) {
   const workspace = fakeWorkspace(compileResults);
   const store = new JobStore({config, provider, deps: {
     prepareWorkspace: workspace.prepareWorkspace, compileWorkspace: workspace.compileWorkspace, releaseWorkspace: workspace.releaseWorkspace,
+    holdWorkspaceLock: workspace.holdWorkspaceLock,
     readApiHeader: () => '// header\n',
   }});
   return {store, provider, workspace, config};
@@ -233,6 +234,8 @@ test('each job holds the per-demo workspace for its id and releases it once the 
   assert.equal(done.state, 'ready', done.error);
   assert.equal(workspace.prepared[0].slot, job.id);
   assert.deepEqual(workspace.released, [{demo: 1, slot: job.id}]);
+  assert.deepEqual(workspace.held, [path.join(config.buildsDir, 'workspaces', 'demo1.lock')], 'the job heartbeats its lock while it compiles');
+  assert.deepEqual(workspace.stopped, workspace.held, 'the heartbeat stops before the release');
   assert.ok(fs.existsSync(path.join(config.buildsDir, 'jobs', job.id, 'firmware.bin')), 'the artifact lives with the job, not in the workspace');
   assert.ok(fs.existsSync(path.join(config.buildsDir, 'jobs', job.id, 'attempt-1', 'user_app.cpp')), 'the sources live with the job too');
 });
@@ -242,4 +245,24 @@ test('a failed job also releases the workspace', async () => {
   const done = await store.run(store.create({demo: 2, prompt: 'Blink'}).id);
   assert.equal(done.state, 'failed');
   assert.deepEqual(workspace.released, [{demo: 2, slot: done.id}]);
+});
+
+test('a role build bakes its project membership into the workspace but never into the job record', async () => {
+  const contract = {keys: [{key: 'demo.power', type: 'bool', writers: ['left', 'right'], readers: ['left', 'right']}], events: []};
+  const project = {id: 'a1b2c3d4e5f6', name: 'Doorbell', rev: 2, role: 'left', roles: [{role: 'left', demo: 1}, {role: 'right', demo: 1}], contract};
+  const secrets = {groupKey: '00112233445566778899aabbccddeeff', contractHash: 'DEADBEEF', members: 2};
+  const good = {name: 'Left', summary: 's', code: GOOD_CODE.replace('led.set(0, 0, 40);', 'atech::sync::setBool("demo.power", true);')};
+  const {store, workspace, config} = makeStore({responses: [good]});
+  const job = store.create({demo: 1, prompt: 'Toggle', project, buildSecrets: secrets});
+  assert.equal(job.project.groupKey, undefined, 'the API snapshot carries no key');
+  const done = await store.run(job.id);
+  assert.equal(done.state, 'ready', done.error);
+  const meta = workspace.prepared[0].meta;
+  assert.deepEqual(meta.project, {id: 'a1b2c3d4e5f6', rev: 2, role: 'left', members: 2, contractHash: 'DEADBEEF', groupKey: secrets.groupKey});
+  const record = fs.readFileSync(path.join(config.buildsDir, 'jobs', job.id, 'meta.json'), 'utf8');
+  assert.ok(!record.includes(secrets.groupKey), 'the persisted job record never holds the group key');
+  assert.equal(JSON.stringify(store.get(job.id)).includes(secrets.groupKey), false);
+  assert.equal(JSON.stringify(store.list(1)).includes(secrets.groupKey), false);
+  const single = store.create({demo: 1, prompt: 'Blink'});
+  assert.equal(single.project, null);
 });

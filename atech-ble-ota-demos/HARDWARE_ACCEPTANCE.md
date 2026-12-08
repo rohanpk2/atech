@@ -1,0 +1,122 @@
+# Hardware acceptance: two boards over ESP-NOW
+
+This file is the record of what has and has not been proven on physical boards for the multi-board
+platform (BOARD_SYNC.md, MULTI_BOARD_PROJECTS.md). Everything the host tests, the structure tests,
+the backend tests and the simulated boards prove is listed in those documents; nothing there is a
+hardware result. A row in the table below changes from `pending` only when the named run has been
+executed on two ESP32-S3 boards and its report (`reports/hardware/<timestamp>/`) is checked in or
+linked.
+
+**Status on 2026-12-08: no board is attached to the development machine. Every run is pending.**
+
+## What only hardware can prove
+
+- ESP-NOW frames actually leave one radio and arrive at the other, on the channel each board reports,
+  with the sealing, replay guard and reconnection behaviour the host tests exercise over a loopback.
+- Two role images find each other through project discovery (DISCOVER broadcasts sealed under the
+  group key) and pair without a code, within the `discoveryWaitMs` the group deployment allows.
+- The pairing, the state table and the project record survive a power cycle (NVS), and a reflash to
+  another revision forgets the previous project's peers and state.
+- An OTA transfer pauses the sync engine, the peer sees the board go offline and come back, and the
+  shared state agrees afterwards (BOARD_SYNC.md section 6).
+- The exchange works with no network at all (ESP-NOW without Wi-Fi), and with both boards on Wi-Fi
+  (where the dashboard and the OTA reach them).
+- Pressing BOOT on board A toggles the LED on board B through a generated two-board application.
+
+## Prerequisites
+
+- Two ESP32-S3 DevKitC-1 N16R8 boards on USB. Prefer the UART-bridge ports (`usbserial`,
+  `wchusbserial`, `ttyUSB`): the native USB port (`usbmodem`, `ttyACM`) cannot reset the chip and
+  re-enumerates across a reboot, so `reboot-B` is skipped on it unless `--force-reboot` is given.
+- `python3 shared/tools/two_board_harness.py --list` shows both ports. pyserial comes with
+  PlatformIO's penv (`~/.platformio/penv/bin/python`).
+- For the generated-application and OTA runs: the builder backend running (`cd builder && npm start`)
+  with both boards paired to it over the LAN (the dashboard's board step, or `POST /api/devices/pair`).
+
+## Acceptance runs
+
+Each run writes `reports/hardware/<UTC timestamp>/report.json`, `report.md`, `serial-A.log` and
+`serial-B.log`, all marked `kind: hardware`. A run passes when every step in its report passes.
+
+### Run 1: stock two-board exchange
+
+The manual procedure of BOARD_SYNC.md section 7, automated.
+
+```sh
+python3 shared/tools/two_board_harness.py --flash --demo 1 --env base --profile any
+```
+
+Pass: `banner`, `network-profile`, `unpair-both`, `code-on-A`, `pair-on-B`, `status-paired`,
+`set-from-A` (latency recorded), `toggle-from-B`, `rapid-10-toggles`, `counters-clean`, `reboot-B`.
+
+### Run 2: generated two-board application (the definition of done)
+
+One prompt, both applications generated, compiled, deployed and verified, then confirmed over the
+serial consoles.
+
+1. Plan and build: in the dashboard's project panel (or `POST /api/projects/plan`) with the prompt
+   *"Connect two boards over ESP-NOW. Pressing the button on Board A should toggle the LED on Board
+   B."* Both role builds must reach `ready` and the revision's cross-board validation must be ok.
+2. Assign the two paired boards to the two roles and flash the project (the group deployment,
+   `POST /api/projects/<id>/revisions/1/deploy`). Pass: the group ends `succeeded`, both steps over
+   `lan` with `identityVerified`, `verification.connectivity.ok` with `assistedPairing: false` (the
+   boards paired by themselves through project discovery), `verification.propagation.ok`.
+3. Confirm on the consoles. Role images log no `[app]` lines, so the state steps are judged by
+   `sync get`:
+
+   ```sh
+   python3 shared/tools/two_board_harness.py --profile any
+   ```
+
+   Pass: every step; `banner` reports both boards; `set-from-A` and `toggle-from-B` pass by value.
+4. Press BOOT on board A: board B's LED toggles. Record the observation in the table's notes column.
+
+Alternative without the backend's OTA: write the two role images over USB and run the same steps.
+
+```sh
+python3 shared/tools/two_board_harness.py --flash-bin builder/builds/jobs/<leftJob>/firmware.bin,builder/builds/jobs/<rightJob>/firmware.bin --profile any
+```
+
+(`--flash-bin` erases otadata and writes each image to the app slot at 0x10000, `ota_0`.)
+
+### Run 3: offline exchange
+
+Both boards without Wi-Fi (not provisioned, or out of range of their network). Pass: `network-profile`
+reports `wifi false` on both and every later step passes.
+
+```sh
+python3 shared/tools/two_board_harness.py --profile offline
+```
+
+### Run 4: OTA coexistence
+
+The backend deploys a ready build to board A while the boards are paired.
+
+```sh
+python3 shared/tools/two_board_harness.py --profile wifi --ota-build <jobId> --backend http://localhost:3000 [--backend-key K]
+```
+
+Pass: the `ota-coexistence` step after `counters-clean`: A reports `paused` within 60 s, B sees
+`connected -> offline` and `-> connected` within 120 s each, and `demo.power` agrees on both boards
+afterwards. The report's `ota` block records the deployment id and the three timings.
+
+## Results
+
+| run | status | date | report | notes |
+| --- | --- | --- | --- | --- |
+| 1. stock two-board exchange | pending | | | |
+| 2. generated two-board application | pending | | | BOOT on A toggles LED on B: not observed |
+| 3. offline exchange | pending | | | |
+| 4. OTA coexistence | pending | | | |
+
+## Already proven without hardware (for orientation, not acceptance)
+
+- Host C++ tests (`node shared/AtechSync/sync.test.js`): two complete stacks on a loopback link pair
+  through project discovery, reject strangers and incompatible revisions, drop replays, survive a
+  reboot of the sealer.
+- Backend tests (`cd builder && npm test`): the planner, project store, group deployment orchestrator
+  with two simulated boards on an in-process bus (assisted pairing, propagation check, retry, abort,
+  restart recovery), the dashboard structure.
+- Harness tests (`python3 -I shared/tools/two_board_harness_test.py`): every step against scripted
+  boards, including the network profile, the value-polled state checks and the OTA step.
+- The live entry point without boards exits 2 with a `skipped` report.

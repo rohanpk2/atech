@@ -24,6 +24,14 @@ struct AtechSyncConfig {
   atech::syncproto::SyncLink *link;
   atech::syncproto::FrameSealer *sealer;
   atech::syncproto::SyncStorage *storage;
+  // Project membership of a role image (ProjectDiscovery.h), from the build constants in app_build.h;
+  // empty strings and 0 on a stock image. Boards of one project find and pair with each other.
+  const char *projectId;        // 12 hex digits
+  uint16_t projectRev;
+  const char *projectRole;      // 1 to 23 characters
+  const char *projectKey;       // 32 hex digits: the project's group key (never printed or reported)
+  const char *contractHash;     // 8 hex digits
+  uint8_t projectMembers;
 };
 
 struct AtechSyncResult {

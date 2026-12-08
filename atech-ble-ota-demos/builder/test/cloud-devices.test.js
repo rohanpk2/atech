@@ -5,6 +5,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const {DeviceRegistry} = require('../lib/devices');
+const {parseSyncReport} = require('../lib/cloud-devices');
 const {CloudDeviceService} = require('../lib/cloud-devices');
 const {proofHex} = require('../lib/cloud-auth');
 const {loadConfig} = require('../lib/config');
@@ -230,4 +231,12 @@ test('captive state reaches the cloud report and the device description', async 
   assert.equal(devices.describe(BOARD).identity.wifi.transport, 'cloud');
   cloud.touch(BOARD, info());
   assert.equal(devices.describe(BOARD).identity.wifi.internet, 'unknown', 'an old firmware without the field reads unknown');
+});
+
+test('parseSyncReport passes the project a board reports through, and leaves it null otherwise', () => {
+  const report = parseSyncReport(JSON.stringify({paired: true, connected: true, peer: 'ATECH-A1B2C3D4E5F7', peerState: 'connected', code: '',
+                                                 state: {'demo.power': 'true'}, project: {id: 'A1B2C3D4E5F6', rev: 2, role: 'left'}}));
+  assert.deepEqual(report.project, {id: 'A1B2C3D4E5F6', rev: 2, role: 'left'});
+  assert.equal(parseSyncReport(JSON.stringify({paired: false})).project, null);
+  assert.equal(parseSyncReport(JSON.stringify({paired: false, project: 'garbage'})).project, null);
 });

@@ -12,6 +12,8 @@ const {loadConfig, loadDotEnv} = require('./lib/config');
 const gpio = require('./lib/gpio-policy');
 const {JobStore} = require('./lib/jobs');
 const {ProjectStore} = require('./lib/projects');
+const {planProject} = require('./lib/planner');
+const {GroupDeploymentStore, groupFinished} = require('./lib/group-deploy');
 const {DeviceRegistry} = require('./lib/devices');
 const {DeploymentStore} = require('./lib/lan-ota');
 const {CloudDeviceService} = require('./lib/cloud-devices');
@@ -127,7 +129,7 @@ function deploymentFinished(deployment) {
 }
 
 function createServer({config, jobs, devices = null, deployments = null, cloud = null, cloudDeployments = null, installer = installerModule,
-                       projects = null, pioVersion = null, simulated = [], signer = null, log = () => {}}) {
+                       projects = null, groups = null, pioVersion = null, simulated = [], signer = null, log = () => {}}) {
   const handlers = [];
   // One firmware signing key per backend; its public half is baked into every image this backend builds.
   signer = signer || createSigner({file: config.signingKeyFile});
@@ -141,6 +143,8 @@ function createServer({config, jobs, devices = null, deployments = null, cloud =
   cloudDeployments = cloudDeployments || new CloudDeploymentStore({config, jobs, devices, cloud, signer, log});
   // Multi-board projects: roles, contracts, assignments and per-role builds (lib/projects.js).
   projects = projects || new ProjectStore({config, jobs, devices});
+  // Group deployments: one revision onto every board of a project, then verified (lib/group-deploy.js).
+  groups = groups || new GroupDeploymentStore({config, projects, jobs, devices, deployments, cloudDeployments, cloud, log});
   const deviceHandler = createDeviceHandler({cloud, cloudDeployments, signer});
   let lastRefreshAt = 0;
   let refreshPromise = null;
@@ -399,6 +403,26 @@ function createServer({config, jobs, devices = null, deployments = null, cloud =
     } catch (error) { sendJson(res, 400, {error: error.message}); }
   });
 
+  // One prompt to a planned project: dryRun answers the manifest only; otherwise the project and its
+  // first revision are created and every role's build starts.
+  route('POST', /^\/api\/projects\/plan$/, async (req, res) => {
+    const body = await readJson(req);
+    const prompt = String(body.prompt || '').trim();
+    if (!prompt) { sendJson(res, 400, {error: 'A prompt is required'}); return; }
+    let planned;
+    try { planned = await planProject({prompt, provider: jobs.provider, config}); }
+    catch (error) { sendJson(res, 502, {error: redactSecrets(error.message)}); return; }
+    if (!planned.ok) {
+      sendJson(res, 400, {error: `The plan cannot be built: ${planned.errors.map(e => e.message).join('; ')}`, errors: planned.errors, manifest: planned.manifest});
+      return;
+    }
+    if (body.dryRun === true || body.dryRun === '1') { sendJson(res, 200, {manifest: planned.manifest, model: planned.model}); return; }
+    try {
+      const {project, revision, builds} = projects.createFromManifest(planned.manifest, {ownerId: principalOf(req, config), prompt, model: planned.model});
+      sendJson(res, 202, {project, rev: revision.rev, builds, manifest: planned.manifest});
+    } catch (error) { sendJson(res, 400, {error: redactSecrets(error.message)}); }
+  });
+
   route('GET', /^\/api\/projects\/([0-9a-f]+)$/, async (req, res, [id]) => {
     const project = projectFor(req, res, id);
     if (project) sendJson(res, 200, project);
@@ -415,9 +439,8 @@ function createServer({config, jobs, devices = null, deployments = null, cloud =
     const body = await readJson(req);
     if (!projectFor(req, res, id)) return;
     try {
-      const revision = projects.addRevision(id, {prompt: body.prompt, roles: body.roles, contract: body.contract ?? null});
-      const {rev, builds} = projects.buildRevision(id, revision.rev);
-      sendJson(res, 202, {rev, builds});
+      const {revision, builds} = projects.createRevision(id, {prompt: body.prompt, roles: body.roles, contract: body.contract ?? null});
+      sendJson(res, 202, {rev: revision.rev, builds});
     } catch (error) { sendJson(res, 400, {error: error.message}); }
   });
 
@@ -425,6 +448,62 @@ function createServer({config, jobs, devices = null, deployments = null, cloud =
     if (!projectFor(req, res, id)) return;
     try { sendJson(res, 200, projects.revision(id, Number(rev))); }
     catch (error) { sendJson(res, 404, {error: error.message}); }
+  });
+
+  // Flash one revision onto every board of the project, role by role, then verify the boards talk.
+  route('POST', /^\/api\/projects\/([0-9a-f]+)\/revisions\/(\d+)\/deploy$/, async (req, res, [id, rev]) => {
+    if (!projectFor(req, res, id)) return;
+    let group;
+    try { group = groups.create({projectId: id, rev: Number(rev), ownerId: principalOf(req, config)}); }
+    catch (error) { sendJson(res, /still running/.test(error.message) ? 409 : 400, {error: error.message}); return; }
+    groups.run(group.id).catch(error => log(`group deployment ${group.id} failed: ${redactSecrets(error.message)}`));
+    sendJson(res, 202, {id: group.id, group});
+  });
+
+  // The group deployment for a route, or null after answering 404 / 403.
+  const groupFor = (req, res, id) => {
+    const group = groups.get(id);
+    if (!group) { sendJson(res, 404, {error: 'Unknown group deployment'}); return null; }
+    if (!groups.canAccess(id, principalOf(req, config))) { forbiddenProject(res); return null; }
+    return group;
+  };
+
+  route('GET', /^\/api\/group-deployments$/, async (req, res, [], url) => {
+    sendJson(res, 200, groups.list({projectId: url.searchParams.get('project') || null, ownerId: principalOf(req, config)}));
+  });
+
+  route('GET', /^\/api\/group-deployments\/([0-9a-f]+)$/, async (req, res, [id]) => {
+    const group = groupFor(req, res, id);
+    if (group) sendJson(res, 200, group);
+  });
+
+  route('POST', /^\/api\/group-deployments\/([0-9a-f]+)\/retry$/, async (req, res, [id]) => {
+    if (!groupFor(req, res, id)) return;
+    try {
+      groups.retry(id).catch(error => log(`group deployment ${id} retry failed: ${redactSecrets(error.message)}`));
+      sendJson(res, 202, groups.get(id));
+    } catch (error) { sendJson(res, /still running/.test(error.message) ? 409 : 400, {error: error.message}); }
+  });
+
+  route('POST', /^\/api\/group-deployments\/([0-9a-f]+)\/abort$/, async (req, res, [id]) => {
+    if (!groupFor(req, res, id)) return;
+    sendJson(res, 200, groups.abort(id));
+  });
+
+  route('GET', /^\/api\/group-deployments\/([0-9a-f]+)\/events$/, async (req, res, [id]) => {
+    const group = groupFor(req, res, id);
+    if (!group) return;
+    res.writeHead(200, {'content-type': 'text/event-stream', 'cache-control': 'no-store', connection: 'keep-alive'});
+    const send = (event, data) => res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+    const finish = snapshot => { send('done', {state: snapshot.state}); res.end(); };
+    send('group', group);
+    if (groupFinished(group)) { finish(group); return; }
+    const unsubscribe = groups.subscribe(id, snapshot => {
+      send('group', snapshot);
+      if (groupFinished(snapshot)) { unsubscribe(); finish(snapshot); }
+    });
+    const keepAlive = setInterval(() => res.write(': ping\n\n'), 15000);
+    req.on('close', () => { clearInterval(keepAlive); unsubscribe(); });
   });
 
   route('GET', /^\/api\/demos\/(\d)$/, async (req, res, [demo]) => {

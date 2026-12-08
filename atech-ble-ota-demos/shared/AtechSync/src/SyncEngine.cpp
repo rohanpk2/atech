@@ -384,14 +384,20 @@ void SyncEngine::receive(const uint8_t mac[6], Type type, const uint8_t *body, s
   }
 }
 
-void SyncEngine::handlePairReq(const uint8_t mac[6], const Message &m, uint32_t nowMs) {
-  if (!pairingOpen(nowMs) || m.protocol != PROTOCOL || memcmp(mac, _mac, 6) == 0) { _stats.rejected++; return; }
+void SyncEngine::receivePairReq(const uint8_t mac[6], const uint8_t key[KEY_BYTES], const uint8_t *body, size_t len, uint32_t nowMs) {
+  Message m;
+  if (!mac || !key || !decode(Type::PairReq, body, len, m)) { _stats.rejected++; return; }
+  handlePairReq(mac, m, nowMs, key);
+}
+
+void SyncEngine::handlePairReq(const uint8_t mac[6], const Message &m, uint32_t nowMs, const uint8_t *derivedKey) {
+  if ((!derivedKey && !pairingOpen(nowMs)) || m.protocol != PROTOCOL || memcmp(mac, _mac, 6) == 0) { _stats.rejected++; return; }
   const int index = allocatePeer(mac);
   if (index < 0) { _stats.rejected++; _listener.onLog("pairing refused: peer table full"); return; }
   SyncPeer &p = _peers[index];
   const PeerState previous = p.state;
   dropQueueFor(index);
-  memcpy(p.key, _pairingKey, KEY_BYTES);
+  memcpy(p.key, derivedKey ? derivedKey : _pairingKey, KEY_BYTES);
   if (m.channel) p.channel = m.channel;
   p.confirmed = true;
   p.state = PeerState::Connected;
@@ -405,7 +411,7 @@ void SyncEngine::handlePairReq(const uint8_t mac[6], const Message &m, uint32_t 
   ack.channel = _channel;
   transmit(p.mac, Type::PairAck, ack);
   p.lastTxMs = nowMs;
-  closePairing();
+  if (!derivedKey) closePairing();   // a manual code is consumed by its pairing; a derived key leaves any manual window alone
   _listener.onPeer(p, previous);
   _listener.onPeersChanged();
 }

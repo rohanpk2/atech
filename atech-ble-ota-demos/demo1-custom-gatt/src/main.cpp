@@ -572,6 +572,14 @@ void setup() {
   syncConfig.otaBusy = otaTransportBusy;
   syncConfig.preferencesNamespace = "atech_sync";
   syncConfig.serialConsole = true;
+  // Project membership of a role image (empty on a stock image): the boards of one project find and
+  // pair with each other without a pairing code.
+  syncConfig.projectId = ATECH_PROJECT_ID;
+  syncConfig.projectRev = ATECH_PROJECT_REV;
+  syncConfig.projectRole = ATECH_PROJECT_ROLE;
+  syncConfig.projectKey = ATECH_PROJECT_KEY;
+  syncConfig.contractHash = ATECH_CONTRACT_HASH;
+  syncConfig.projectMembers = ATECH_PROJECT_MEMBERS;
   if (!boardSync.begin(syncConfig)) {
     Serial.printf("Board sync initialization failed: %s\n", boardSync.lastError().c_str());
   }

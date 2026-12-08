@@ -47,6 +47,7 @@
     const entry = table[DEMO_KEY];
     const value = entry === undefined || entry === null ? null : typeof entry === 'object' ? String(entry.v) : String(entry);
     const ack = raw.lastAckAgoMs;
+    const project = normalizeProject(raw.project);
     return {
       id: raw.id || fallbackId || '',
       paired: Boolean(raw.paired),
@@ -60,7 +61,21 @@
       lastAckAgoMs: typeof ack === 'number' && Number.isFinite(ack) ? ack : null,
       value,
       state: table,
+      // A role image reports its multi-board project; a stock image reports none.
+      role: project ? project.role : '',
+      project,
+      peers: Array.isArray(raw.peers) ? raw.peers.map(p => ({id: String(p.id || ''), state: String(p.state || 'none'), confirmed: Boolean(p.confirmed),
+                                                            channel: Number(p.channel) || 0, role: String(p.role || '')})) : [],
     };
+  }
+
+  function normalizeProject(raw) {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+    const inc = raw.incompatible && typeof raw.incompatible === 'object'
+      ? {peer: String(raw.incompatible.peer || ''), role: String(raw.incompatible.role || ''), rev: Number(raw.incompatible.rev) || 0, contract: String(raw.incompatible.contract || '')}
+      : null;
+    return {id: String(raw.id || ''), rev: Number(raw.rev) || 0, role: String(raw.role || ''), contract: String(raw.contract || ''),
+            members: Number(raw.members) || 0, seen: Number(raw.seen) || 0, complete: Boolean(raw.complete), incompatible: inc};
   }
 
   function issuerOf(code) {

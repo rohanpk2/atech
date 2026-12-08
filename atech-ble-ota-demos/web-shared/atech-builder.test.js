@@ -30,7 +30,12 @@ const KNOWN_IDS = new Set(['aiPrompt', 'aiBuild', 'aiStatus', 'aiBadge', 'aiSumm
   'syncPanel', 'syncBadge', 'syncState', 'syncSelf', 'syncPeer', 'syncLink', 'syncValue', 'syncToggle', 'syncConnect', 'syncCode',
   'syncPairInput', 'syncPair', 'syncUnpair', 'syncHint',
   // the local Wi-Fi update flow (step 3): package, hotspot credentials, the board's page, completion
-  'localPanel', 'localState', 'localPrepare', 'localHint', 'localSsid', 'localPass', 'localOpen', 'localHost', 'localToken', 'localDone', 'localFile']);
+  'localPanel', 'localState', 'localPrepare', 'localHint', 'localSsid', 'localPass', 'localOpen', 'localHost', 'localToken', 'localDone', 'localFile',
+  // multi-board projects (atech-projects.js): plan, build per role, assign boards, flash the project, verify
+  'projectsPanel', 'projectBadge', 'projectPrompt', 'projectPlan', 'projectPreview', 'projectPreviewName', 'projectPreviewBoards',
+  'projectPreviewContract', 'projectCreate', 'projectStatus', 'projectProgress', 'projectProgressBar', 'projectRoles', 'projectAssignHint',
+  'projectFlash', 'projectRetry', 'projectDeployStatus', 'projectDeployPhases', 'projectConnectivity', 'projectVerification', 'projectDiagnostics',
+  'projectDiagLog', 'projectList']);
 const referenced = [...source.matchAll(/\$\('([^']+)'\)/g)].map(match => match[1]);
 assert.ok(referenced.length > 10, 'module must address the builder card by element id');
 assert.deepEqual(referenced.filter(id => !KNOWN_IDS.has(id)), [], 'every referenced id must be documented');
@@ -89,5 +94,30 @@ assert.match(source, /Paired, not communicating/, 'a configured pairing without 
 assert.match(source, /Queued; the board picks it up/, 'a cloud-queued command is reported as queued, not applied');
 assert.match(source, /sessionStorage/, 'the pairing code is kept for the next board in this tab only');
 assert.match(source, /pairingOp: true/, 'pairing changes ask for the owner grant like a Wi-Fi change');
+
+// The projects panel (web-shared/atech-projects.js) follows the same rules: ids documented here and
+// present in both pages, backend calls only through the builder's api(), polling only, no dialogs,
+// no code on screen, no em dashes.
+const projectsSource = fs.readFileSync(path.join(__dirname, 'atech-projects.js'), 'utf8');
+const projectIds = [...projectsSource.matchAll(/\$\('([^']+)'\)/g)].map(match => match[1]);
+assert.ok(projectIds.length > 15, 'the projects module addresses its panel by element id');
+assert.deepEqual(projectIds.filter(id => !KNOWN_IDS.has(id)), [], 'every id the projects module references must be documented');
+for (const demo of ['demo1-custom-gatt', 'demo2-bleota-library']) {
+  const html = fs.readFileSync(path.join(__dirname, '..', demo, 'web', 'index.html'), 'utf8');
+  for (const id of new Set(projectIds)) assert.ok(html.includes(`id="${id}"`), `${demo} must contain #${id}`);
+  assert.ok(html.indexOf('/shared/atech-projects.js') > 0 && html.indexOf('/shared/atech-projects.js') < html.indexOf('/shared/atech-builder.js'),
+            `${demo} must load the projects module before the builder`);
+}
+assert.match(projectsSource, /root\.AtechProjects\s*=/, 'the projects module must expose AtechProjects');
+assert.match(source, /root\.AtechProjects\.mount\(/, 'the builder mounts the projects panel');
+assert.doesNotMatch(projectsSource, /\bfetch\(/, 'the projects module calls the backend only through api()');
+assert.doesNotMatch(projectsSource, /EventSource/, 'the projects module polls; it never streams');
+assert.doesNotMatch(projectsSource, /\bconfirm\(|\balert\(/, 'no blocking browser dialogs');
+assert.doesNotMatch(projectsSource, /—/, 'copy must not contain em dashes');
+assert.match(projectsSource, /\/api\/projects\/plan/, 'planning goes through the plan route');
+assert.match(projectsSource, /dryRun: true/, 'Plan previews without creating');
+assert.match(projectsSource, /\/api\/group-deployments\//, 'the group deployment is followed');
+assert.match(projectsSource, /\/retry/, 'a failed group can be retried');
+assert.doesNotMatch(projectsSource, /\.code\b/, 'no code on screen: the panel never reads a build\'s code');
 
 console.log('Atech builder UI structure tests passed');

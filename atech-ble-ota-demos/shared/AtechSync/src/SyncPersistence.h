@@ -22,6 +22,7 @@ public:
   enum class Loaded : uint8_t { Ok, PeersCorrupt, StateCorrupt, Both };
   static constexpr const char *PEERS_KEY = "peers";
   static constexpr const char *STATE_KEY = "state";
+  static constexpr const char *PROJECT_KEY = "project";   // id[6] rev:u16 contractHash:u32, the image's project last seen
 
   explicit SyncPersistence(SyncEngine &engine);
 
@@ -38,6 +39,11 @@ public:
   // was written.
   bool flush(SyncStorage &storage);
   bool pending() const { return _flushPeers || _flushState; }
+
+  // The project record of the previous boot (so a board whose project or revision changed can forget
+  // the old peers and state). False when absent or malformed.
+  bool loadProject(SyncStorage &storage, uint8_t id[6], uint16_t &rev, uint32_t &contractHash);
+  bool saveProject(SyncStorage &storage, const uint8_t id[6], uint16_t rev, uint32_t contractHash);
 
 private:
   SyncEngine &_engine;

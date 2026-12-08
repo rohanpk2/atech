@@ -1,43 +1,83 @@
-# Multi-board projects (backend foundations)
+# Multi-board projects
 
-One brief, several boards: a project names its board roles, the typed state and events they share,
-the board each role runs on, and builds one firmware per role from one revision. This is the backend
-half of the multi-board platform; the firmware half (the connectivity abstraction the boards sync
-through) is described in [BOARD_SYNC.md](BOARD_SYNC.md).
+One prompt, several boards: *"Connect two boards over ESP-NOW. Pressing the button on Board A should
+toggle the LED on Board B."* The planner turns the prompt into boards with roles, the typed state
+and events they share and one application brief per board; the builder generates and compiles one
+firmware per role; the boards you assign are flashed one after the other; and the boards are checked
+talking to each other before the project is called deployed. The firmware half (the connectivity
+abstraction the boards sync through, and how the boards of one project find each other) is in
+[BOARD_SYNC.md](BOARD_SYNC.md); what has and has not run on physical boards is in
+[HARDWARE_ACCEPTANCE.md](HARDWARE_ACCEPTANCE.md).
 
-**Status (2026-12-07):** backend only. The dashboards have no project screen yet; use the HTTP API
-below with the same dashboard key and `x-atech-user` principal as the build routes. Generated role
-firmware pairs through the existing pairing-code flow and deploys through the existing per-build
-routes; nothing here has run against two physical boards.
+**Status (2026-12-08):** the whole flow runs end to end against simulated boards (backend tests) and
+the dashboards have a project panel. Role images compile for both demos. No board was attached while
+this was built: every hardware result is pending (HARDWARE_ACCEPTANCE.md).
 
 ## 1. The entities
 
 | Entity | Shape | Where |
 | --- | --- | --- |
-| Project | `{id, name, ownerId, roles[], contract, assignments{role: boardId}, revisions[]}` | `.ai-builds/projects/<id>/project.json` |
+| Project | `{id, name, ownerId, roles[], contract, assignments{role: boardId}, revisions[], plan?, active?, deployed{}, mixed}` plus a secret `groupKey` that is never served | `.ai-builds/projects/<id>/project.json` |
 | Role | `{role, demo, description}`: a slug `^[a-z][a-z0-9-]{0,23}$`, demo 1 or 2; 1 to 4 roles per project | in the project |
-| Contract | typed shared keys and events, section 3 | in the project; a revision may override it |
+| Contract | typed shared keys and events, section 4 | in the project; a revision may override it |
 | Assignment | role to board id (`ATECH-XXXXXXXXXXXX`); the board the role's firmware is built for (`ATECH-TARGET`) | in the project |
-| Revision | `{rev, prompt, roles[{role, demo, prompt, deviceId}], contract, builds{role: jobId}}` | in the project |
+| Revision | `{rev, prompt, roles[{role, demo, prompt, deviceId}], contract, contractHash, builds{role: jobId}}`; immutable once recorded | in the project |
+| Plan | `{prompt, manifest, model, plannedAt}`: what the planner proposed for a project created from a prompt | in the project |
 | Per-role artifact | the role's ordinary build job (`/api/builds/:jobId`, `firmware.bin`, `package`), carrying `project: {id, name, rev, role, roles, contract}` | `.ai-builds/jobs/<jobId>/` |
+| Group deployment | one revision onto every board of the project, section 6 | `.ai-builds/group-deployments.json` |
 
 Visibility follows builds and devices: the owner sees the project; an unowned project is visible to
 everyone; a caller without a principal is `local`.
 
-## 2. The flow
+## 2. The flow (dashboard or API)
 
-1. `POST /api/projects` with the name, the roles and (optionally) the contract.
-2. `POST /api/projects/:id/assign` once per role with the board id (or `null` to clear it).
-3. `POST /api/projects/:id/revisions` with the brief and optional per-role prompts: the backend
-   records the revision and queues one build job per role. A role without its own prompt gets the
-   brief. Answer: `202 {rev, builds: {role: jobId}}`.
-4. `GET /api/projects/:id/revisions/:rev` while the jobs run: each role's job state, stage, firmware
-   and error, plus `validation`, the cross-board report over the code the roles have so far.
-5. Deploy each role's build to its board with the existing routes (`POST /api/builds/:jobId/deploy`,
-   the cloud path, the hotspot page). Coordinated deployment of several boards is not part of this
-   iteration: boards are updated one at a time, as before.
+1. **Plan.** `POST /api/projects/plan {prompt, dryRun: true}` answers the manifest: name, summary,
+   boards (role, demo, description, hardware, the per-board application brief), the contract, and
+   `unsupported` (what the request needs that the platform cannot build). Nothing is created.
+2. **Create and build.** `POST /api/projects/plan {prompt}` creates the project from the manifest and
+   its first revision, and starts one build per role (`202 {project, rev, builds, manifest}`). A plan
+   the platform cannot build is refused (`400 {error, errors[{rule, message}], manifest}`), and so is
+   a request the planner marked unsupported: a camera, a display, MQTT, Wi-Fi or Bluetooth between
+   the boards.
+3. **Follow the builds.** `GET /api/projects/:id/revisions/:rev` gives each role's build and the
+   cross-board validation.
+4. **Assign boards.** `POST /api/projects/:id/assign {role, deviceId}` once per role, with boards
+   paired to this backend. A build is bound to the board its role had when the revision was created
+   (`ATECH-TARGET`); reassigning after the build means rebuilding the revision.
+5. **Flash the project.** `POST /api/projects/:id/revisions/:rev/deploy` starts a group deployment
+   (`202 {id, group}`); follow it on `GET /api/group-deployments/:id` or its `/events` stream.
+6. **Verified.** The group ends `succeeded` only when every board was flashed, the boards report each
+   other paired and connected, and one contract key travelled from a writer role to a reader role.
+   The project then records `active = {rev, groupId, at}`.
 
-## 3. Communication contracts
+The manual route of the first iteration still works: `POST /api/projects` with roles and a contract,
+`POST /api/projects/:id/revisions` with a brief and per-role prompts, then the group deployment.
+
+## 3. The planner
+
+`builder/lib/planner.js` with the prompt in `builder/prompts/planner.md`. One structured model call
+(`provider.plan`, the same two providers as generation, schema `PLAN_SCHEMA` in `llm-common.js`)
+returns the manifest:
+
+```json
+{"name": "Doorbell", "summary": "...", "connection": "esp-now",
+ "boards": [{"role": "left", "demo": 1, "description": "the button board", "hardware": ["boot-button", "onboard-led"], "prompt": "..."},
+            {"role": "right", "demo": 1, "description": "the light board", "hardware": ["onboard-led"], "prompt": "..."}],
+ "contract": {"keys": [{"key": "demo.power", "type": "bool", "description": "the light", "writers": ["left"], "readers": ["right"]}],
+              "events": [{"name": "button.pressed", "description": "a short press", "from": ["left"], "to": ["right"]}]},
+ "unsupported": []}
+```
+
+`validateManifest` refuses, naming the rule: any `connection` but `esp-now`; fewer than 1 or more than
+4 boards (`board-count`); a bad or duplicate role slug (`role`); a demo this backend does not build
+(`demo`); hardware outside the vocabulary (`onboard-led`, `boot-button`, `gpio:<pin>:<led|button|pwm|analog|digital-in|digital-out>`)
+or on a reserved pin (`hardware`); an empty or overlong board brief (`prompt`); anything the planner
+listed under `unsupported`; a contract that breaks the contract rules (`contract`); two or more
+boards that share no key and no event (`no-communication`). The system prompt carries the GPIO
+policy, the key and value limits and the rule that an unsupported part is named, never replaced by a
+stand-in.
+
+## 4. Communication contracts
 
 ```json
 {
@@ -57,6 +97,10 @@ Rules (`builder/lib/contracts.js`, mirrored from the firmware limits in `SyncTyp
 characters; every role named must exist in the project. A contract that breaks a rule is refused
 before any model call (`400` with the rule names, for example `unknown-role`).
 
+Every revision records `contractHash`, the first 8 hex digits of SHA-256 over the canonical contract.
+It is baked into each role image as `ATECH_CONTRACT_HASH` and announced over the air (section 5), so
+two boards whose contracts differ never pair.
+
 What the model sees: the system prompt for a role job carries the complete `atech::sync` API
 (`AtechAppApi.h` followed by `AtechSyncApp.h`) and a "Multi-board project" section: the role, the
 other boards, every key with its type and whether this role writes or reads it, every event with
@@ -71,53 +115,208 @@ What is checked:
   source-policy violation and repaired before any compile.
 - Across roles, in the revision view: a key none of its writers ever sets (`key-never-written`), a key
   none of its readers reads (`key-never-read`), an event nobody emits or handles. A rule is decided
-  only once every role it concerns has code.
+  only once every role it concerns has code. A group deployment refuses a revision whose validation
+  fails.
 
 Keys and events are matched as string literals in `atech::sync::set*/get*/has/emit(...)` calls and
 in `strcmp(x.key, "...")` / `strcmp(x.name, "...")` comparisons; a name computed at run time is
 invisible to these checks.
 
-## 4. Workspaces
+## 5. Project membership and discovery (firmware)
 
-Every build job compiles in the demo's one PlatformIO workspace, `.ai-builds/workspaces/demo<d>`, and
-holds it exclusively from preparation to the moment its firmware is copied into
-`.ai-builds/jobs/<jobId>/firmware.bin`: `workspaces/demo<d>.lock` names the holding job (`slot`), its
-process and the time; a second job of the same demo, even from another backend process, is refused
-with "held by job ..." instead of overwriting `user_app.cpp` or `firmware.bin`, and a lock whose
-process is gone or that is older than two hours is taken over. The per-job artifacts live with the job
-(`attempt-N/user_app.cpp`, `attempt-N/build.log`, `firmware.bin`), never in the workspace. Jobs within one
-backend are serialized anyway, so the lock is normally uncontended.
+A role build's `app_build.h` carries, next to the build id and target:
 
-Why not a directory per job: PlatformIO and SCons key their build signatures on the project path, so a
-fresh directory per job starts every build cold. Measured on this laptop with a warm cache: 24.5 to
-24.8 s per job for a per-job directory (156 files recompiled, also through a constant-path symlink and
-with a shared `build_dir`), against 4.0 to 4.2 s for an incremental build in the per-demo directory.
-On the 2 GB Droplet the difference is minutes per role.
+| Constant | Value |
+| --- | --- |
+| `ATECH_PROJECT_ID` | the project id, 12 hex digits |
+| `ATECH_PROJECT_REV` | the revision number |
+| `ATECH_PROJECT_ROLE` | the role slug |
+| `ATECH_PROJECT_MEMBERS` | how many boards the project has |
+| `ATECH_CONTRACT_HASH` | the revision's contract hash, 8 hex digits |
+| `ATECH_PROJECT_KEY` | the project's **group key**, 32 hex digits |
 
-## 5. HTTP API
+A stock image has empty constants and none of the behaviour below. Both demo mains pass the constants
+to `AtechSync`, which parses them into a `ProjectMembership` (`shared/AtechSync/src/ProjectDiscovery.h`).
+
+- **Finding each other.** While a member has fewer confirmed peers than `members - 1` it broadcasts a
+  `DISCOVER` frame every 3 s (project id, revision, contract hash, member count, channel, nonce, role),
+  sealed with AES-128-GCM under the group key. A frame that does not unseal under the group key is
+  dropped and counted (`discoverRejected`): another project's boards, or a stranger, never reach the
+  discovery code. A DISCOVER that authenticates and matches id, revision and hash makes both boards
+  derive the same pairing key, `HMAC-SHA256(groupKey, "atech-pair" | lowMAC | highMAC)[0..16)`, and
+  the engine's unchanged handshake runs: the lower address requests with that key; the higher one
+  accepts a request sealed under the key it derives for that sender, without opening a pairing
+  window. The engine's one manual pairing-key slot is therefore never touched by discovery: a
+  `sync code` typed on a role image keeps working, three or more members pair without contending for
+  it, and the orchestrator's assisted pairing never races it. No code is typed, no key is exchanged
+  over the air.
+- **Roles over the air.** The DISCOVER names the sender's role; `PeerDirectory` binds it, so a board
+  knows which role each peer is (`atech::sync::role()`, `atech::sync::peerRoleAt(i)`; status JSON
+  `project.role` and `peers[].role`).
+- **Incompatible revisions.** A DISCOVER of the same project with another revision or contract hash is
+  reported (`project.incompatible` in the status: peer, role, revision, contract) and, when it comes
+  from a known peer, that peer is unpaired: two revisions of one project never operate together. The
+  group deployment (section 6) never leaves a project with mixed revisions as its target state; while
+  it is partly deployed the project reports `mixed: true`.
+- **Across power cycles and reflashes.** The membership (id, revision, hash) is recorded in NVS next
+  to the peers and the state table. At boot the image's membership is compared with the record: the
+  same project keeps its peers and state; a different project, revision or contract, the first boot
+  of a role image (peers paired by hand before it arrived are not this project's), or a stock image
+  after a role image forgets the previous peers and state table before discovery starts. A member
+  counts as found only once its role is known, so discovery also runs, and names the roles, when a
+  pairing already exists. Manual pairing (`sync code` / `sync pair`) still works on a role image; the
+  engine, codec, store, OTA, provisioning, rollback and identity are unchanged.
+- **Replays.** The session keeps the last `(salt, counter)` IV per sender and drops a frame whose
+  counter does not advance (`replays` counter), DISCOVER included, so a recorded announcement cannot
+  reopen pairing or unpair a member; a rebooted peer starts a new salt and is accepted.
+
+## 6. Group deployment
+
+`builder/lib/group-deploy.js`, persisted in `.ai-builds/group-deployments.json`. A group belongs to
+one project revision and has one step per role.
+
+- **Preconditions**, checked at creation and again right before each flash, with errors that name the
+  role: the caller owns the project and every assigned board; every role has a board; every role's
+  build is `ready`; the revision's cross-board validation is ok; each build is bound to the board now
+  assigned to its role (otherwise "was built for ATECH-…; rebuild the revision after reassigning");
+  the board's demo matches the role's; no other group deployment of the project is running.
+- **Steps** run one after the other. Each step probes the board and verifies its identity
+  (`identityVerified`: the board answers as the assigned id and runs the role's demo), then runs the
+  existing LAN deployment for the role's build (cloud when the board only reports to the cloud), with
+  up to 3 attempts and a delay between them. A step that keeps failing fails the group; the remaining
+  steps are `skipped`. `retry` re-queues the failed, skipped, cancelled and interrupted steps and runs
+  again without reflashing a board that succeeded. `abort` cancels the running underlying deployment.
+  A group left `queued`, `deploying` or `verifying` by a backend restart is `interrupted` on load and
+  can be retried. States: `queued, deploying, verifying, succeeded, failed, cancelled, interrupted`.
+- **Verification** after the last step: every board must report `paired`, `connected`, a peer that is
+  another member of the group and, when it reports one, this revision, within `discoveryWaitMs`
+  (60 s). If the boards have not paired by themselves after `pairAssistAfterMs` (20 s) the
+  orchestrator pairs them through the sync relay (a code on the first board, `pair` on the others),
+  which is also how simulated boards, which have no radio discovery, get paired (`assistedPairing`).
+  Then one contract key written by one role and read by another is set on the writer and awaited on
+  the reader (`propagation: {key, from, to, ms}`); a contract with no such key skips this check and
+  says so. Only then is the group `succeeded` and the project's `active` revision recorded.
+- **Per-role record.** Each successful step records `deployed[role] = {rev, groupId, deviceId, buildId, at}`
+  on the project; `mixed` is true while the deployed roles run different revisions or some roles have
+  a revision and others none.
+
+Options (`config.group`): `stepTimeoutMs` 300000, `discoveryWaitMs` 60000, `pairAssistAfterMs` 20000,
+`propagationTimeoutMs` 15000, `pollMs` 250, `attempts` 3, `retryDelaysMs` [2000, 5000].
+
+## 7. The dashboard panel
+
+Both dashboards (`web-shared/atech-projects.js`, mounted by the builder module) have a **Multi-board
+project** card: the prompt, **Plan** (the preview: boards with roles, descriptions and hardware chips,
+the shared state and events as tables, or why the plan cannot be built), **Create and build** (one
+row per role with a bar, a badge and the build stage, plus a board picker filled from the boards
+paired in step 1), **Flash the project** (one chip per board, the deployment stage, connectivity
+badges per board, the verification sentence, a diagnostics expander with the step errors in words)
+and **Retry** after a failure. Existing projects are listed, newest first, and selectable. Progress is
+polled through the same `api()` helper as the build card, so the hosted dashboard works the same way,
+and the panel stays hidden on a backend without the project routes. No code is shown.
+
+## 8. HTTP API
 
 | Route | Body | Answer |
 | --- | --- | --- |
-| `GET /api/projects` | | the caller's projects, newest first |
+| `GET /api/projects` | | the caller's projects, newest first (with `active`, `deployed`, `mixed`, `plan`; never the group key) |
+| `POST /api/projects/plan` | `{prompt, dryRun?}` | `200 {manifest, model}` (dry run), `202 {project, rev, builds, manifest}`, `400 {error, errors[], manifest}`, `502` when the model call fails |
 | `POST /api/projects` | `{name, roles: [{role, demo, description}], contract?}` | `201` project, `400 {error}` |
 | `GET /api/projects/:id` | | the project (`404`, `403`) |
 | `POST /api/projects/:id/assign` | `{role, deviceId}` (`null` clears) | `200` project, `400` |
 | `POST /api/projects/:id/revisions` | `{prompt, roles?: [{role, prompt}], contract?}` | `202 {rev, builds: {role: jobId}}`, `400` |
 | `GET /api/projects/:id/revisions/:rev` | | the revision with `builds: {role: {jobId, deviceId, demo, state, stage, appName, appVersion, buildId, firmware, error}}` and `validation: {ok, problems[]}` (`404`) |
+| `POST /api/projects/:id/revisions/:rev/deploy` | | `202 {id, group}`, `400` (a precondition, naming the role), `409` (a group of this project is running) |
+| `GET /api/group-deployments?project=` | | the caller's group deployments, newest first |
+| `GET /api/group-deployments/:id` | | the group: `state, stage, steps[], verification, error` |
+| `GET /api/group-deployments/:id/events` | | SSE: `group` snapshots, then `done` |
+| `POST /api/group-deployments/:id/retry` | | `202` group, `400` (nothing to retry), `409` |
+| `POST /api/group-deployments/:id/abort` | | `200` group |
 
-## 6. Limits and what is not here yet
+## 9. Security audit (prototype)
+
+What is protected, and how it is tested:
+
+- **The group key** lives in `project.json` (written with mode 0600 like the other secret stores,
+  tested), in the job's memory during its build and in `app_build.h` of the role image, inside the
+  compile workspace under `.ai-builds/workspaces/` (ignored by git, so a `git commit -a` after a role
+  build cannot leak it). It is stripped from every project snapshot and API answer, never written to
+  a job record, `meta.json` or a log, and never printed or reported by the firmware
+  (`projects.test.js`, `jobs.test.js`, `wiring.test.js` forbid it line by line).
+- **Discovery is authenticated.** A DISCOVER is sealed under the group key; a frame of another
+  project or a stranger fails to unseal and is counted, never parsed. Only a holder of the key can
+  make a board derive a pairing key (`transport_test.cpp`: a stranger project cannot pair).
+- **Pairing keys are derived, never sent.** Both members derive the same per-pair key from the group
+  key and their two addresses; the higher address accepts a request only when it unseals under the
+  key derived for that very sender, so discovery never opens the engine's manual pairing window
+  (`transport_test.cpp`: three members pair with no authentication failure; a manual code survives
+  discovery and still pairs a stock board).
+- **Replay guard.** The session drops a frame whose `(salt, counter)` does not advance for its sender
+  and counts it, DISCOVER included (`transport_test.cpp`: a replayed STATE frame and a replayed
+  DISCOVER are dropped, a rebooted peer is accepted).
+- **Incompatible revisions never operate together**: reported and unpaired on the air (section 5),
+  refused as a target state by the orchestrator (section 6).
+- **Authorization is unchanged**: pairing changes stay privileged (serial, owner grant over Bluetooth,
+  the board's token over the backend); the backend-assisted pairing of a group deployment uses the
+  owner's relay with the boards' own tokens. Every project, build, device and group route is scoped
+  to the dashboard principal that owns it.
+- **Workspace lock.** Created atomically (`wx`), heartbeated every 30 s, stale only when its process
+  is gone or 5 minutes silent; a stale lock is taken over by renaming it aside, which succeeds for
+  exactly one contender; every writer (jobs, the warm-cache script) takes it. Tests race two real
+  processes for a free lock and for a stale one.
+
+What the prototype does not protect against: a party with the role image (or the backend's
+`project.json`) holds the group key and can join or disrupt that project; the group key never
+rotates (a new revision keeps it); DISCOVER broadcasts reveal that a project exists on the channel
+(their content is sealed); there is no rate limit on DISCOVER processing beyond the engine's existing
+limits; and the firmware is not signed against USB flashing (the OTA path is signed, `--flash-bin`
+writes whatever it is given). The threat model is otherwise the README's: a per-board secret,
+integrity-checked traffic, a backend trusted by its owner.
+
+## 10. Limits and what is not here yet
 
 - At most 4 roles and 16 shared keys, the firmware's peer and key limits.
-- No dashboard UI for projects; no coordinated or grouped deployment; no per-project version
-  counter (`appVersion` stays per demo).
-- Roles are not announced over the air: the firmware's `PeerDirectory` can bind a logical id to a
-  board, but nothing binds role names yet; boards still identify each other as `ATECH-<MAC>`.
-- Pairing is unchanged: one pairing code per pair, more than two boards through a hub (star).
-- Contract checks see string literals only.
+- Three or more boards pair in a star through assisted pairing; project discovery pairs every member
+  with every other member it hears.
+- No per-project version counter (`appVersion` stays per demo); no coordinated rollback of a group
+  (each board keeps its own rollback); `mixed` is reported, not repaired.
+- Contract checks see string literals only. The propagation check needs a key written by one role and
+  read by another; an events-only contract is verified for connectivity alone.
+- The cloud path of a group step (a board that only reports to the cloud) is wired but exercised only
+  by the single-board cloud tests, not by a group test.
+- Nothing has run on physical boards: HARDWARE_ACCEPTANCE.md.
 
-## 7. Tests
+## 11. Tests
 
 ```sh
-cd builder && npm test                                   # contracts.test.js, projects.test.js, project routes in server.test.js,
-                                                         # per-job workspaces in workspace.test.js and jobs.test.js
+cd builder && npm test                                   # planner, projects, group deployment (two simulated boards on one bus),
+                                                         # contracts, workspace lock race, dashboard panel (jsdom), routes
+node shared/AtechSync/sync.test.js                       # host C++: discovery, pairing, incompatibility, replay, persistence
+node shared/AtechSync/wiring.test.js                     # structure: membership constants, status JSON, no key in any output line
+node web-shared/atech-builder.test.js                    # dashboard structure: ids, rules of the project panel
+python3 -I shared/tools/two_board_harness_test.py        # the hardware harness against scripted boards
 ```
+
+## 12. Workspaces and the build lock
+
+Every build job compiles in the demo's one PlatformIO workspace, `.ai-builds/workspaces/demo<d>`, and
+holds it exclusively from preparation to the moment its firmware is copied into
+`.ai-builds/jobs/<jobId>/firmware.bin`. The lock file `workspaces/demo<d>.lock` is created atomically
+(`wx`) and names the holder (`slot`: the job id or `warm-cache`), its process and the time; the holder
+refreshes the file's mtime every 30 s while it compiles, and a lock is stale only when its process is
+gone or its mtime is older than 5 minutes, so a live build is never reclaimed by an age rule. Every
+writer takes it: `prepareWorkspace` requires a slot and `deploy/warm-cache.js` passes its own. A second
+job of the same demo, even from another backend process, is refused with "held by job ..." instead
+of overwriting `user_app.cpp` or `firmware.bin` (a test races two real processes for one lock). The
+per-job artifacts live with the job (`attempt-N/user_app.cpp`, `attempt-N/build.log`, `firmware.bin`),
+never in the workspace.
+
+Why not a directory per job: PlatformIO and SCons key their build signatures on the project path, so a
+fresh directory per job starts every build cold. Measured on this laptop (2026-12-07, warm cache):
+24.5 to 24.8 s per job for a per-job directory (156 files recompiled, also through a constant-path
+symlink and with a shared `build_dir`). In the per-demo directory (2026-12-08, nothing else running):
+4.4 s when nothing changed (PlatformIO start, dependency scan, link check, 0 files compiled) and
+10.4 to 10.6 s for a job (the one changed `user_app.cpp` compiled and the image linked; a changed
+build id or project constants in `app_build.h` recompile the same single file). On the 2 GB Droplet
+the difference between one file and 156 is minutes per role.
+

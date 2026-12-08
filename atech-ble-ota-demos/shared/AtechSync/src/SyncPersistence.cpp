@@ -66,6 +66,23 @@ void SyncPersistence::stage(uint32_t nowMs) {
   }
 }
 
+bool SyncPersistence::loadProject(SyncStorage &storage, uint8_t id[6], uint16_t &rev, uint32_t &contractHash) {
+  uint8_t blob[12];
+  if (storage.load(PROJECT_KEY, blob, sizeof blob) != sizeof blob) return false;
+  memcpy(id, blob, 6);
+  rev = uint16_t(blob[6] | (uint16_t(blob[7]) << 8));
+  contractHash = uint32_t(blob[8]) | (uint32_t(blob[9]) << 8) | (uint32_t(blob[10]) << 16) | (uint32_t(blob[11]) << 24);
+  return true;
+}
+
+bool SyncPersistence::saveProject(SyncStorage &storage, const uint8_t id[6], uint16_t rev, uint32_t contractHash) {
+  uint8_t blob[12];
+  memcpy(blob, id, 6);
+  blob[6] = uint8_t(rev); blob[7] = uint8_t(rev >> 8);
+  for (int i = 0; i < 4; ++i) blob[8 + i] = uint8_t(contractHash >> (8 * i));
+  return storage.save(PROJECT_KEY, blob, sizeof blob);
+}
+
 bool SyncPersistence::flush(SyncStorage &storage) {
   bool wrote = false;
   if (_flushPeers) {

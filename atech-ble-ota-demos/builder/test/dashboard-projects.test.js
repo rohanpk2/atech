@@ -1,0 +1,260 @@
+'use strict';
+
+// The multi-board project panel in both dashboards (jsdom, hosted poll-only configuration): one
+// prompt is planned and previewed, created and built with one bar per role, boards are assigned to
+// roles, the project is flashed through a group deployment whose steps, connectivity and
+// verification are shown, a failed group offers a retry, and a backend without project routes keeps
+// the panel hidden without a word. Progress is polled; an EventSource would be an error here.
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const {JSDOM, VirtualConsole} = require('jsdom');
+const {loadConfig} = require('../lib/config');
+
+const config = loadConfig({});
+const openWindows = [];
+test.after(() => { for (const w of openWindows) { try { w.close(); } catch (_) { /* ignore */ } } });
+const A = 'ATECH-A1B2C3D4E5F6';
+const B = 'ATECH-A1B2C3D4E5F7';
+const HOSTED = {apiBase: '', transport: 'poll', hosted: true, pollMs: 30};
+const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
+const PROMPT = 'Connect two boards over ESP-NOW. Pressing the button on Board A should toggle the LED on Board B.';
+
+function sequence(answers) {
+  let index = 0;
+  return () => answers[Math.min(index++, answers.length - 1)];
+}
+
+function fakeFetch(routes, calls = []) {
+  return async (url, init = {}) => {
+    const key = String(url).replace(/^https?:\/\/[^/]+/, '').split('?')[0];
+    const body = init.body ? JSON.parse(init.body) : null;
+    calls.push({url: key, method: (init.method || 'GET').toUpperCase(), headers: init.headers || {}, body});
+    const route = typeof routes[key] === 'function' ? routes[key](init, body) : routes[key];
+    if (!route) return {ok: false, status: 404, json: async () => ({error: 'not found'}), clone() { return this; }};
+    const status = route.status || 200;
+    return {ok: status < 400, status, json: async () => (route.body !== undefined ? route.body : route), arrayBuffer: async () => new ArrayBuffer(8),
+            headers: new Map(), clone() { return this; }};
+  };
+}
+
+function manifest(demo) {
+  return {name: 'Doorbell', summary: 'A button board rings a light board over ESP-NOW.', connection: 'esp-now',
+          boards: [{role: 'left', demo, description: 'the button board', hardware: ['boot-button', 'onboard-led'], prompt: 'p1'},
+                   {role: 'right', demo, description: 'the light board', hardware: ['onboard-led'], prompt: 'p2'}],
+          contract: {keys: [{key: 'demo.power', type: 'bool', description: 'the light', writers: ['left'], readers: ['right']}],
+                     events: [{name: 'button.pressed', description: 'a short press', from: ['left'], to: ['right']}]},
+          unsupported: []};
+}
+
+function project(demo, overrides = {}) {
+  const m = manifest(demo);
+  return {id: 'p1', name: 'Doorbell', ownerId: null, roles: m.boards.map(b => ({role: b.role, demo: b.demo, description: b.description})),
+          contract: m.contract, assignments: {}, revisions: [{rev: 1, prompt: PROMPT, builds: {left: 'j1', right: 'j2'}, createdAt: '2026-12-08T00:00:00Z'}],
+          plan: {prompt: PROMPT, manifest: m, model: 'm', plannedAt: '2026-12-08T00:00:00Z'}, active: null, deployed: {}, mixed: false,
+          createdAt: '2026-12-08T00:00:00Z', updatedAt: '2026-12-08T00:00:00Z', ...overrides};
+}
+
+function revisionView(demo, left, right, {assignments = {}} = {}) {
+  const build = (jobId, role, state) => ({jobId, deviceId: assignments[role] || '', demo, state, stage: state, appName: `${role} app`, appVersion: 3,
+                                           buildId: `b-${role}`, firmware: state === 'ready' ? {size: 1000} : null, error: state === 'failed' ? 'boom' : null});
+  return {rev: 1, prompt: PROMPT, roles: [{role: 'left', demo, prompt: 'p1', deviceId: assignments.left || ''}, {role: 'right', demo, prompt: 'p2', deviceId: assignments.right || ''}],
+          contract: manifest(demo).contract, builds: {left: build('j1', 'left', left), right: build('j2', 'right', right)}, validation: {ok: true, problems: []}};
+}
+
+const VERIFIED = {
+  connectivity: {ok: true, ms: 1200, error: null, boards: {
+    [A]: {role: 'left', ok: true, paired: true, connected: true, peer: B, peerRole: 'right', rev: 1, error: null},
+    [B]: {role: 'right', ok: true, paired: true, connected: true, peer: A, peerRole: 'left', rev: 1, error: null},
+  }},
+  propagation: {ok: true, skipped: false, key: 'demo.power', from: 'left', to: 'right', ms: 140, value: 'true', error: null},
+  assistedPairing: false, verifiedAt: '2026-12-08T00:00:10Z',
+};
+
+function groupView(state, [left, right], extra = {}) {
+  const step = (role, deviceId, s) => ({role, deviceId, jobId: role === 'left' ? 'j1' : 'j2', buildId: `b-${role}`, demo: 1, transport: s === 'queued' ? null : 'lan',
+                                        deploymentId: s === 'queued' ? null : `d-${role}`, state: s, stage: s === 'deploying' ? 'Transferring' : s, attempts: s === 'queued' ? 0 : 1,
+                                        error: s === 'failed' ? 'The board refused to start the update: flash locked' : null, lastError: null,
+                                        identityVerified: s !== 'queued', percent: s === 'succeeded' ? 100 : s === 'deploying' ? 45 : 0, startedAt: null, finishedAt: null});
+  return {id: 'g1', projectId: 'p1', projectName: 'Doorbell', rev: 1, ownerId: null, state, stage: state, steps: [step('left', A, left), step('right', B, right)],
+          verification: null, error: state === 'failed' ? 'Role "right" (ATECH-A1B2C3D4E5F7) failed: flash locked' : null, abortRequested: false,
+          createdAt: '2026-12-08T00:00:00Z', updatedAt: '2026-12-08T00:00:00Z', startedAt: null, finishedAt: null, ...extra};
+}
+
+// Board records as the registry describes them: online over the LAN with a live identity.
+function boardRecord(id, name, demo, ip) {
+  const identity = {id, suffix: id.slice(-6), demo, fw: `Atech demo${demo} / v1 / blue default`, build: 'stock', app: 'blue default', ver: 1,
+                    slotSize: 6291456, pending: false, canRollback: false, safe: false, appState: 'running', loops: 10, up: 5000, otaOwner: '',
+                    target: '', paired: true, wifi: {ssid: 'Home', ip, rssi: -50, hostname: '', mdns: '', port: 8080, connected: true, transferring: false,
+                                                     lastTransferError: '', lastTransferMs: 0, internet: 'ok'}};
+  return {id, name, suffix: id.slice(-6), demo, host: ip, port: 8080, paired: true, online: true, via: 'lan', ownerId: null, identity,
+          cloud: {registered: false, online: false, lastSeenAt: null, lastReport: null}};
+}
+const DEVICES = demo => ({devices: [boardRecord(A, 'Board A', demo, '10.0.0.5'), boardRecord(B, 'Board B', demo, '10.0.0.6')]});
+
+async function bootDashboard(demo, {routes = {}, calls = []} = {}) {
+  const webDir = config.demos[demo].webDir;
+  const html = fs.readFileSync(path.join(webDir, 'index.html'), 'utf8');
+  const errors = [];
+  const virtualConsole = new VirtualConsole();
+  virtualConsole.on('jsdomError', error => errors.push(error.message || String(error)));
+  const dom = new JSDOM(html, {url: `https://atech.example.vercel.app/demo${demo}/`, runScripts: 'outside-only', virtualConsole});
+  const {window} = dom;
+  openWindows.push(window);
+  window.fetch = fakeFetch({'/api/health': {ok: true, provider: 'anthropic', model: 'm'}, '/api/devices': {devices: []}, ...routes}, calls);
+  window.TextDecoder = TextDecoder;
+  window.TextEncoder = TextEncoder;
+  Object.defineProperty(window.navigator, 'bluetooth', {value: {requestDevice: async () => { throw new Error('no device'); }}, configurable: true});
+  try { Object.defineProperty(window, 'isSecureContext', {value: true, configurable: true}); } catch (_) { /* already true */ }
+  window.EventSource = function EventSource() { throw new Error('EventSource must not be used in poll mode'); };
+  window.addEventListener('error', event => errors.push(event.message));
+  const scripts = [...dom.window.document.querySelectorAll('script[src]')].map(node => node.getAttribute('src'));
+  assert.ok(scripts.some(src => src.startsWith('/shared/atech-projects.js')), 'the page must load /shared/atech-projects.js');
+  for (const src of scripts) {
+    const file = src.startsWith('/shared/') ? path.join(config.webSharedDir, src.slice('/shared/'.length).split('?')[0]) : path.join(webDir, src.split('?')[0]);
+    window.eval(fs.readFileSync(file, 'utf8'));
+    if (src.startsWith('/shared/atech-config.js')) window.ATECH_CONFIG = HOSTED;
+  }
+  await wait(60);
+  return {window, errors, calls, doc: window.document};
+}
+
+for (const demo of [1, 2]) {
+  test(`Demo ${demo}: one prompt is planned, built, assigned to boards and flashed as a verified two-board project`, async () => {
+    const calls = [];
+    const base = project(demo);
+    const assigned = project(demo, {assignments: {left: A, right: B}});
+    const routes = {
+      '/api/devices': DEVICES(demo),
+      '/api/projects': [],
+      '/api/projects/plan': (init, body) => (body && body.dryRun
+        ? {manifest: manifest(demo), model: 'm'}
+        : {status: 202, body: {project: base, rev: 1, builds: {left: 'j1', right: 'j2'}, manifest: manifest(demo)}}),
+      '/api/projects/p1': base,
+      '/api/projects/p1/revisions/1': sequence([revisionView(demo, 'compiling', 'queued'), revisionView(demo, 'ready', 'compiling'), revisionView(demo, 'ready', 'ready')]),
+      '/api/projects/p1/assign': () => assigned,
+      '/api/projects/p1/revisions/1/deploy': {status: 202, body: {id: 'g1', group: groupView('queued', ['queued', 'queued'])}},
+      '/api/group-deployments/g1': sequence([groupView('deploying', ['deploying', 'queued']), groupView('verifying', ['succeeded', 'succeeded']),
+                                             groupView('succeeded', ['succeeded', 'succeeded'], {verification: VERIFIED})]),
+      '/api/group-deployments': [],
+    };
+    const {doc, errors, window} = await bootDashboard(demo, {routes, calls});
+    assert.deepEqual(errors, [], errors.join(' | '));
+    assert.equal(doc.getElementById('projectsPanel').hidden, false, 'the backend has project routes, so the panel shows');
+
+    doc.getElementById('projectPrompt').value = PROMPT;
+    doc.getElementById('projectPlan').click();
+    await wait(80);
+    const planCalls = calls.filter(c => c.url === '/api/projects/plan');
+    assert.equal(planCalls.length, 1);
+    assert.equal(planCalls[0].method, 'POST');
+    assert.equal(planCalls[0].body.dryRun, true);
+    assert.equal(planCalls[0].body.prompt, PROMPT);
+    assert.equal(doc.getElementById('projectPreview').hidden, false);
+    assert.match(doc.getElementById('projectPreviewName').textContent, /Doorbell/);
+    assert.equal(doc.querySelectorAll('#projectPreviewBoards .project-board').length, 2);
+    assert.match(doc.getElementById('projectPreviewBoards').textContent, /left[\s\S]*the button board[\s\S]*boot-button/);
+    assert.match(doc.getElementById('projectPreviewContract').textContent, /demo\.power[\s\S]*bool[\s\S]*left[\s\S]*right/);
+    assert.match(doc.getElementById('projectPreviewContract').textContent, /button\.pressed/);
+    assert.equal(doc.getElementById('projectCreate').disabled, false);
+    assert.equal(doc.getElementById('projectBadge').textContent, 'Plan ready');
+
+    doc.getElementById('projectCreate').click();
+    await wait(12);   // before the fast fake's builds finish
+    const createCall = calls.filter(c => c.url === '/api/projects/plan')[1];
+    assert.ok(createCall, 'Create posts the plan route again');
+    assert.equal(createCall.body.dryRun, undefined);
+    assert.equal(doc.querySelectorAll('#projectRoles .project-role').length, 2);
+    assert.equal(doc.getElementById('projectBadge').textContent, 'Building');
+    await wait(250);
+    assert.ok(calls.filter(c => c.url === '/api/projects/p1/revisions/1').length >= 3, 'the revision is polled');
+    assert.deepEqual([...doc.querySelectorAll('#projectRoles .badge')].map(b => b.textContent), ['Ready', 'Ready']);
+    assert.equal(doc.getElementById('projectProgress').hidden, false);
+    assert.equal(doc.getElementById('projectProgressBar').style.width, '100%');
+    assert.equal(doc.getElementById('projectBadge').textContent, 'Built');
+    assert.match(doc.getElementById('projectAssignHint').textContent, /assign/i);
+    assert.equal(doc.getElementById('projectFlash').disabled, true, 'nothing to flash before every role has a board');
+
+    const selects = doc.querySelectorAll('#projectRoles select');
+    assert.equal(selects.length, 2);
+    assert.ok([...selects[0].options].some(o => o.value === A), 'paired boards of this demo are offered');
+    selects[0].value = A;
+    selects[0].dispatchEvent(new window.Event('change'));
+    await wait(60);
+    const assign = calls.find(c => c.url === '/api/projects/p1/assign');
+    assert.ok(assign, 'assigning posts to the project');
+    assert.deepEqual(assign.body, {role: 'left', deviceId: A});
+    assert.equal(doc.getElementById('projectFlash').disabled, false, 'the fake answered with both roles assigned');
+
+    doc.getElementById('projectFlash').click();
+    await wait(12);   // the 202 and the first poll (deploying), before the fast fake finishes
+    assert.ok(calls.some(c => c.url === '/api/projects/p1/revisions/1/deploy' && c.method === 'POST'));
+    assert.equal(doc.getElementById('projectBadge').textContent, 'Flashing');
+    await wait(250);
+    const chips = [...doc.querySelectorAll('#projectDeployPhases span')];
+    assert.equal(chips.length, 2);
+    assert.ok(chips.every(c => c.classList.contains('done')), chips.map(c => `${c.className}:${c.textContent}`).join(', '));
+    assert.match(doc.getElementById('projectDeployStatus').textContent, /verified/i);
+    assert.equal(doc.getElementById('projectConnectivity').hidden, false);
+    assert.match(doc.getElementById('projectConnectivity').textContent, /left[\s\S]*Connected[\s\S]*right[\s\S]*Connected/);
+    assert.match(doc.getElementById('projectVerification').textContent, /demo\.power[\s\S]*left[\s\S]*right[\s\S]*140 ms/);
+    assert.match(doc.getElementById('projectVerification').textContent, /found each other/);
+    assert.equal(doc.getElementById('projectBadge').textContent, 'Verified');
+    assert.equal(doc.getElementById('projectRetry').hidden, true);
+    const polls = calls.filter(c => c.url === '/api/group-deployments/g1').length;
+    await wait(120);
+    assert.equal(calls.filter(c => c.url === '/api/group-deployments/g1').length, polls, 'polling stops once the group is final');
+    assert.deepEqual(errors, [], errors.join(' | '));
+  });
+}
+
+test('an existing project is listed and selectable; a failed group shows diagnostics and a retry that posts to the retry route', async () => {
+  const calls = [];
+  const assigned = project(1, {assignments: {left: A, right: B}});
+  let retried = false;
+  const routes = {
+    '/api/devices': DEVICES(1),
+    '/api/projects': [assigned],
+    '/api/projects/p1': assigned,
+    '/api/projects/p1/revisions/1': revisionView(1, 'ready', 'ready', {assignments: {left: A, right: B}}),
+    '/api/projects/p1/revisions/1/deploy': {status: 202, body: {id: 'g1', group: groupView('queued', ['queued', 'queued'])}},
+    '/api/group-deployments/g1': () => (retried ? groupView('succeeded', ['succeeded', 'succeeded'], {verification: VERIFIED}) : groupView('failed', ['succeeded', 'failed'])),
+    '/api/group-deployments/g1/retry': () => { retried = true; return {status: 202, body: groupView('queued', ['succeeded', 'queued'])}; },
+    '/api/group-deployments': [],
+  };
+  const {doc, errors} = await bootDashboard(1, {routes, calls});
+  const list = doc.getElementById('projectList');
+  assert.equal(list.querySelectorAll('button').length, 1, 'the existing project is listed');
+  assert.match(list.textContent, /Doorbell/);
+  list.querySelector('button').click();
+  await wait(100);
+  assert.equal(doc.querySelectorAll('#projectRoles .project-role').length, 2);
+  assert.deepEqual([...doc.querySelectorAll('#projectRoles .badge')].map(b => b.textContent), ['Ready', 'Ready']);
+  assert.equal(doc.getElementById('projectFlash').disabled, false);
+  doc.getElementById('projectFlash').click();
+  await wait(150);
+  assert.equal(doc.getElementById('projectBadge').textContent, 'Failed');
+  assert.match(doc.getElementById('projectDeployStatus').textContent, /right/);
+  const chips = [...doc.querySelectorAll('#projectDeployPhases span')];
+  assert.ok(chips[0].classList.contains('done') && chips[1].classList.contains('failed'), chips.map(c => c.className).join(','));
+  assert.equal(doc.getElementById('projectRetry').hidden, false);
+  assert.equal(doc.getElementById('projectDiagnostics').hidden, false);
+  assert.match(doc.getElementById('projectDiagLog').textContent, /flash locked/);
+  assert.doesNotMatch(doc.getElementById('projectDiagLog').textContent, /appLoop|#include/, 'diagnostics are text, never code');
+  doc.getElementById('projectRetry').click();
+  await wait(150);
+  assert.ok(calls.some(c => c.url === '/api/group-deployments/g1/retry' && c.method === 'POST'));
+  assert.equal(doc.getElementById('projectBadge').textContent, 'Verified');
+  assert.equal(doc.getElementById('projectRetry').hidden, true);
+  assert.deepEqual(errors, [], errors.join(' | '));
+});
+
+test('a backend without project routes keeps the panel hidden and says nothing', async () => {
+  const calls = [];
+  const {doc, errors} = await bootDashboard(2, {routes: {}, calls});
+  assert.equal(doc.getElementById('projectsPanel').hidden, true);
+  assert.ok(calls.some(c => c.url === '/api/projects'), 'the panel asked once');
+  assert.doesNotMatch(doc.getElementById('log').textContent, /project/i, 'a missing feature is not an error to show');
+  assert.deepEqual(errors, [], errors.join(' | '));
+});

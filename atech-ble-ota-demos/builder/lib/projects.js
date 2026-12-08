@@ -10,6 +10,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const {loadConfig} = require('./config');
 const {ROLE_PATTERN, LIMITS, normalizeContract, validateContract, crossBoardReport} = require('./contracts');
+const {validateManifest} = require('./planner');
 const {DEVICE_ID} = require('./devices');
 
 const MAX_NAME = 80;
@@ -18,6 +19,34 @@ const MAX_DESCRIPTION = 400;
 
 function clone(value) {
   return JSON.parse(JSON.stringify(value));
+}
+
+// What callers and the API see: everything but the group key, plus what runs on the boards:
+// `active` (the revision a group deployment last put on every board), `deployed` (per role, what
+// its board last received) and `mixed` (boards of this project run different revisions, or some
+// have a revision and others have none).
+function publicProject(project) {
+  const copy = clone(project);
+  delete copy.groupKey;
+  copy.active = project.active || null;
+  copy.deployed = project.deployed || {};
+  copy.mixed = mixedOf(project);
+  return copy;
+}
+
+function mixedOf(project) {
+  const entries = Object.values(project.deployed || {});
+  if (!entries.length) return false;
+  return new Set(entries.map(e => e.rev)).size > 1 || entries.length < project.roles.length;
+}
+
+// The first 8 hex digits of SHA-256 over the canonical contract: the firmware's contract version.
+function contractHashOf(contract) {
+  return crypto.createHash('sha256').update(JSON.stringify(normalizeContract(contract))).digest('hex').slice(0, 8).toUpperCase();
+}
+
+function newGroupKey() {
+  return crypto.randomBytes(16).toString('hex');
 }
 
 class ProjectStore {
@@ -38,15 +67,26 @@ class ProjectStore {
       if (!fs.existsSync(file)) continue;
       try {
         const project = JSON.parse(fs.readFileSync(file, 'utf8'));
-        if (project && project.id === id) this.projects.set(id, project);
+        if (!project || project.id !== id) continue;
+        this.projects.set(id, project);
+        if (!/^[0-9a-f]{32}$/.test(String(project.groupKey || ''))) {   // a project from before group keys existed
+          project.groupKey = newGroupKey();
+          this.persist(project);
+        }
       } catch { /* ignore an unreadable project */ }
     }
   }
 
+  // Atomic: a crash mid-write leaves the previous project.json, never a torn one.
   persist(project) {
     project.updatedAt = new Date().toISOString();
-    fs.mkdirSync(path.join(this.dir, project.id), {recursive: true});
-    fs.writeFileSync(path.join(this.dir, project.id, 'project.json'), JSON.stringify(project, null, 2));
+    const dir = path.join(this.dir, project.id);
+    fs.mkdirSync(dir, {recursive: true});
+    const file = path.join(dir, 'project.json');
+    const temp = `${file}.${process.pid}.tmp`;
+    fs.writeFileSync(temp, JSON.stringify(project, null, 2), {mode: 0o600});   // the group key lives here
+    fs.renameSync(temp, file);
+    try { fs.chmodSync(file, 0o600); } catch { /* best effort */ }
   }
 
   lookup(id) {
@@ -87,15 +127,18 @@ class ProjectStore {
     const project = {
       id: crypto.randomBytes(6).toString('hex'), name: text, ownerId: ownerId == null ? null : String(ownerId),
       roles: normalizedRoles, contract: normalizedContract, assignments: {}, revisions: [], createdAt: now, updatedAt: now,
+      // The project's group key: the secret its role images share so its boards find and pair with
+      // each other and no other project can join. Baked into each role build; never served.
+      groupKey: newGroupKey(),
     };
     this.projects.set(project.id, project);
     this.persist(project);
-    return clone(project);
+    return publicProject(project);
   }
 
   get(id) {
     const project = this.projects.get(String(id));
-    return project ? clone(project) : null;
+    return project ? publicProject(project) : null;
   }
 
   // The same visibility rule as builds and devices: the owner, anyone for an unowned project, and a
@@ -109,7 +152,7 @@ class ProjectStore {
     return [...this.projects.values()]
       .filter(project => this.canAccess(project.id, ownerId))
       .sort((a, b) => (a.createdAt < b.createdAt ? 1 : -1))
-      .map(project => clone(project));
+      .map(project => publicProject(project));
   }
 
   // deviceId null or '' clears the assignment.
@@ -125,14 +168,13 @@ class ProjectStore {
       project.assignments[role] = device;
     }
     this.persist(project);
-    return clone(project);
+    return publicProject(project);
   }
 
-  // A revision carries the brief, one prompt per role (the role's own prompt when given, else the
+  // The revision record for a brief: one prompt per role (the role's own prompt when given, else the
   // brief), the board assigned to each role at that moment, and the contract (the project's unless
-  // overridden). Nothing is built until buildRevision().
-  addRevision(id, {prompt, roles = [], contract = null}) {
-    const project = this.lookup(id);
+  // overridden). Not yet part of the project.
+  draftRevision(project, {prompt, roles = [], contract = null}) {
     const text = String(prompt ?? '').trim();
     if (!text) throw new Error('A prompt is required');
     if (text.length > MAX_PROMPT) throw new Error(`The prompt must be at most ${MAX_PROMPT} characters`);
@@ -147,11 +189,90 @@ class ProjectStore {
       return {role: r.role, demo: r.demo, prompt: rolePrompt, deviceId: project.assignments[r.role] || ''};
     });
     const revisionContract = contract == null ? project.contract : this.validateContractFor(contract, project.roles);
-    const revision = {rev: project.revisions.length + 1, prompt: text, roles: revisionRoles, contract: revisionContract,
-                      builds: {}, createdAt: new Date().toISOString()};
+    return {rev: project.revisions.length + 1, prompt: text, roles: revisionRoles, contract: revisionContract,
+            contractHash: contractHashOf(revisionContract), builds: {}, createdAt: new Date().toISOString()};
+  }
+
+  // Appends a revision without building it (buildRevision() builds it later).
+  addRevision(id, options) {
+    const project = this.lookup(id);
+    const revision = this.draftRevision(project, options);
     project.revisions.push(revision);
     this.persist(project);
     return clone(revision);
+  }
+
+  // One job per role, created before the revision is appended, so the project never records a
+  // revision without its builds: a failure while creating the jobs leaves the project untouched.
+  // Returns the revision (with builds), the builds map and a promise that settles when every job ran.
+  createRevision(id, {prompt, roles = [], contract = null, build = true}) {
+    const project = this.lookup(id);
+    const revision = this.draftRevision(project, {prompt, roles, contract});
+    const runs = [];
+    if (build) {
+      if (!this.jobs) throw new Error('This project store has no job store to build with');
+      const jobIds = this.createJobs(project, revision);
+      for (const [role, jobId] of Object.entries(jobIds)) {
+        revision.builds[role] = jobId;
+        runs.push(this.jobs.run(jobId).catch(() => null));
+      }
+    }
+    project.revisions.push(revision);
+    this.persist(project);
+    return {revision: clone(revision), builds: {...revision.builds}, done: Promise.all(runs)};
+  }
+
+  // A planner manifest (planner.js) becomes a project (roles, contract, the plan itself for the
+  // topology view) and its first revision, built at once with the per-board prompts.
+  createFromManifest(manifest, {ownerId = null, prompt, model = null} = {}) {
+    const check = validateManifest(manifest, {config: this.config});
+    if (!check.ok) throw new Error(`The plan cannot be built: ${check.errors.map(e => `${e.rule}: ${e.message}`).join('; ')}`);
+    const created = this.create({
+      name: manifest.name, ownerId,
+      roles: manifest.boards.map(b => ({role: b.role, demo: b.demo, description: b.description})),
+      contract: manifest.contract,
+    });
+    const project = this.lookup(created.id);
+    project.plan = {prompt: String(prompt ?? '').trim(), manifest: clone(manifest), model, plannedAt: new Date().toISOString()};
+    this.persist(project);
+    const {revision, builds, done} = this.createRevision(project.id, {
+      prompt: String(prompt ?? '').trim() || manifest.summary,
+      roles: manifest.boards.map(b => ({role: b.role, prompt: b.prompt})),
+    });
+    return {project: publicProject(project), revision, builds, done};
+  }
+
+  // A group deployment put a role's build on its board.
+  recordDeployed(id, role, {rev, groupId, deviceId, buildId}) {
+    const project = this.lookup(id);
+    if (!project.roles.some(r => r.role === role)) throw new Error(`Unknown role "${role}" in project ${project.name}`);
+    project.deployed = project.deployed || {};
+    project.deployed[role] = {rev: Number(rev), groupId: String(groupId), deviceId: String(deviceId || ''), buildId: String(buildId || ''), at: new Date().toISOString()};
+    this.persist(project);
+    return publicProject(project);
+  }
+
+  // A group deployment put one revision on every board and verified it.
+  recordActive(id, {rev, groupId}) {
+    const project = this.lookup(id);
+    project.active = {rev: Number(rev), groupId: String(groupId), at: new Date().toISOString()};
+    this.persist(project);
+    return publicProject(project);
+  }
+
+  // Creates the jobs of a revision (none runs yet); throws before any job runs when one cannot be created.
+  createJobs(project, revision) {
+    const roles = project.roles.map(r => ({role: r.role, demo: r.demo}));
+    const jobIds = {};
+    for (const role of revision.roles) {
+      const job = this.jobs.create({
+        demo: role.demo, prompt: role.prompt, deviceId: role.deviceId, ownerId: project.ownerId,
+        project: {id: project.id, name: project.name, rev: revision.rev, role: role.role, roles, contract: revision.contract},
+        buildSecrets: {groupKey: project.groupKey, contractHash: revision.contractHash, members: project.roles.length},
+      });
+      jobIds[role.role] = job.id;
+    }
+    return jobIds;
   }
 
   findRevision(project, rev) {
@@ -166,15 +287,11 @@ class ProjectStore {
     if (!this.jobs) throw new Error('This project store has no job store to build with');
     const project = this.lookup(id);
     const revision = this.findRevision(project, rev);
-    const roles = project.roles.map(r => ({role: r.role, demo: r.demo}));
+    const jobIds = this.createJobs(project, revision);
     const runs = [];
-    for (const role of revision.roles) {
-      const job = this.jobs.create({
-        demo: role.demo, prompt: role.prompt, deviceId: role.deviceId, ownerId: project.ownerId,
-        project: {id: project.id, name: project.name, rev: revision.rev, role: role.role, roles, contract: revision.contract},
-      });
-      revision.builds[role.role] = job.id;
-      runs.push(this.jobs.run(job.id).catch(() => null));
+    for (const [role, jobId] of Object.entries(jobIds)) {
+      revision.builds[role] = jobId;
+      runs.push(this.jobs.run(jobId).catch(() => null));
     }
     this.persist(project);
     return {rev: revision.rev, builds: {...revision.builds}, done: Promise.all(runs)};

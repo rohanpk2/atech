@@ -27,7 +27,7 @@ const lanHeader = readRoot('shared', 'AtechWifiLan', 'src', 'AtechWifiLan.h');
 const lan = readRoot('shared', 'AtechWifiLan', 'src', 'AtechWifiLan.cpp');
 
 assert.equal(library.name, 'AtechSync');
-assert.equal(library.version, '1.1.0');
+assert.equal(library.version, '1.2.0');
 
 // GATT status service shared with web-shared/atech-sync.js.
 for (const suffix of ['0300', '0301', '0302']) {
@@ -175,5 +175,37 @@ assert.ok(onPeerBody, 'Impl::onPeer must exist');
 assert.match(onPeerBody[0], /link->removePeer\(peer\.mac\)/, 'a removed peer leaves the link');
 assert.match(onPeerBody[0], /link->addPeer\(peer\.mac\)/, 'a new peer becomes reachable on the link');
 assert.doesNotMatch(session, /addPeer\(/, 'the session never adds link peers (sending an UNPAIR would re-add the peer being removed)');
+
+// ---- project membership and discovery (2026-12-08) ----
+// A role image carries its project as build constants; the wrapper turns them into a ProjectMembership,
+// runs discovery under the engine lock, forgets the peers of a previous project at boot, and reports
+// the project in its status. The group key never reaches a JSON line or a Serial line.
+for (const needle of ['ProjectDiscovery discovery', 'ProjectMembership membership', 'discovery.tick(', 'session.setDiscovery(',
+                      'discovery.begin(', 'const bool forget = membership.valid ? !same : stored;', 'persistence.loadProject(', 'persistence.saveProject(', 'ProjectDiscovery::forgetProject(',
+                      '\\"project\\":', '\\"role\\":', '\\"incompatible\\":']) {
+  assert.ok(wrapper.includes(needle), `AtechSync.cpp must contain ${needle}`);
+}
+const serviceBody = wrapper.match(/void service\(\) \{[\s\S]*?\n  \}/)[0];
+assert.ok(serviceBody.indexOf('engine.tick(now)') < serviceBody.indexOf('discovery.tick('), 'discovery ticks after the engine, under the lock');
+for (const line of esp32.split('\n').filter(l => /json \+=|Serial\.print/.test(l))) {
+  assert.doesNotMatch(line, /hexEncode\(\w*[kK]ey|membership\.key|projectKey|\.key\b/, `no status or log line may carry a key: ${line.trim()}`);
+}
+for (const field of ['const char *projectId;', 'uint16_t projectRev;', 'const char *projectRole;', 'const char *projectKey;',
+                     'const char *contractHash;', 'uint8_t projectMembers;']) {
+  assert.ok(header.includes(field), `AtechSyncConfig must carry ${field}`);
+}
+assert.match(appApi, /const char \*role\(\);/, 'the app can ask its own role');
+assert.match(appApi, /const char \*peerRoleAt\(size_t index\);/, 'the app can ask a peer\'s role');
+for (const [name, main] of Object.entries(mains)) {
+  for (const macro of ['ATECH_PROJECT_ID', 'ATECH_PROJECT_REV', 'ATECH_PROJECT_ROLE', 'ATECH_PROJECT_KEY', 'ATECH_CONTRACT_HASH', 'ATECH_PROJECT_MEMBERS']) {
+    assert.ok(main.includes(`= ${macro};`), `${name} main.cpp passes ${macro} into the sync config`);
+  }
+}
+for (const demo of ['demo1-custom-gatt', 'demo2-bleota-library']) {
+  const build = readRoot(demo, 'src', 'app', 'app_build.h');
+  for (const macro of ['ATECH_PROJECT_ID', 'ATECH_PROJECT_REV', 'ATECH_PROJECT_ROLE', 'ATECH_PROJECT_KEY', 'ATECH_CONTRACT_HASH', 'ATECH_PROJECT_MEMBERS']) {
+    assert.match(build, new RegExp(`#ifndef ${macro}\\n#define ${macro} `), `${demo} app_build.h defaults ${macro}`);
+  }
+}
 
 console.log('AtechSync wiring structure tests passed');

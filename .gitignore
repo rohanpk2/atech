@@ -9,6 +9,10 @@
 atech-ble-ota-demos/.ai-builds/devices.json
 # the firmware signing private key (builder/lib/signing.js, ATECH_SIGNING_KEY_FILE); never commit
 atech-ble-ota-demos/.ai-builds/signing/
+# the per-demo compile workspaces: a role build writes the project's group key into src/app/app_build.h
+atech-ble-ota-demos/.ai-builds/workspaces/
+# Python bytecode from the harness tests
+__pycache__/
 
 # dependency and deployment artefacts
 node_modules/

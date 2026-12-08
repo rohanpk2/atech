@@ -18,6 +18,7 @@
 #include "GcmSealer.h"
 #include "PeerDirectory.h"
 #include "PreferencesStorage.h"
+#include "ProjectDiscovery.h"
 #include "SyncAppBridge.h"
 #include "SyncEngine.h"
 #include "SyncPersistence.h"
@@ -76,6 +77,13 @@ SyncAppBridge &appBridge() {
 }
 
 uint32_t clockMillis() { return static_cast<uint32_t>(millis()); }
+uint32_t randomU32() { return esp_random(); }
+
+String hexHash(uint32_t value) {
+  char text[9];
+  snprintf(text, sizeof text, "%08X", static_cast<unsigned>(value));
+  return String(text);
+}
 
 String hexEncode(const uint8_t *bytes, size_t length, bool upper = false) {
   String out;
@@ -188,6 +196,8 @@ struct AtechSync::Impl : public SyncListener {
   SyncEngine engine;
   SyncPersistence persistence;
   PeerDirectory directory;
+  ProjectDiscovery discovery;
+  ProjectMembership membership = {};
   GcmSealer gcm;
   EspNowLink *ownedLink = nullptr;
   PreferencesStorage *ownedStorage = nullptr;
@@ -221,11 +231,13 @@ struct AtechSync::Impl : public SyncListener {
   // Logical ids of the paired boards, refreshed on the main loop, read by the application task.
   char peerIdText[PEER_ID_CAP] = "";
   char peerIds[MAX_PEERS][PEER_ID_CAP];
+  char peerRoles[MAX_PEERS][PEER_ID_CAP];
   volatile size_t peerIdCount = 0;
 
-  Impl() : session(engine), engine(session, *this), persistence(engine) {
+  Impl() : session(engine), engine(session, *this), persistence(engine), discovery(engine, session, directory) {
     memset(line, 0, sizeof(line));
     memset(peerIds, 0, sizeof(peerIds));
+    memset(peerRoles, 0, sizeof(peerRoles));
   }
   ~Impl() override {
     if (ownedLink) { ownedLink->end(); delete ownedLink; }
@@ -277,9 +289,11 @@ struct AtechSync::Impl : public SyncListener {
       const SyncPeer *peer = engine.peer(i);
       if (!peer) break;
       directory.idFor(peer->mac, peerIds[count]);
+      strncpy(peerRoles[count], directory.roleFor(peer->mac), PEER_ID_CAP - 1);
+      peerRoles[count][PEER_ID_CAP - 1] = 0;
       ++count;
     }
-    for (size_t i = count; i < MAX_PEERS; ++i) peerIds[i][0] = 0;
+    for (size_t i = count; i < MAX_PEERS; ++i) { peerIds[i][0] = 0; peerRoles[i][0] = 0; }
     peerIdCount = count;
     if (count) memcpy(peerIdText, peerIds[0], PEER_ID_CAP); else peerIdText[0] = 0;
     cachedPaired = count != 0;
@@ -374,6 +388,62 @@ struct AtechSync::Impl : public SyncListener {
   // Outside the lock: the NVS writes (milliseconds, more on a page erase) never stall the app task
   // or the Bluetooth host task waiting for the engine.
   void flushPersistence() { persistence.flush(*storage); }
+
+  // At boot: the image's project against the project recorded at the previous boot. A different
+  // project, revision or contract (or a stock image after a project image) forgets the previous
+  // project's peers and state table; a role image then records itself and starts discovery.
+  void adoptProject(uint32_t nowMs) {
+    uint8_t storedId[6] = {};
+    uint16_t storedRev = 0;
+    uint32_t storedHash = 0;
+    const bool stored = persistence.loadProject(*storage, storedId, storedRev, storedHash);
+    const bool same = stored && ProjectDiscovery::sameProject(membership, storedId, storedRev, storedHash);
+    // A role image forgets peers that are not this project's (another project or revision, or a pairing
+    // made by hand before the image arrived); a stock image forgets a previous project's.
+    const bool forget = membership.valid ? !same : stored;
+    if (forget) {
+      Serial.println(F("[sync] project changed since the last boot; forgetting the previous peers and state"));
+      ProjectDiscovery::forgetProject(engine, nowMs);
+      persistence.markPeersDirty();
+      storage->remove(SyncPersistence::STATE_KEY);
+    }
+    if (membership.valid) {
+      if (!same) persistence.saveProject(*storage, membership.id, membership.rev, membership.contractHash);
+      session.setDiscovery(membership.key, &discovery);
+      discovery.begin(membership, randomU32, nowMs);
+      Serial.printf("[sync] project %s revision %u, role %s, %u board(s); members find each other without a code\n",
+                    hexEncode(membership.id, 6, true).c_str(), unsigned(membership.rev), membership.role, unsigned(membership.members));
+    } else if (stored) {
+      storage->remove(SyncPersistence::PROJECT_KEY);
+    }
+  }
+
+  // The project part of the status: null on a stock image.
+  String projectJson() {
+    if (!membership.valid) return String(F("null"));
+    String json;
+    json.reserve(220);
+    json += F("{\"id\":\""); json += hexEncode(membership.id, 6, true);
+    json += F("\",\"rev\":"); json += String(membership.rev);
+    json += F(",\"role\":\""); json += jsonEscape(membership.role);
+    json += F("\",\"contract\":\""); json += hexHash(membership.contractHash);
+    json += F("\",\"members\":"); json += String(membership.members);
+    json += F(",\"seen\":"); json += String(discovery.discovered());
+    json += F(",\"complete\":"); json += discovery.complete() ? F("true") : F("false");
+    json += F(",\"incompatible\":");
+    const ProjectDiscovery::Incompatible &inc = discovery.incompatible();
+    if (!inc.present) {
+      json += F("null");
+    } else {
+      json += F("{\"peer\":\""); json += idString(inc.mac);
+      json += F("\",\"role\":\""); json += jsonEscape(inc.role);
+      json += F("\",\"rev\":"); json += String(inc.rev);
+      json += F(",\"contract\":\""); json += hexHash(inc.contractHash);
+      json += F("\"}");
+    }
+    json += '}';
+    return json;
+  }
 
   // ---- commands -----------------------------------------------------------------------------------
 
@@ -533,12 +603,14 @@ struct AtechSync::Impl : public SyncListener {
       if (!peer) break;
       if (i) json += ',';
       json += F("{\"id\":\""); json += idString(peer->mac);
+      json += F("\",\"role\":\""); json += jsonEscape(directory.roleFor(peer->mac));
       json += F("\",\"state\":\""); json += peerStateName(peer->state);
       json += F("\",\"confirmed\":"); json += peer->confirmed ? F("true") : F("false");
       json += F(",\"channel\":"); json += String(peer->channel);
       json += '}';
     }
-    json += F("],\"state\":{");
+    json += F("],\"project\":"); json += projectJson();
+    json += F(",\"state\":{");
     const SyncStore &store = engine.store();
     for (size_t i = 0; i < store.count(); ++i) {
       const SyncEntry *entry = store.at(i);
@@ -592,6 +664,10 @@ struct AtechSync::Impl : public SyncListener {
     json += F(",\"channelMismatch\":"); json += radio.channelMismatch ? F("true") : F("false");
     json += F(",\"channel\":"); json += String(radio.channel);
     json += F(",\"lastAckAgoMs\":"); json += first && first->lastAckMs ? String(now - first->lastAckMs) : String(-1);
+    if (membership.valid) {
+      json += F(",\"rev\":"); json += String(membership.rev);
+      json += F(",\"role\":\""); json += jsonEscape(membership.role); json += '"';
+    }
     json += F(",\"state\":{");
     const SyncStore &store = engine.store();
     bool truncated = false;
@@ -624,7 +700,14 @@ struct AtechSync::Impl : public SyncListener {
     json += F(",\"peer\":\""); json += first ? idString(first->mac) : String();
     json += F("\",\"peerState\":\""); json += first ? peerStateName(first->state) : "none";
     json += F("\",\"code\":\""); json += engine.pairingOpen(now) ? pairingCode : String();
-    json += F("\",\"state\":{");
+    json += '"';
+    if (membership.valid) {
+      json += F(",\"project\":{\"id\":\""); json += hexEncode(membership.id, 6, true);
+      json += F("\",\"rev\":"); json += String(membership.rev);
+      json += F(",\"role\":\""); json += jsonEscape(membership.role);
+      json += F("\"}");
+    }
+    json += F(",\"state\":{");
     const SyncStore &store = engine.store();
     for (size_t i = 0; i < store.count(); ++i) {
       const SyncEntry *entry = store.at(i);
@@ -727,6 +810,7 @@ struct AtechSync::Impl : public SyncListener {
         const LinkStatus radio = link->status();
         if (radio.channel) engine.setChannel(radio.channel);
         engine.tick(now);
+        discovery.tick(now, radio.channel);   // a role image looks for the other members of its project
         persistence.stage(now);
         refreshPeerCache();
       }
@@ -826,6 +910,10 @@ bool AtechSync::begin(const AtechSyncConfig &config) {
   esp_fill_random(&seed, sizeof(seed));
   impl.engine.begin(impl.mac, millis(), seed);
   impl.loadPersisted();
+  ProjectMembership::parse(config.projectId ? config.projectId : "", config.projectRev, config.projectRole ? config.projectRole : "",
+                           config.projectKey ? config.projectKey : "", config.contractHash ? config.contractHash : "",
+                           config.projectMembers, impl.membership);
+  impl.adoptProject(millis());
   for (size_t i = 0; i < MAX_PEERS; ++i) {   // stored peers are reachable as soon as the link is
     const SyncPeer *peer = impl.engine.peer(i);
     if (!peer) break;
@@ -979,6 +1067,13 @@ size_t peerCount() { return g_impl ? g_impl->peerIdCount : 0; }
 const char *peerIdAt(size_t index) {
   if (!g_impl || index >= g_impl->peerIdCount) return "";
   return g_impl->peerIds[index];
+}
+
+const char *role() { return g_impl && g_impl->membership.valid ? g_impl->membership.role : ""; }
+
+const char *peerRoleAt(size_t index) {
+  if (!g_impl || index >= g_impl->peerIdCount) return "";
+  return g_impl->peerRoles[index];
 }
 
 }  // namespace sync

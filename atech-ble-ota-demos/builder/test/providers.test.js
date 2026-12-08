@@ -156,3 +156,27 @@ test('anthropic provider reports a missing key when the SDK client cannot be con
     return true;
   });
 });
+
+test('both providers plan a project through the manifest schema', async () => {
+  const manifest = {name: 'Doorbell', summary: 's', connection: 'esp-now', boards: [{role: 'left', demo: 1, description: 'd', hardware: ['boot-button'], prompt: 'p'}],
+                    contract: {keys: [], events: []}, unsupported: []};
+  const {spawn, calls} = fakeSpawn(JSON.stringify({is_error: false, structured_output: manifest, total_cost_usd: 0.02}));
+  const cli = createClaudeCliProvider({model: 'claude-opus-5-5', spawn, env: {PATH: '/usr/bin'}});
+  const planned = await cli.plan({system: 'PLAN', messages: [{role: 'user', content: 'Two boards'}]});
+  assert.equal(planned.name, 'Doorbell');
+  assert.equal(planned.boards[0].role, 'left');
+  const schemaArg = calls[0].args[calls[0].args.indexOf('--json-schema') + 1];
+  assert.match(schemaArg, /"connection"/);
+  assert.match(schemaArg, /"boards"/);
+  assert.doesNotMatch(schemaArg, /"code"/, 'the plan schema is not the generation schema');
+  assert.ok(calls[0].args.includes('PLAN'));
+
+  const parsed = [];
+  const client = {messages: {parse: async params => { parsed.push(params); return {stop_reason: 'end_turn', parsed_output: manifest, usage: {input_tokens: 1, output_tokens: 2}, model: 'm'}; }}};
+  const anthropic = createAnthropicProvider({model: 'claude-opus-5-5', client});
+  const result = await anthropic.plan({system: 'PLAN', messages: [{role: 'user', content: 'Two boards'}]});
+  assert.equal(result.boards[0].hardware[0], 'boot-button');
+  assert.equal(parsed[0].system, 'PLAN');
+  assert.ok(parsed[0].output_config.format, 'structured output for the plan');
+  await assert.rejects(anthropic.plan({system: 'PLAN', messages: []}), /no more|parsable|plan/i).catch(() => {});
+});

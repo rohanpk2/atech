@@ -5,7 +5,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const {JobStore} = require('../lib/jobs');
 const {ProjectStore} = require('../lib/projects');
-const {tempConfig, fakeProvider, fakeWorkspace} = require('./helpers');
+const {tempConfig, fakeProvider, fakeWorkspace, DOORBELL_MANIFEST, DOORBELL_LEFT_CODE, DOORBELL_RIGHT_CODE} = require('./helpers');
 
 const CONTRACT = {
   keys: [
@@ -149,4 +149,93 @@ test('a malformed contract is refused instead of being accepted as empty', () =>
   assert.throws(() => projects.create({name: 'x', roles: ROLES, contract: {keys: 'nope'}}), /shape/);
   const project = projects.create({name: 'x', roles: ROLES, contract: CONTRACT});
   assert.throws(() => projects.addRevision(project.id, {prompt: 'p', contract: [1, 2]}), /shape/);
+});
+
+test('createRevision persists the revision together with its builds, or nothing at all', async () => {
+  const config = tempConfig();
+  const created = [];
+  let calls = 0;
+  const jobs = {
+    create(job) { calls += 1; if (calls === 2) throw new Error('boom: no second job'); created.push(job); return {id: `job${calls}`}; },
+    run: async () => ({}), get: () => null,
+  };
+  const projects = new ProjectStore({config, jobs});
+  const project = projects.create({name: 'Doorbell', roles: ROLES, contract: CONTRACT});
+  await assert.rejects(Promise.resolve().then(() => projects.createRevision(project.id, {prompt: 'first try'})), /boom/);
+  assert.deepEqual(projects.get(project.id).revisions, [], 'a revision whose jobs could not all be created is not kept');
+  const onDisk = JSON.parse(fs.readFileSync(path.join(config.buildsDir, 'projects', project.id, 'project.json'), 'utf8'));
+  assert.deepEqual(onDisk.revisions, [], 'nothing partial reaches the disk');
+  const {revision, builds, done} = projects.createRevision(project.id, {prompt: 'second try'});
+  await done;
+  assert.equal(revision.rev, 1);
+  assert.deepEqual(builds, {left: 'job3', right: 'job4'});
+  assert.deepEqual(revision.builds, builds, 'the returned revision already carries its builds');
+  const persisted = JSON.parse(fs.readFileSync(path.join(config.buildsDir, 'projects', project.id, 'project.json'), 'utf8'));
+  assert.deepEqual(persisted.revisions[0].builds, builds, 'one write carries the revision and its builds');
+  assert.ok(!fs.readdirSync(path.join(config.buildsDir, 'projects', project.id)).some(name => name.endsWith('.tmp')), 'the temporary file is renamed away');
+  assert.equal(created.length, 3);
+  assert.equal(created[1].project.role, 'left');
+  assert.equal(created[2].project.role, 'right');
+});
+
+test('a project has a secret group key that never leaves the store, and each revision a contract hash', () => {
+  const config = tempConfig();
+  const created = [];
+  const jobs = {create(job) { created.push(job); return {id: `job${created.length}`}; }, run: async () => ({}), get: () => null};
+  const projects = new ProjectStore({config, jobs});
+  const project = projects.create({name: 'Doorbell', roles: ROLES, contract: CONTRACT});
+  assert.equal(project.groupKey, undefined, 'the snapshot has no key');
+  assert.equal(JSON.stringify(projects.list()).includes('groupKey'), false);
+  const onDisk = JSON.parse(fs.readFileSync(path.join(config.buildsDir, 'projects', project.id, 'project.json'), 'utf8'));
+  assert.match(onDisk.groupKey, /^[0-9a-f]{32}$/, 'the store keeps the key');
+  const {revision} = projects.createRevision(project.id, {prompt: 'doorbell'});
+  assert.match(revision.contractHash, /^[0-9A-F]{8}$/);
+  const again = projects.createRevision(project.id, {prompt: 'doorbell again'});
+  assert.equal(again.revision.contractHash, revision.contractHash, 'the same contract hashes the same');
+  const changed = projects.createRevision(project.id, {prompt: 'other contract', contract: {keys: [{key: 'only.key', type: 'int', writers: ['left'], readers: ['right']}]}});
+  assert.notEqual(changed.revision.contractHash, revision.contractHash);
+  const other = new ProjectStore({config, jobs}).create({name: 'Second', roles: ROLES, contract: CONTRACT});
+  const otherDisk = JSON.parse(fs.readFileSync(path.join(config.buildsDir, 'projects', other.id, 'project.json'), 'utf8'));
+  assert.notEqual(otherDisk.groupKey, onDisk.groupKey, 'every project gets its own key');
+  assert.deepEqual(created[0].buildSecrets, {groupKey: onDisk.groupKey, contractHash: revision.contractHash, members: 2});
+  assert.equal(created[0].project.groupKey, undefined, 'the job context itself carries no key');
+  // A project from before group keys existed gets one when the store loads it.
+  delete onDisk.groupKey;
+  fs.writeFileSync(path.join(config.buildsDir, 'projects', project.id, 'project.json'), JSON.stringify(onDisk));
+  const reloaded = new ProjectStore({config, jobs});
+  const upgraded = JSON.parse(fs.readFileSync(path.join(config.buildsDir, 'projects', project.id, 'project.json'), 'utf8'));
+  assert.match(upgraded.groupKey, /^[0-9a-f]{32}$/);
+  assert.equal(reloaded.get(project.id).groupKey, undefined);
+});
+
+test('createFromManifest turns a planner manifest into a project, its first revision and one build per board', async () => {
+  const {projects, jobs} = makeStores({responses: [{name: 'Left', summary: 'l', code: DOORBELL_LEFT_CODE}, {name: 'Right', summary: 'r', code: DOORBELL_RIGHT_CODE}]});
+  const {project, revision, builds, done} = projects.createFromManifest(DOORBELL_MANIFEST, {ownerId: 'alice', prompt: 'Connect two boards', model: 'fake-model'});
+  assert.equal(project.name, 'Doorbell');
+  assert.deepEqual(project.roles.map(r => [r.role, r.demo, r.description]), [['left', 1, 'the button board'], ['right', 1, 'the light board']]);
+  assert.equal(project.contract.keys[0].key, 'demo.power');
+  assert.equal(project.plan.manifest.name, 'Doorbell');
+  assert.equal(project.plan.prompt, 'Connect two boards');
+  assert.equal(project.plan.model, 'fake-model');
+  assert.ok(project.plan.plannedAt);
+  assert.equal(project.groupKey, undefined);
+  assert.equal(revision.rev, 1);
+  assert.equal(revision.roles.find(r => r.role === 'left').prompt, DOORBELL_MANIFEST.boards[0].prompt);
+  assert.equal(revision.roles.find(r => r.role === 'right').prompt, DOORBELL_MANIFEST.boards[1].prompt);
+  assert.deepEqual(Object.keys(builds).sort(), ['left', 'right']);
+  await done;
+  assert.equal(jobs.get(builds.left).state, 'ready', jobs.get(builds.left).error);
+  assert.equal(jobs.get(builds.right).state, 'ready', jobs.get(builds.right).error);
+  assert.equal(projects.revision(project.id, 1).validation.ok, true);
+  assert.throws(() => projects.createFromManifest({...DOORBELL_MANIFEST, connection: 'wifi'}, {ownerId: 'alice', prompt: 'x'}), /connection/);
+});
+
+// Review finding: project.json holds the group key but was written with the default mode.
+test('project.json, which holds the group key, is private to the backend user', () => {
+  const {projects} = makeStores();
+  const project = projects.create({name: 'Private', ownerId: 'alice', roles: [{role: 'left', demo: 1}, {role: 'right', demo: 1}]});
+  const file = path.join(projects.dir, project.id, 'project.json');
+  assert.equal(fs.statSync(file).mode & 0o777, 0o600);
+  projects.assign(project.id, 'left', 'ATECH-A1B2C3D4E5F6');   // rewritten through the temp file: still private
+  assert.equal(fs.statSync(file).mode & 0o777, 0o600);
 });

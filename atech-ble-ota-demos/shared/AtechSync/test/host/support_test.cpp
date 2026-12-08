@@ -6,6 +6,8 @@
 #include "fake_sealer.h"
 #include "memory_storage.h"
 #include "PeerDirectory.h"
+#include "ProjectDiscovery.h"
+#include "SyncHmac.h"
 #include "SyncAppBridge.h"
 #include "SyncFrame.h"
 #include "SyncPersistence.h"
@@ -62,8 +64,11 @@ static void frame_header_rejects_bad_magic_version_length_and_type() {
   CHECK(!parseFrameHeader(frame, MAX_FRAME + 1, type, bodyLen));
   frame[3] = 0;
   CHECK(!parseFrameHeader(frame, HEADER + TAG, type, bodyLen));
-  frame[3] = 11;
+  frame[3] = 12;   // past the last type (Discover = 11)
   CHECK(!parseFrameHeader(frame, HEADER + TAG, type, bodyLen));
+  frame[3] = 11;
+  CHECK(parseFrameHeader(frame, HEADER + TAG, type, bodyLen));
+  CHECK(type == Type::Discover);
   frame[3] = 10;
   CHECK(parseFrameHeader(frame, HEADER + TAG, type, bodyLen));
   CHECK(type == Type::Unpair);
@@ -286,6 +291,129 @@ static void app_bridge_registers_before_attach_and_caps_at_four() {
   if (!g_order.empty()) CHECK_EQ(g_order[0], 11);
 }
 
+
+// ---- hashing and project membership -------------------------------------------------------------------
+
+static bool hexEq(const uint8_t *bytes, size_t len, const char *hex) {
+  static const char *digits = "0123456789abcdef";
+  for (size_t i = 0; i < len; ++i) {
+    if (hex[2 * i] != digits[bytes[i] >> 4] || hex[2 * i + 1] != digits[bytes[i] & 0x0f]) return false;
+  }
+  return hex[2 * len] == 0;
+}
+
+static void sha256_and_hmac_known_answers() {
+  uint8_t out[32];
+  sha256(reinterpret_cast<const uint8_t *>("abc"), 3, out);
+  CHECK(hexEq(out, 32, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"));
+  sha256(nullptr, 0, out);
+  CHECK(hexEq(out, 32, "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"));
+  const char *msg = "what do ya want for nothing?";
+  hmacSha256(reinterpret_cast<const uint8_t *>("Jefe"), 4, reinterpret_cast<const uint8_t *>(msg), std::strlen(msg), out);
+  CHECK(hexEq(out, 32, "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"));
+  uint8_t longKey[131];
+  std::memset(longKey, 0xaa, sizeof longKey);
+  const char *msg2 = "Test Using Larger Than Block-Size Key - Hash Key First";
+  hmacSha256(longKey, sizeof longKey, reinterpret_cast<const uint8_t *>(msg2), std::strlen(msg2), out);
+  CHECK(hexEq(out, 32, "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54"));
+}
+
+static void derive_pair_key_is_symmetric_and_bound_to_the_group_key() {
+  uint8_t k1[KEY_BYTES], k2[KEY_BYTES], k3[KEY_BYTES];
+  ProjectDiscovery::derivePairKey(KEY1, MAC_A, MAC_B, k1);
+  ProjectDiscovery::derivePairKey(KEY1, MAC_B, MAC_A, k2);
+  ProjectDiscovery::derivePairKey(KEY2, MAC_A, MAC_B, k3);
+  CHECK(std::memcmp(k1, k2, KEY_BYTES) == 0);     // both boards derive the same key whatever their order
+  CHECK(std::memcmp(k1, k3, KEY_BYTES) != 0);     // another project derives another key
+  CHECK(std::memcmp(k1, KEY1, KEY_BYTES) != 0);   // never the group key itself
+}
+
+static const char *KEY1_HEX = "0102030405060708090a0b0c0d0e0f10";
+
+static void membership_parses_its_hex_fields_and_refuses_bad_ones() {
+  ProjectMembership m;
+  CHECK(ProjectMembership::parse("A1B2C3D4E5F6", 3, "left", KEY1_HEX, "DEADBEEF", 2, m));
+  CHECK(m.valid);
+  CHECK_EQ(m.rev, 3u);
+  CHECK_STR(m.role, "left");
+  CHECK(std::memcmp(m.id, MAC_A, 6) == 0);
+  CHECK(std::memcmp(m.key, KEY1, KEY_BYTES) == 0);
+  CHECK_EQ(m.contractHash, 0xDEADBEEFu);
+  CHECK_EQ(m.members, 2);
+  CHECK(!ProjectMembership::parse("A1B2C3", 3, "left", KEY1_HEX, "DEADBEEF", 2, m));                 // short id
+  CHECK(!ProjectMembership::parse("A1B2C3D4E5F6", 3, "left", "0102", "DEADBEEF", 2, m));             // short key
+  CHECK(!ProjectMembership::parse("A1B2C3D4E5F6", 3, "", KEY1_HEX, "DEADBEEF", 2, m));               // no role
+  CHECK(!ProjectMembership::parse("A1B2C3D4E5F6", 3, "a-role-name-far-too-long-for-us", KEY1_HEX, "DEADBEEF", 2, m));
+  CHECK(!ProjectMembership::parse("A1B2C3D4E5F6", 3, "left", KEY1_HEX, "XYZ", 2, m));                // bad hash
+  CHECK(!ProjectMembership::parse("", 0, "", "", "", 0, m));                                         // a stock image: no project
+  CHECK(!m.valid);
+}
+
+static void discover_body_round_trips_and_keeps_its_limits() {
+  ProjectMembership m;
+  CHECK(ProjectMembership::parse("A1B2C3D4E5F6", 3, "left", KEY1_HEX, "DEADBEEF", 2, m));
+  uint8_t nonce[8] = {1, 2, 3, 4, 5, 6, 7, 8};
+  uint8_t body[64];
+  const size_t n = ProjectDiscovery::encode(m, 6, nonce, body, sizeof body);
+  CHECK_EQ(n, 6u + 2 + 4 + 1 + 1 + 8 + 1 + 4);
+  DiscoverMessage d;
+  CHECK(ProjectDiscovery::decode(body, n, d));
+  CHECK(std::memcmp(d.id, m.id, 6) == 0);
+  CHECK_EQ(d.rev, 3u);
+  CHECK_EQ(d.contractHash, 0xDEADBEEFu);
+  CHECK_EQ(d.members, 2);
+  CHECK_EQ(d.channel, 6);
+  CHECK(std::memcmp(d.nonce, nonce, 8) == 0);
+  CHECK_STR(d.role, "left");
+  body[n] = 0;
+  CHECK(!ProjectDiscovery::decode(body, n + 1, d));   // trailing byte
+  CHECK(!ProjectDiscovery::decode(body, n - 1, d));   // truncated
+  CHECK_EQ(ProjectDiscovery::encode(m, 6, nonce, body, n - 1), 0u);   // buffer too small
+  std::strcpy(m.role, "abcdefghijklmnopqrstuvw");   // 23 characters, the longest role
+  const size_t longest = ProjectDiscovery::encode(m, 6, nonce, body, sizeof body);
+  CHECK_EQ(longest, 23u + 23);
+  CHECK(longest <= MAX_BODY);
+}
+
+static void directory_binds_roles_beside_ids() {
+  PeerDirectory dir;
+  char id[PEER_ID_CAP];
+  CHECK(dir.bindRole(MAC_A, "left"));
+  CHECK_STR(dir.roleFor(MAC_A), "left");
+  CHECK_STR(dir.roleFor(MAC_B), "");
+  CHECK_STR(dir.idFor(MAC_A, id), "ATECH-A1B2C3D4E5F6");   // a role does not change the id
+  CHECK(dir.bind("board-a", MAC_A));
+  CHECK_STR(dir.roleFor(MAC_A), "left");                   // an id does not change the role
+  CHECK_STR(dir.idFor(MAC_A, id), "board-a");
+  CHECK(dir.bindRole(MAC_A, "hub"));                       // rebinding replaces
+  CHECK_STR(dir.roleFor(MAC_A), "hub");
+  CHECK(!dir.bindRole(MAC_A, ""));
+  CHECK(!dir.bindRole(MAC_A, "xxxxxxxxxxxxxxxxxxxxxxxx"));   // 24 characters
+  CHECK_EQ(dir.boundCount(), 1u);
+  dir.unbind(MAC_A);
+  CHECK_STR(dir.roleFor(MAC_A), "");
+  CHECK_EQ(dir.boundCount(), 0u);
+}
+
+static void persistence_project_record_round_trip() {
+  MemoryStorage mem;
+  World w;
+  Node a(w.bus, MAC_A, &w.now, 1);
+  SyncPersistence pa(a.engine);
+  uint8_t id[6] = {};
+  uint16_t rev = 0;
+  uint32_t hash = 0;
+  CHECK(!pa.loadProject(mem, id, rev, hash));
+  CHECK(pa.saveProject(mem, MAC_B, 7, 0xCAFEBABEu));
+  CHECK(pa.loadProject(mem, id, rev, hash));
+  CHECK(std::memcmp(id, MAC_B, 6) == 0);
+  CHECK_EQ(rev, 7u);
+  CHECK_EQ(hash, 0xCAFEBABEu);
+  const uint8_t bad[3] = {1, 2, 3};
+  mem.save("project", bad, sizeof bad);
+  CHECK(!pa.loadProject(mem, id, rev, hash));
+}
+
 int main() {
   RUN(frame_header_round_trip);
   RUN(frame_header_rejects_bad_magic_version_length_and_type);
@@ -294,5 +422,11 @@ int main() {
   RUN(persistence_round_trip_through_memory_storage);
   RUN(persistence_ignores_corrupt_blobs_and_removes_empty_tables);
   RUN(app_bridge_registers_before_attach_and_caps_at_four);
+  RUN(sha256_and_hmac_known_answers);
+  RUN(derive_pair_key_is_symmetric_and_bound_to_the_group_key);
+  RUN(membership_parses_its_hex_fields_and_refuses_bad_ones);
+  RUN(discover_body_round_trips_and_keeps_its_limits);
+  RUN(directory_binds_roles_beside_ids);
+  RUN(persistence_project_record_round_trip);
   return report("support_test");
 }

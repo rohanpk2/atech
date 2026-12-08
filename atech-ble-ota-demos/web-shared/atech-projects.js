@@ -1,0 +1,594 @@
+'use strict';
+
+// Multi-board projects panel, shared by both dashboards (MULTI_BOARD_PROJECTS.md). One prompt is
+// planned into boards, roles and a communication contract (previewed before anything is built), the
+// plan becomes a project whose role builds are followed with one bar each, boards from the registry
+// are assigned to roles, and the whole project is flashed through a group deployment whose steps,
+// connectivity and verification are shown, with a retry when a board fails. Every backend call goes
+// through the builder's api() helper (same origin, dashboard key); progress is polled, never
+// streamed, so the hosted dashboard behaves the same. Nothing here shows code.
+(function attachAtechProjects(root) {
+  const DEFAULT_POLL_MS = 2000;
+  const BUILD_PROGRESS = {queued: 5, generating: 25, repairing: 45, compiling: 65, validating: 85, ready: 100, failed: 100};
+  const BUILD_BADGES = {queued: 'Queued', generating: 'Generating', repairing: 'Repairing', compiling: 'Compiling', validating: 'Validating', ready: 'Ready', failed: 'Failed'};
+  const GROUP_BADGES = {queued: 'Flashing', deploying: 'Flashing', verifying: 'Verifying', succeeded: 'Verified', failed: 'Failed', cancelled: 'Cancelled', interrupted: 'Interrupted'};
+  const GROUP_TONES = {queued: 'working', deploying: 'working', verifying: 'working', succeeded: 'success', failed: 'error', cancelled: 'neutral', interrupted: 'error'};
+  const STEP_LABELS = {queued: 'Queued', deploying: 'Flashing', succeeded: 'Done', failed: 'Failed', skipped: 'Skipped', cancelled: 'Cancelled', interrupted: 'Interrupted'};
+  const STEP_CLASSES = {queued: '', deploying: 'active', succeeded: 'done', failed: 'failed', skipped: 'failed', cancelled: 'failed', interrupted: 'failed'};
+  const GROUP_RUNNING = ['queued', 'deploying', 'verifying'];
+  const GROUP_RETRYABLE = ['failed', 'cancelled', 'interrupted'];
+  const BUILD_FINAL = ['ready', 'failed'];
+
+  function mount({doc, win, api, log = () => {}, devices = () => [], demo, pollMs = DEFAULT_POLL_MS}) {
+    const $ = id => doc.getElementById(id);
+    const panel = $('projectsPanel');
+    if (!panel || typeof api !== 'function') return null;
+    const timers = win || root;
+    const state = {projects: [], project: null, rev: null, revision: null, manifest: null, prompt: '', group: null, busy: false,
+                   revisionTimer: null, groupTimer: null, rows: new Map()};
+    const json = body => ({method: 'POST', headers: {'content-type': 'application/json'}, body: JSON.stringify(body)});
+    const el = (tag, className, text) => {
+      const node = doc.createElement(tag);
+      if (className) node.className = className;
+      if (text !== undefined) node.textContent = text;
+      return node;
+    };
+    const words = list => (list.length <= 1 ? list.join('') : `${list.slice(0, -1).join(', ')} and ${list[list.length - 1]}`);
+
+    function setBadge(text, tone = 'neutral') {
+      $('projectBadge').textContent = text;
+      $('projectBadge').className = `badge ${tone}`;
+    }
+
+    function setStatus(text, tone = 'neutral') {
+      $('projectStatus').textContent = text;
+      $('projectStatus').className = `state ${tone}`;
+      $('projectStatus').hidden = !text;
+    }
+
+    function setBusy(flag) {
+      state.busy = flag;
+      $('projectPlan').disabled = flag;
+      $('projectCreate').disabled = flag || !state.manifest;
+    }
+
+    async function readJson(response) {
+      try { return await response.json(); } catch (_) { return {}; }
+    }
+
+    // ---------------------------------------------------------------- the plan
+    function renderPreview(manifest, errors = []) {
+      const preview = $('projectPreview');
+      const boards = $('projectPreviewBoards');
+      const contract = $('projectPreviewContract');
+      boards.replaceChildren();
+      contract.replaceChildren();
+      if (!manifest) { preview.hidden = true; return; }
+      preview.hidden = false;
+      $('projectPreviewName').textContent = manifest.summary ? `${manifest.name}: ${manifest.summary}` : String(manifest.name || 'Project');
+      (manifest.boards || []).forEach((board, index) => {
+        const row = el('div', 'project-board');
+        const head = el('div', 'project-role-head');
+        head.append(el('strong', '', board.role), el('span', 'hint', board.description || ''));
+        row.append(head);
+        const chips = el('div', 'project-chips');
+        for (const item of board.hardware || []) chips.append(el('span', 'chip', item));
+        if (!(board.hardware || []).length) chips.append(el('span', 'hint', 'no hardware beyond the board itself'));
+        row.append(chips, el('span', 'hint', `Board ${index + 1} of ${manifest.boards.length}, Demo ${board.demo}, over ${manifest.connection === 'esp-now' ? 'ESP-NOW' : manifest.connection}`));
+        boards.append(row);
+      });
+      const keys = manifest.contract && Array.isArray(manifest.contract.keys) ? manifest.contract.keys : [];
+      const events = manifest.contract && Array.isArray(manifest.contract.events) ? manifest.contract.events : [];
+      if (keys.length) {
+        contract.append(el('h4', '', 'Shared state'));
+        const table = el('table');
+        const head = el('tr');
+        for (const label of ['key', 'type', 'written by', 'read by']) head.append(el('th', '', label));
+        table.append(head);
+        for (const key of keys) {
+          const tr = el('tr');
+          tr.append(el('td', 'mono', key.key), el('td', '', key.type), el('td', '', (key.writers || []).join(', ')), el('td', '', (key.readers || []).join(', ')));
+          table.append(tr);
+        }
+        contract.append(table);
+      }
+      if (events.length) {
+        contract.append(el('h4', '', 'Events'));
+        const table = el('table');
+        const head = el('tr');
+        for (const label of ['event', 'from', 'to']) head.append(el('th', '', label));
+        table.append(head);
+        for (const event of events) {
+          const tr = el('tr');
+          tr.append(el('td', 'mono', event.name), el('td', '', (event.from || []).join(', ')), el('td', '', (event.to || []).join(', ')));
+          table.append(tr);
+        }
+        contract.append(table);
+      }
+      if (!keys.length && !events.length) contract.append(el('p', 'hint', 'The boards share nothing: this plan cannot be built as a project.'));
+      if (errors.length) {
+        const note = el('div', 'note');
+        note.append(el('strong', '', 'Why this plan cannot be built'));
+        for (const error of errors) note.append(el('div', '', error.message || String(error)));
+        contract.append(note);
+      }
+    }
+
+    async function plan() {
+      const prompt = $('projectPrompt').value.trim();
+      if (!prompt) { setStatus('Describe what the boards should do together, then click Plan.', 'error'); return; }
+      setBusy(true);
+      setBadge('Planning', 'working');
+      setStatus('Planning the boards, their roles and what they share.', 'working');
+      try {
+        const response = await api('/api/projects/plan', json({prompt, dryRun: true}));
+        const body = await readJson(response);
+        if (response.ok && body.manifest) {
+          state.manifest = body.manifest;
+          state.prompt = prompt;
+          renderPreview(body.manifest);
+          setBadge('Plan ready', 'neutral');
+          const count = (body.manifest.boards || []).length;
+          setStatus(`${count} board${count === 1 ? '' : 's'} planned. Review the roles and the shared state, then create and build.`, 'success');
+        } else {
+          state.manifest = null;
+          renderPreview(body.manifest || null, Array.isArray(body.errors) ? body.errors : []);
+          setBadge('Refused', 'error');
+          setStatus(body.error || `Planning failed (HTTP ${response.status}).`, 'error');
+        }
+      } catch (error) {
+        state.manifest = null;
+        setBadge('Refused', 'error');
+        setStatus(`Planning failed: ${error.message}`, 'error');
+      } finally { setBusy(false); }
+    }
+
+    async function create() {
+      const prompt = state.prompt || $('projectPrompt').value.trim();
+      if (!prompt) { setStatus('Plan the project first.', 'error'); return; }
+      setBusy(true);
+      setBadge('Building', 'working');
+      setStatus('Creating the project and generating each board\'s application.', 'working');
+      try {
+        const response = await api('/api/projects/plan', json({prompt}));
+        const body = await readJson(response);
+        if (response.status === 202 && body.project) {
+          adopt(body.project, body.rev, body.manifest || state.manifest);
+          log(`Project ${body.project.name} created; building ${Object.keys(body.builds || {}).length} board application(s).`, 'PROJECT', 'success');
+          setStatus('Building one application per board. Assign the boards while the builds run.', 'working');
+          startRevisionPolling();
+          refreshList();
+        } else {
+          renderPreview(body.manifest || state.manifest, Array.isArray(body.errors) ? body.errors : []);
+          setBadge('Refused', 'error');
+          setStatus(body.error || `The project could not be created (HTTP ${response.status}).`, 'error');
+        }
+      } catch (error) {
+        setBadge('Refused', 'error');
+        setStatus(`The project could not be created: ${error.message}`, 'error');
+      } finally { setBusy(false); }
+    }
+
+    // ---------------------------------------------------------------- the project and its builds
+    function stopTimers() {
+      if (state.revisionTimer) timers.clearTimeout(state.revisionTimer);
+      if (state.groupTimer) timers.clearTimeout(state.groupTimer);
+      state.revisionTimer = null;
+      state.groupTimer = null;
+    }
+
+    // A project becomes the one on screen: its plan, its latest (or given) revision, its boards.
+    function adopt(project, rev, manifest) {
+      stopTimers();
+      state.project = project;
+      state.rev = rev || (project.revisions && project.revisions.length ? project.revisions[project.revisions.length - 1].rev : null);
+      state.revision = null;
+      state.group = null;
+      state.manifest = manifest || (project.plan && project.plan.manifest) || null;
+      state.rows.clear();
+      $('projectPrompt').value = (project.plan && project.plan.prompt) || $('projectPrompt').value;
+      renderPreview(state.manifest);
+      renderRoles();
+      renderGroup();
+      renderList();
+    }
+
+    function buildOf(role) {
+      return state.revision && state.revision.builds ? state.revision.builds[role] || null : null;
+    }
+
+    function deviceOptions(role) {
+      const list = (devices() || []).filter(d => d && d.id && d.paired !== false && (!d.demo || !role.demo || Number(d.demo) === Number(role.demo)));
+      return list.map(d => ({value: d.id, label: `${d.name && d.name !== d.id ? `${d.name} (${d.id})` : d.id}${d.online ? '' : ', offline'}`}));
+    }
+
+    function fillSelect(select, role) {
+      const assigned = (state.project.assignments || {})[role.role] || '';
+      const options = deviceOptions(role);
+      const signature = JSON.stringify([assigned, options]);
+      if (select.dataset.signature === signature) return;
+      select.dataset.signature = signature;
+      select.replaceChildren();
+      const none = el('option', '', 'Choose a board');
+      none.value = '';
+      select.append(none);
+      if (assigned && !options.some(o => o.value === assigned)) options.unshift({value: assigned, label: `${assigned} (not in the list)`});
+      for (const option of options) {
+        const node = el('option', '', option.label);
+        node.value = option.value;
+        select.append(node);
+      }
+      select.value = assigned;
+    }
+
+    function renderRoles() {
+      const container = $('projectRoles');
+      const project = state.project;
+      if (!project) {
+        container.replaceChildren();
+        state.rows.clear();
+        $('projectProgress').hidden = true;
+        $('projectAssignHint').hidden = true;
+        $('projectFlash').hidden = true;
+        return;
+      }
+      const roles = project.roles || [];
+      if (state.rows.size !== roles.length || roles.some(r => !state.rows.has(r.role))) {
+        container.replaceChildren();
+        state.rows.clear();
+        for (const role of roles) {
+          const row = el('div', 'project-role');
+          const head = el('div', 'project-role-head');
+          const badge = el('span', 'badge neutral', 'Queued');
+          head.append(el('strong', '', role.role), el('span', 'hint', role.description || ''), el('span', 'spacer'), badge);
+          const bar = el('div', 'progress working');
+          bar.setAttribute('role', 'progressbar');
+          bar.setAttribute('aria-valuemin', '0');
+          bar.setAttribute('aria-valuemax', '100');
+          bar.append(el('div'));
+          const stage = el('p', 'hint', '');
+          const pick = el('label', 'project-pick');
+          pick.append(el('span', 'hint', 'Board'));
+          const select = el('select');
+          select.addEventListener('change', () => { assign(role.role, select.value); });
+          pick.append(select);
+          row.append(head, bar, stage, pick);
+          container.append(row);
+          state.rows.set(role.role, {row, badge, bar, stage, select});
+        }
+      }
+      let total = 0;
+      let failed = false;
+      let allReady = true;
+      for (const role of roles) {
+        const parts = state.rows.get(role.role);
+        const build = buildOf(role.role);
+        const buildState = build && build.state ? build.state : 'queued';
+        const percent = BUILD_PROGRESS[buildState] || 5;
+        total += percent;
+        if (buildState === 'failed') failed = true;
+        if (buildState !== 'ready') allReady = false;
+        parts.badge.textContent = BUILD_BADGES[buildState] || 'Queued';
+        parts.badge.className = `badge ${buildState === 'ready' ? 'success' : buildState === 'failed' ? 'error' : 'working'}`;
+        parts.bar.className = `progress ${buildState === 'ready' ? 'success' : buildState === 'failed' ? 'error' : 'working'}`;
+        parts.bar.firstChild.style.width = `${percent}%`;
+        parts.bar.setAttribute('aria-valuenow', String(percent));
+        parts.stage.textContent = build
+          ? (buildState === 'failed' ? `Build failed: ${build.error || 'unknown error'}` : buildState === 'ready' ? `${build.appName || 'Application'} ready (build ${build.buildId || ''}).` : `${build.stage || BUILD_BADGES[buildState]}.`)
+          : 'Waiting for the build to start.';
+        fillSelect(parts.select, role);
+      }
+      const overall = roles.length ? Math.round(total / roles.length) : 0;
+      const progress = $('projectProgress');
+      progress.hidden = false;
+      progress.className = `progress ${failed ? 'error' : allReady ? 'success' : 'working'}`;
+      progress.setAttribute('aria-valuenow', String(overall));
+      $('projectProgressBar').style.width = `${overall}%`;
+      if (state.revision && !state.group) {   // once a group deployment exists, the badge is its
+        if (failed) setBadge('Build failed', 'error');
+        else if (allReady) setBadge('Built', 'success');
+      }
+      renderFlash();
+    }
+
+    function unassignedRoles() {
+      const assignments = (state.project && state.project.assignments) || {};
+      return ((state.project && state.project.roles) || []).map(r => r.role).filter(role => !assignments[role]);
+    }
+
+    function renderFlash() {
+      const button = $('projectFlash');
+      const hint = $('projectAssignHint');
+      if (!state.project || !state.revision) { button.hidden = true; hint.hidden = true; return; }
+      const roles = state.project.roles || [];
+      const allReady = roles.every(r => (buildOf(r.role) || {}).state === 'ready');
+      const validation = state.revision.validation || {ok: true};
+      const missing = unassignedRoles();
+      const running = Boolean(state.group && GROUP_RUNNING.includes(state.group.state));
+      button.hidden = false;
+      button.disabled = state.busy || running || !allReady || !validation.ok || missing.length > 0;
+      hint.hidden = false;
+      if (!allReady) hint.textContent = 'Flashing becomes available when every board\'s application is ready.';
+      else if (!validation.ok) hint.textContent = `The applications do not agree on the shared state: ${(validation.problems || []).map(p => p.message || p).join('; ')}`;
+      else if (missing.length) hint.textContent = `Assign a board to ${words(missing.map(r => `"${r}"`))} before flashing. Boards paired in step 1 are offered.`;
+      else if (running) hint.textContent = 'The project is being flashed.';
+      else hint.textContent = `Every role has a board. Flash the project to put revision ${state.rev} on ${roles.length} board${roles.length === 1 ? '' : 's'} and check that they talk.`;
+    }
+
+    async function assign(role, deviceId) {
+      if (!state.project) return;
+      try {
+        const response = await api(`/api/projects/${state.project.id}/assign`, json({role, deviceId: deviceId || null}));
+        const body = await readJson(response);
+        if (!response.ok) { setStatus(body.error || `The board could not be assigned (HTTP ${response.status}).`, 'error'); renderRoles(); return; }
+        state.project = body;
+        renderRoles();
+        renderList();
+        setStatus(deviceId ? `${deviceId} will run the "${role}" application.` : `Role "${role}" has no board.`, 'neutral');
+      } catch (error) { setStatus(`The board could not be assigned: ${error.message}`, 'error'); }
+    }
+
+    function startRevisionPolling() {
+      if (state.revisionTimer) timers.clearTimeout(state.revisionTimer);
+      const project = state.project;
+      const rev = state.rev;
+      const tick = async () => {
+        if (state.project !== project) return;
+        try {
+          const response = await api(`/api/projects/${project.id}/revisions/${rev}`);
+          if (response.ok) {
+            state.revision = await readJson(response);
+            renderRoles();
+            const builds = Object.values(state.revision.builds || {});
+            if (builds.length && builds.every(b => BUILD_FINAL.includes(b.state))) {
+              state.revisionTimer = null;
+              if (builds.every(b => b.state === 'ready')) {
+                setStatus(unassignedRoles().length ? 'Every application is ready. Assign a board to each role, then flash the project.' : 'Every application is ready. Flash the project when the boards are online.', 'success');
+              } else {
+                setStatus('A build failed. Read its row above; a new prompt starts a new revision.', 'error');
+              }
+              return;
+            }
+          }
+        } catch (_) { /* one failed poll never stops the loop */ }
+        state.revisionTimer = timers.setTimeout(tick, pollMs);
+      };
+      tick();
+    }
+
+    // ---------------------------------------------------------------- the group deployment
+    async function flash() {
+      if (!state.project || !state.rev) return;
+      setBusy(true);
+      renderFlash();
+      try {
+        const response = await api(`/api/projects/${state.project.id}/revisions/${state.rev}/deploy`, json({}));
+        const body = await readJson(response);
+        if (response.status === 202 && body.group) {
+          state.group = body.group;
+          setBadge('Flashing', 'working');
+          setStatus('', 'neutral');
+          log(`Flashing project ${state.project.name} revision ${state.rev} onto ${body.group.steps.length} board(s).`, 'PROJECT', 'neutral');
+          renderGroup();
+          startGroupPolling();
+        } else {
+          setStatus(body.error || `The project could not be flashed (HTTP ${response.status}).`, 'error');
+        }
+      } catch (error) { setStatus(`The project could not be flashed: ${error.message}`, 'error'); }
+      finally { setBusy(false); renderFlash(); }
+    }
+
+    async function retry() {
+      if (!state.group) return;
+      setBusy(true);
+      try {
+        const response = await api(`/api/group-deployments/${state.group.id}/retry`, json({}));
+        const body = await readJson(response);
+        if (response.status === 202 && body && body.id) {
+          state.group = body;
+          setBadge('Flashing', 'working');
+          renderGroup();
+          startGroupPolling();
+        } else {
+          setStatus(body.error || `The retry was refused (HTTP ${response.status}).`, 'error');
+        }
+      } catch (error) { setStatus(`The retry failed: ${error.message}`, 'error'); }
+      finally { setBusy(false); renderFlash(); }
+    }
+
+    function startGroupPolling() {
+      if (state.groupTimer) timers.clearTimeout(state.groupTimer);
+      const group = state.group;
+      const tick = async () => {
+        if (!state.group || state.group.id !== group.id) return;
+        try {
+          const response = await api(`/api/group-deployments/${group.id}`);
+          if (response.ok) {
+            state.group = await readJson(response);
+            renderGroup();
+            if (!GROUP_RUNNING.includes(state.group.state)) {
+              state.groupTimer = null;
+              refreshProject();
+              return;
+            }
+          }
+        } catch (_) { /* one failed poll never stops the loop */ }
+        state.groupTimer = timers.setTimeout(tick, pollMs);
+      };
+      tick();
+    }
+
+    async function refreshProject() {
+      if (!state.project) return;
+      try {
+        const response = await api(`/api/projects/${state.project.id}`);
+        if (response.ok) { state.project = await readJson(response); renderRoles(); renderList(); }
+      } catch (_) { /* the list is a convenience */ }
+    }
+
+    function connectivityLabel(board) {
+      if (!board) return ['Unknown', 'neutral'];
+      if (board.ok) return ['Connected', 'success'];
+      if (board.error) return [`Unreachable: ${board.error}`, 'error'];
+      if (board.paired && !board.connected) return ['Paired, not communicating', 'working'];
+      if (!board.paired) return ['Not paired', 'error'];
+      if (board.peer && board.peerRole == null) return [`Paired with a stranger (${board.peer})`, 'error'];
+      return [`Runs revision ${board.rev}`, 'error'];
+    }
+
+    function renderGroup() {
+      const group = state.group;
+      const status = $('projectDeployStatus');
+      const phases = $('projectDeployPhases');
+      const connectivity = $('projectConnectivity');
+      const verification = $('projectVerification');
+      const diagnostics = $('projectDiagnostics');
+      const diagLog = $('projectDiagLog');
+      $('projectRetry').hidden = !(group && GROUP_RETRYABLE.includes(group.state));
+      if (!group) {
+        status.hidden = true;
+        phases.hidden = true;
+        phases.replaceChildren();
+        connectivity.hidden = true;
+        connectivity.replaceChildren();
+        verification.hidden = true;
+        diagnostics.hidden = true;
+        diagLog.replaceChildren();
+        return;
+      }
+      setBadge(GROUP_BADGES[group.state] || group.state, GROUP_TONES[group.state] || 'neutral');
+      const current = group.steps.find(s => s.state === 'deploying');
+      const texts = {
+        queued: 'Queued; the first board is about to be flashed.',
+        deploying: current ? `Flashing role "${current.role}" onto ${current.deviceId}: ${current.stage || 'working'} (${current.percent || 0}%).` : 'Flashing.',
+        verifying: 'Every board flashed; checking that the boards talk to each other.',
+        succeeded: `Deployed and verified: revision ${group.rev} runs on ${group.steps.length} board${group.steps.length === 1 ? '' : 's'}.`,
+        failed: group.error || 'A board failed.',
+        cancelled: 'Cancelled before every board was flashed.',
+        interrupted: 'Interrupted by a backend restart; retry to resume from the board that was being flashed.',
+      };
+      status.hidden = false;
+      status.textContent = texts[group.state] || group.stage || group.state;
+      status.className = `state ${GROUP_TONES[group.state] || 'neutral'}`;
+      phases.hidden = false;
+      phases.replaceChildren();
+      for (const step of group.steps) {
+        const chip = el('span', STEP_CLASSES[step.state] || '', `${step.role}: ${step.state === 'deploying' ? `Flashing ${step.percent || 0}%` : STEP_LABELS[step.state] || step.state}`);
+        phases.append(chip);
+      }
+      const result = group.verification;
+      const boards = result && result.connectivity && result.connectivity.boards ? result.connectivity.boards : null;
+      connectivity.replaceChildren();
+      if (boards && Object.keys(boards).length) {
+        connectivity.hidden = false;
+        for (const step of group.steps) {
+          const [label, tone] = connectivityLabel(boards[step.deviceId]);
+          connectivity.append(el('span', `badge ${tone}`, `${step.role}: ${label}`));
+        }
+      } else connectivity.hidden = true;
+      if (result) {
+        const parts = [];
+        const propagation = result.propagation || {};
+        if (propagation.ok && !propagation.skipped) parts.push(`${propagation.key} travelled from ${propagation.from} to ${propagation.to} in ${propagation.ms} ms.`);
+        else if (propagation.skipped) parts.push(`No state check: ${propagation.reason || 'nothing to check'}.`);
+        else if (propagation.error) parts.push(`State did not propagate: ${propagation.error}`);
+        if (result.connectivity && result.connectivity.error) parts.push(`Pairing: ${result.connectivity.error}`);
+        if (result.assistedPairing) parts.push('The boards were paired through the dashboard relay; they did not find each other on their own.');
+        else if (result.connectivity && result.connectivity.ok) parts.push('The boards found each other through project discovery.');
+        verification.hidden = parts.length === 0;
+        verification.textContent = parts.join(' ');
+      } else verification.hidden = true;
+      const lines = [];
+      for (const step of group.steps) {
+        const detail = step.error || step.lastError;
+        if (detail || ['failed', 'skipped', 'cancelled', 'interrupted'].includes(step.state)) {
+          lines.push(`${step.role} on ${step.deviceId}: ${STEP_LABELS[step.state] || step.state} after ${step.attempts || 0} attempt${step.attempts === 1 ? '' : 's'}${detail ? `: ${detail}` : ''}`);
+        }
+      }
+      if (group.error) lines.push(group.error);
+      if (result && result.connectivity && result.connectivity.error) lines.push(`Connectivity: ${result.connectivity.error}`);
+      if (result && result.connectivity && result.connectivity.assistError) lines.push(`Assisted pairing: ${result.connectivity.assistError}`);
+      if (result && result.propagation && result.propagation.error) lines.push(`Propagation: ${result.propagation.error}`);
+      diagLog.replaceChildren();
+      for (const line of lines) diagLog.append(el('div', '', line));
+      diagnostics.hidden = lines.length === 0;
+      renderFlash();
+    }
+
+    // ---------------------------------------------------------------- existing projects
+    function describeProject(project) {
+      const revisions = (project.revisions || []).length;
+      const where = project.active ? `revision ${project.active.rev} on the boards` : project.mixed ? 'partly deployed' : 'not deployed yet';
+      return `${project.name}: ${revisions} revision${revisions === 1 ? '' : 's'}, ${where}`;
+    }
+
+    function renderList() {
+      const list = $('projectList');
+      list.replaceChildren();
+      if (!state.projects.length) return;
+      list.append(el('h3', '', 'Projects'));
+      for (const project of state.projects) {
+        const button = el('button', `project-item${state.project && state.project.id === project.id ? ' selected' : ''}`, describeProject(project));
+        button.type = 'button';
+        button.addEventListener('click', () => { select(project); });
+        list.append(button);
+      }
+    }
+
+    async function select(project) {
+      adopt(project, null, null);
+      setBadge(project.active ? 'Verified' : 'Building', project.active ? 'success' : 'working');
+      setStatus('', 'neutral');
+      if (state.rev) startRevisionPolling();
+      try {
+        const response = await api(`/api/group-deployments?project=${encodeURIComponent(project.id)}`);
+        if (response.ok) {
+          const groups = await readJson(response);
+          const latest = Array.isArray(groups) && groups.length ? groups[0] : null;
+          if (latest && latest.rev === state.rev) {
+            state.group = latest;
+            renderGroup();
+            if (GROUP_RUNNING.includes(latest.state)) startGroupPolling();
+          }
+        }
+      } catch (_) { /* no group to show */ }
+    }
+
+    async function refreshList() {
+      try {
+        const response = await api('/api/projects');
+        if (!response.ok) return response.status;
+        const body = await readJson(response);
+        state.projects = Array.isArray(body) ? body : [];
+        renderList();
+        return 200;
+      } catch (_) { return 0; }
+    }
+
+    // The panel shows only when the backend has the project routes: an older backend answers 404
+    // and the dashboard says nothing about a feature it does not have.
+    async function start() {
+      const status = await refreshList();
+      if (status === 404) { panel.hidden = true; return; }
+      panel.hidden = false;
+      if (status !== 200 && status !== 0) setStatus(`The project service answered HTTP ${status}.`, 'error');
+    }
+
+    $('projectPlan').addEventListener('click', () => { plan(); });
+    $('projectCreate').addEventListener('click', () => { create(); });
+    $('projectFlash').addEventListener('click', () => { flash(); });
+    $('projectRetry').addEventListener('click', () => { retry(); });
+    $('projectPrompt').addEventListener('input', () => {
+      if (state.manifest && $('projectPrompt').value.trim() !== state.prompt) { state.manifest = null; $('projectCreate').disabled = true; setBadge('Idle', 'neutral'); }
+    });
+    setBadge('Idle', 'neutral');
+    setStatus('', 'neutral');
+    renderGroup();
+    start();
+    return {state, refresh: refreshList, select, plan, create, flash, retry};
+  }
+
+  const api = Object.freeze({mount, BUILD_BADGES, GROUP_BADGES});
+  root.AtechProjects = api;
+  if (typeof module !== 'undefined' && module.exports) module.exports = api;
+})(typeof globalThis !== 'undefined' ? globalThis : this);

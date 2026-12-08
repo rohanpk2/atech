@@ -3,8 +3,10 @@
 // key for a PAIR_REQ), seals the body and hands the frame to the link. Inbound, it is the link's
 // SyncLinkSink: it validates the header, chooses the key before anything is decrypted (an unknown
 // sender is tried against the open pairing key only for a PAIR_REQ; a known peer pairing again with
-// a fresh code is retried against that code's key), unseals and feeds the engine. It counts what the
-// engine never sees: unknown senders, authentication failures, malformed frames, driver refusals.
+// a fresh code is retried against that code's key; a PAIR_REQ from a member of this project is tried
+// first against the key derived for that sender), unseals and feeds the engine. It counts what the
+// engine never sees: unknown senders, authentication failures, malformed frames, driver refusals,
+// replayed frames (DISCOVER included).
 // Portable C++ (host-tested with two complete stacks over a loopback link).
 #pragma once
 
@@ -20,6 +22,18 @@ struct SessionCounters {
   uint32_t unknownSenders;
   uint32_t malformedFrames;
   uint32_t sendFailures;
+  uint32_t discoverRejected;   // DISCOVER frames that did not unseal under this project's key (another project, or no project)
+  uint32_t replays;            // authenticated frames whose IV did not advance (replayed)
+};
+
+// Receives authenticated DISCOVER bodies and derives the per-pair key for a sender (ProjectDiscovery
+// implements it). A PAIR_REQ sealed under that derived key is accepted as a member's pairing request
+// without any pairing window being open, so discovery never takes the engine's manual pairing-key slot.
+class DiscoverySink {
+public:
+  virtual ~DiscoverySink() {}
+  virtual void onDiscover(const uint8_t from[6], const uint8_t *body, size_t len, uint32_t nowMs) = 0;
+  virtual bool pairKeyFor(const uint8_t from[6], uint8_t out[KEY_BYTES]) const { (void)from; (void)out; return false; }
 };
 
 class SyncSession : public SyncTransport, public SyncLinkSink {
@@ -30,6 +44,9 @@ public:
   bool attached() const { return _sealer && _link; }
   // The clock send() uses to decide whether the pairing window is open (millis on the board).
   void setClock(uint32_t (*nowMs)()) { _clock = nowMs; }
+  // Project discovery: DISCOVER frames seal and unseal under the group key and go to the sink, never
+  // to the engine. Without it every DISCOVER is rejected.
+  void setDiscovery(const uint8_t groupKey[KEY_BYTES], DiscoverySink *sink);
 
   // SyncTransport: seal and send a plaintext body of the given type.
   bool send(const uint8_t to[6], Type type, const uint8_t *body, size_t len) override;
@@ -45,12 +62,27 @@ private:
   const uint8_t *keyFor(const uint8_t to[6], Type type, uint32_t nowMs) const;
   uint32_t now() const { return _clock ? _clock() : _lastNowMs; }
 
+  // Replay guard: the last accepted IV (boot salt + counter) per sender. A frame whose salt matches
+  // and whose counter did not advance is a replay; a new salt is a reboot and resets the counter.
+  struct SeenIv {
+    bool used;
+    uint8_t mac[6];
+    uint8_t salt[4];
+    uint64_t counter;
+  };
+  bool acceptIv(const uint8_t from[6], const uint8_t *iv);
+
   SyncEngine &_engine;
   FrameSealer *_sealer;
   SyncLink *_link;
   uint32_t (*_clock)();
   uint32_t _lastNowMs;
   SessionCounters _counters;
+  bool _hasDiscovery;
+  uint8_t _groupKey[KEY_BYTES];
+  DiscoverySink *_discovery;
+  SeenIv _seen[MAX_PEERS + 2];
+  size_t _seenNext;
 };
 
 }  // namespace syncproto
