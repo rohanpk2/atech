@@ -317,8 +317,31 @@ is marked `kind: hardware` so it is never confused with the host or simulation r
 every step passed, 1 a step failed, 2 fewer than two boards were found (the report then says `skipped`).
 The step logic is unit-tested with scripted boards: `python3 -I shared/tools/two_board_harness_test.py`.
 
-**Status (2026-12-07):** the harness has only run against its scripted boards and, on this machine, as a
-`skipped` run with no board attached. No two-board hardware result exists yet.
+Multi-board additions (HARDWARE_ACCEPTANCE.md names the acceptance runs):
+
+```sh
+python3 shared/tools/two_board_harness.py --profile offline                       # both boards must report wifi false
+python3 shared/tools/two_board_harness.py --flash-bin left.bin,right.bin           # generated role images over USB first
+python3 shared/tools/two_board_harness.py --ota-build <jobId> --backend http://localhost:3000 [--backend-key K]
+```
+
+- `network-profile` (after `banner`): `--profile offline` fails when either board reports `wifi: true`,
+  so the run proves the exchange with no network at all; `wifi` requires both on Wi-Fi; `any` (default)
+  records the flags. The report also carries each board's `fw` string when the status reports one.
+- `set-from-A` and `toggle-from-B` accept either the stock application's `[app] demo.power = … (from the
+  other board` line or the value itself, polled every 100 ms with `sync get`: a generated application
+  logs nothing, so its state is judged by value.
+- `--flash-bin A.bin,B.bin` writes two application images (a builder `firmware.bin` each) to the app slot
+  at `0x10000` (`ota_0`) with esptool before the run, erasing otadata first so the bootloader starts that
+  slot. `--flash` (PlatformIO upload of a stock environment) is unchanged.
+- `--ota-build <jobId> --backend <url>` adds `ota-coexistence` after `counters-clean`: the backend deploys
+  the build to A (`POST /api/builds/<jobId>/deploy`) while the boards are paired; A must report `paused`
+  within 60 s, B must see `connected -> offline` and `-> connected` within 120 s each, and `demo.power`
+  must agree on both afterwards. The report's `ota` block keeps the deployment id and the timings.
+
+**Status (2026-12-08):** the harness has only run against its scripted boards and, on this machine, as a
+`skipped` run with no board attached. No two-board hardware result exists yet; HARDWARE_ACCEPTANCE.md
+lists every pending run.
 
 ## 8. Reference
 

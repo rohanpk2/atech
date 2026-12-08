@@ -10,6 +10,14 @@ results. Nothing in it talks to the Node backend or the simulated boards.
     python3 shared/tools/two_board_harness.py [--ports /dev/cu.usbmodemA,/dev/cu.usbmodemB]
                                               [--flash --demo 1 --env base] [--report-dir reports/hardware]
                                               [--skip-reboot] [--baud 115200]
+                                              [--profile offline|wifi|any]            # network-profile step
+                                              [--flash-bin left.bin,right.bin]        # generated images over USB first
+                                              [--ota-build <jobId> --backend http://host:3000 [--backend-key K] [--device-a ATECH-…]]
+
+Generated applications log no `[app] key = value` lines, so the state steps are judged by polling
+`sync get` (the stock log line is accepted too, whichever comes first). `--ota-build` adds the
+`ota-coexistence` step: the backend deploys a build to A while the boards are paired; A must report
+`paused`, B must see A go offline and come back, and the shared state must agree afterwards.
 
 Exit codes: 0 every step passed, 1 a step failed, 2 skipped (fewer than two boards found). The
 report directory gets <UTC timestamp>/report.json, report.md, serial-A.log and serial-B.log.
@@ -28,6 +36,8 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.error
+import urllib.request
 
 CODE_RE = re.compile(r"(ATSYNC1-[0-9A-F]{12}-[0-9a-f]{2}-[0-9a-f]{32})")
 # UART-bridge ports first: the DevKitC also exposes its native USB-Serial-JTAG port (usbmodem), whose
@@ -44,8 +54,19 @@ DEFAULT_OPTIONS = {
     "offline_timeout_s": 15.0,   # A notices B rebooting (8 s receive timeout plus heartbeat)
     "reconnect_timeout_s": 30.0,
     "boot_timeout_s": 15.0,      # a board may still be booting when the harness attaches
+    "poll_s": 0.1,               # between `sync get` polls while waiting for a value
     "skip_reboot": False,
+    "profile": "any",            # offline: both boards must report wifi false; wifi: both true; any: recorded only
+    "ota_job": None,             # a ready build id: adds the ota-coexistence step through backend_client
+    "backend_client": None,      # an object with deploy(job_id, device_id) -> dict (BackendClient)
+    "device_a": None,            # board A's id for the OTA step (default: what A reports)
+    "ota_pause_timeout_s": 60.0,     # A reports paused once the transfer starts
+    "ota_offline_timeout_s": 120.0,  # B sees A reboot into the new image
+    "ota_reconnect_timeout_s": 120.0,
+    "ota_poll_s": 0.5,
 }
+APP_SLOT_OFFSET = "0x10000"          # ota_0 in the demos' partitions.csv
+OTADATA_OFFSET, OTADATA_SIZE = "0xE000", "0x2000"
 
 
 def utc_now():
@@ -284,11 +305,35 @@ def step_banner(a, b, ctx, opt):
             raise StepFailed("%s reports radio false (ESP-NOW not started)" % board.name)
         ids[board.name] = status.get("id", "?")
         board.board_id = ids[board.name]
+        if status.get("fw"):
+            ctx.setdefault("firmware", {})[board.name] = str(status["fw"])
     if ids["A"] == ids["B"]:
         raise StepFailed("both ports answer as the same board %s (a DevKitC has a UART-bridge and a native USB port; "
                          "pass --ports with one port per board)" % ids["A"])
     ctx["boards"] = ids
     return "A %s, B %s, both with ESP-NOW ready" % (ids["A"], ids["B"])
+
+
+def step_network_profile(a, b, ctx, opt):
+    """offline: the exchange must work with no network at all (both boards report wifi false);
+    wifi: both boards are on Wi-Fi (OTA and the dashboard reach them); any: the flags are recorded."""
+    profile = opt.get("profile") or "any"
+    wifi = {}
+    for board in (a, b):
+        wifi[board.name] = bool(status_of(board, opt).get("wifi"))
+    ctx["profile"] = {"requested": profile, "wifi": wifi}
+    if profile == "offline":
+        on = [name for name in ("A", "B") if wifi[name]]
+        if on:
+            raise StepFailed("profile offline, but %s report(s) wifi true; the run must prove the exchange with no network at all"
+                             % " and ".join(on))
+        return "offline: neither board is on Wi-Fi"
+    if profile == "wifi":
+        off = [name for name in ("A", "B") if not wifi[name]]
+        if off:
+            raise StepFailed("profile wifi, but %s report(s) wifi false" % " and ".join(off))
+        return "wifi: both boards are on Wi-Fi"
+    return "any: wifi A %s, B %s (recorded, not judged)" % (str(wifi["A"]).lower(), str(wifi["B"]).lower())
 
 
 def step_unpair_both(a, b, ctx, opt):
@@ -340,30 +385,51 @@ def step_status_paired(a, b, ctx, opt):
     return "paired and connected on both"
 
 
-def step_set_from_a(a, b, ctx, opt):
-    started = time.monotonic()
-    a.write_line("sync set demo.power true")
-    match, _ = b.expect(r"demo\.power = true \(from the other board", opt["latency_timeout_s"])
+def value_of(board, key, opt, timeout_s=None):
+    board.write_line("sync get %s" % key)
+    match, _ = board.expect(r"\[sync\] %s = (\S+) \(" % re.escape(key), opt["status_timeout_s"] if timeout_s is None else timeout_s)
     if not match:
-        raise StepFailed("B did not log 'demo.power = true (from the other board' within %.1f s" % opt["latency_timeout_s"])
-    ctx["latencyMs"] = int((time.monotonic() - started) * 1000)
+        raise StepFailed("%s did not answer `sync get %s`" % (board.name, key))
+    return match.group(1)
+
+
+def expect_value(board, key, value, timeout_s, opt, log_pattern=None, log_hint=None):
+    """Waits until `board` holds key = value, polling `sync get` every poll_s; when `log_pattern` is given
+    the stock application's log line is accepted too, whichever comes first (a generated application
+    logs nothing, so its state is judged by value). Returns the wait in milliseconds."""
+    started = time.monotonic()
+    deadline = started + timeout_s
+    while True:
+        if log_pattern:
+            match, _ = board.expect(log_pattern, 0.0)
+            if match:
+                return int((time.monotonic() - started) * 1000)
+        remaining = deadline - time.monotonic()
+        try:
+            if value_of(board, key, opt, timeout_s=max(0.05, min(opt["status_timeout_s"], remaining))) == value:
+                return int((time.monotonic() - started) * 1000)
+        except StepFailed:
+            pass
+        if time.monotonic() >= deadline:
+            raise StepFailed("%s did not reach %s = %s within %.1f s (polled with `sync get`%s)"
+                             % (board.name, key, value, timeout_s, "; no %s either" % log_hint if log_hint else ""))
+        time.sleep(opt.get("poll_s", 0.1))
+
+
+def step_set_from_a(a, b, ctx, opt):
+    a.write_line("sync set demo.power true")
+    ctx["latencyMs"] = expect_value(b, "demo.power", "true", opt["latency_timeout_s"], opt,
+                                    log_pattern=r"demo\.power = true \(from the other board",
+                                    log_hint="'demo.power = true (from the other board' log line")
     return "B saw the change after %d ms" % ctx["latencyMs"]
 
 
 def step_toggle_from_b(a, b, ctx, opt):
     b.write_line("sync toggle demo.power")
-    match, _ = a.expect(r"demo\.power = false \(from the other board", opt["latency_timeout_s"])
-    if not match:
-        raise StepFailed("A did not log 'demo.power = false (from the other board' within %.1f s" % opt["latency_timeout_s"])
-    return "A saw the toggle"
-
-
-def value_of(board, key, opt):
-    board.write_line("sync get %s" % key)
-    match, _ = board.expect(r"\[sync\] %s = (\S+) \(" % re.escape(key), opt["status_timeout_s"])
-    if not match:
-        raise StepFailed("%s did not answer `sync get %s`" % (board.name, key))
-    return match.group(1)
+    ms = expect_value(a, "demo.power", "false", opt["latency_timeout_s"], opt,
+                      log_pattern=r"demo\.power = false \(from the other board",
+                      log_hint="'demo.power = false (from the other board' log line")
+    return "A saw the toggle after %d ms" % ms
 
 
 def step_rapid_toggles(a, b, ctx, opt):
@@ -391,6 +457,55 @@ def step_counters_clean(a, b, ctx, opt):
     return "authFailures, unknownSenders and rxOverflows did not grow on either board"
 
 
+def step_ota_coexistence(a, b, ctx, opt):
+    """The backend deploys a build to A while the boards are paired (BOARD_SYNC.md section 6): A pauses its
+    sync engine for the transfer, reboots into the new image, B sees it offline and back, and the shared
+    state agrees afterwards."""
+    client = opt.get("backend_client")
+    job = opt.get("ota_job")
+    device = opt.get("device_a") or ctx.get("boards", {}).get("A") or a.board_id
+    if client is None:
+        raise StepFailed("no backend client for the OTA step (pass --backend)")
+    started = time.monotonic()
+    try:
+        response = client.deploy(job, device)
+    except Exception as error:
+        raise StepFailed("the backend call failed: %r" % (error,))
+    if not isinstance(response, dict) or not response.get("id"):
+        detail = response.get("error") if isinstance(response, dict) and response.get("error") else json.dumps(response)
+        raise StepFailed("the backend did not start the deployment of %s to %s: %s" % (job, device, detail))
+    ota = {"build": job, "device": device, "deployment": response.get("id"), "transport": response.get("transport")}
+    deadline = time.monotonic() + opt["ota_pause_timeout_s"]
+    while True:
+        try:
+            status = status_of(a, opt)
+        except StepFailed:
+            status = None
+        if status and status.get("paused"):
+            break
+        if time.monotonic() >= deadline:
+            raise StepFailed("A never reported paused true within %.1f s of the deployment start; the OTA transfer did not pause its sync engine"
+                             % opt["ota_pause_timeout_s"])
+        time.sleep(opt["ota_poll_s"])
+    ota["pausedMs"] = int((time.monotonic() - started) * 1000)
+    match, _ = b.expect(r"connected -> offline", opt["ota_offline_timeout_s"])
+    if not match:
+        raise StepFailed("B did not see A go offline (the reboot into the new image) within %.1f s" % opt["ota_offline_timeout_s"])
+    ota["offlineMs"] = int((time.monotonic() - started) * 1000)
+    match, _ = b.expect(r"-> connected", opt["ota_reconnect_timeout_s"])
+    if not match:
+        raise StepFailed("B did not see A reconnect within %.1f s of the update" % opt["ota_reconnect_timeout_s"])
+    ota["reconnectMs"] = int((time.monotonic() - started) * 1000)
+    status_when_booted(a, opt)
+    value_a, value_b = value_of(a, "demo.power", opt), value_of(b, "demo.power", opt)
+    if value_a != value_b:
+        raise StepFailed("after the update A holds demo.power %s and B holds %s" % (value_a, value_b))
+    ota["value"] = value_a
+    ctx["ota"] = ota
+    return ("deployment %s: A paused after %d ms, B saw it offline after %d ms and back after %d ms; demo.power %s on both"
+            % (ota["deployment"], ota["pausedMs"], ota["offlineMs"], ota["reconnectMs"], value_a))
+
+
 def step_reboot_b(a, b, ctx, opt):
     b.reset()
     match, _ = a.expect(r"connected -> offline", opt["offline_timeout_s"])
@@ -408,6 +523,7 @@ def step_reboot_b(a, b, ctx, opt):
 
 STEPS = [
     ("banner", step_banner),
+    ("network-profile", step_network_profile),
     ("unpair-both", step_unpair_both),
     ("code-on-A", step_code_on_a),
     ("pair-on-B", step_pair_on_b),
@@ -416,6 +532,7 @@ STEPS = [
     ("toggle-from-B", step_toggle_from_b),
     ("rapid-10-toggles", step_rapid_toggles),
     ("counters-clean", step_counters_clean),
+    ("ota-coexistence", step_ota_coexistence),
     ("reboot-B", step_reboot_b),
 ]
 
@@ -428,6 +545,8 @@ def run_steps(a, b, options=None):
     failed_step = None
     for name, fn in STEPS:
         if name == "reboot-B" and opt["skip_reboot"]:
+            continue
+        if name == "ota-coexistence" and not opt.get("ota_job"):
             continue
         entry = {"name": name, "ok": False, "skipped": False, "ms": 0, "detail": ""}
         if failed_step:
@@ -454,6 +573,9 @@ def run_steps(a, b, options=None):
             entry["latencyMs"] = ctx["latencyMs"]
         report["steps"].append(entry)
     report["boards"] = ctx.get("boards", {"A": a.board_id, "B": b.board_id})
+    report["firmware"] = ctx.get("firmware", {})
+    report["profile"] = ctx.get("profile")
+    report["ota"] = ctx.get("ota")
     report["code"] = ctx.get("code")
     report["finishedAt"] = utc_now().isoformat()
     report["ok"] = report["failed"] == 0
@@ -472,7 +594,20 @@ def render_markdown(report):
     for note in report.get("notes", []):
         lines += ["Note: %s" % note, ""]
     lines += ["Started %s, finished %s." % (report.get("startedAt"), report.get("finishedAt")),
-              "Boards: A `%s`, B `%s`." % (report["boards"].get("A"), report["boards"].get("B")),
+              "Boards: A `%s`, B `%s`." % (report["boards"].get("A"), report["boards"].get("B"))]
+    if report.get("firmware"):
+        lines.append("Firmware: A `%s`, B `%s`." % (report["firmware"].get("A", "?"), report["firmware"].get("B", "?")))
+    if report.get("flashed"):
+        lines.append("Flashed over USB before the run: A `%s`, B `%s`." % (report["flashed"].get("A"), report["flashed"].get("B")))
+    if report.get("profile"):
+        lines.append("Network profile: requested `%s`; wifi A %s, B %s." % (report["profile"].get("requested"), report["profile"]["wifi"].get("A"),
+                                                                            report["profile"]["wifi"].get("B")))
+    if report.get("ota"):
+        ota = report["ota"]
+        lines.append("OTA coexistence: deployment `%s` of build `%s` to %s; A paused after %s ms, B saw it offline after %s ms and back after %s ms; "
+                     "demo.power `%s` on both afterwards." % (ota.get("deployment"), ota.get("build"), ota.get("device"), ota.get("pausedMs"),
+                                                              ota.get("offlineMs"), ota.get("reconnectMs"), ota.get("value")))
+    lines += [
               "Result: **%s** (%d passed, %d failed, %d skipped)." % ("pass" if report["ok"] else "FAIL", report["passed"], report["failed"], report["skipped"]),
               "", "| step | result | ms | detail |", "| --- | --- | --- | --- |"]
     for step in report["steps"]:
@@ -511,9 +646,53 @@ def flash(port, demo, env):
     return subprocess.run(command, cwd=project).returncode == 0
 
 
+def esptool_binary():
+    env = os.environ.get("ESPTOOL_BIN")
+    if env:
+        return env
+    packaged = os.path.join(os.path.expanduser("~"), ".platformio", "packages", "tool-esptool", "esptool")
+    return packaged if os.path.exists(packaged) else "esptool"
+
+
+def flash_bin(port, path, offset=APP_SLOT_OFFSET, runner=None, esptool=None):
+    """Writes one application image (a builder firmware.bin) to the app slot over USB. otadata is erased
+    first so the bootloader starts ota_0, where the image lands, instead of whichever OTA slot was active."""
+    run = runner or (lambda command: subprocess.run(command).returncode)
+    base = [esptool or esptool_binary(), "--chip", "esp32s3", "--port", port, "--baud", "460800"]
+    print("flashing %s onto %s at %s" % (path, port, offset))
+    if run(base + ["erase_region", OTADATA_OFFSET, OTADATA_SIZE]) != 0:
+        return False
+    return run(base + ["write_flash", offset, path]) == 0
+
+
+class BackendClient:
+    """The one backend call the OTA step makes: POST /api/builds/<jobId>/deploy {deviceId}, over the LAN."""
+
+    def __init__(self, url, key=None, timeout_s=30.0):
+        self.url = str(url).rstrip("/")
+        self.key = key
+        self.timeout_s = timeout_s
+
+    def deploy(self, job_id, device_id):
+        body = json.dumps({"deviceId": device_id, "via": "lan"}).encode("utf-8")
+        headers = {"Content-Type": "application/json"}
+        if self.key:
+            headers["X-Atech-Key"] = self.key
+        request = urllib.request.Request("%s/api/builds/%s/deploy" % (self.url, job_id), data=body, headers=headers, method="POST")
+        try:
+            with urllib.request.urlopen(request, timeout=self.timeout_s) as response:
+                return json.loads(response.read().decode("utf-8") or "{}")
+        except urllib.error.HTTPError as error:
+            text = error.read().decode("utf-8", errors="replace")
+            try:
+                return json.loads(text)
+            except ValueError:
+                return {"error": "HTTP %d: %s" % (error.code, text[:200])}
+
+
 # ---- entry point --------------------------------------------------------------------------------------------
 
-def main(argv=None, port_finder=find_ports, board_factory=None):
+def main(argv=None, port_finder=find_ports, board_factory=None, flasher=None, backend_client_factory=None, boot_wait_s=3.0):
     parser = argparse.ArgumentParser(description="Drive two Atech boards through the BOARD_SYNC.md section 7 checks.")
     parser.add_argument("--ports", default="", help="two serial ports, comma separated (default: the first two found)")
     parser.add_argument("--baud", type=int, default=115200)
@@ -525,7 +704,21 @@ def main(argv=None, port_finder=find_ports, board_factory=None):
     parser.add_argument("--force-reboot", action="store_true", help="reset board B even on a native USB (usbmodem) port")
     parser.add_argument("--settle", type=float, default=DEFAULT_OPTIONS["settle_s"], help="seconds to wait after the toggle burst")
     parser.add_argument("--list", action="store_true", help="print the serial ports that look like boards and exit")
+    parser.add_argument("--profile", choices=("offline", "wifi", "any"), default="any",
+                        help="offline: both boards must report wifi false; wifi: both true; any: record only")
+    parser.add_argument("--flash-bin", default="", help="two application images, A then B, comma separated: written to the app slot at %s over USB first" % APP_SLOT_OFFSET)
+    parser.add_argument("--ota-build", default="", help="a ready build id: adds the ota-coexistence step (the backend deploys it to A while paired)")
+    parser.add_argument("--backend", default="", help="the builder backend for --ota-build, e.g. http://localhost:3000")
+    parser.add_argument("--backend-key", default="", help="the backend's dashboard key, when it has one")
+    parser.add_argument("--device-a", default="", help="board A's id for --ota-build (default: what A reports)")
     args = parser.parse_args(argv)
+    if args.ota_build and not args.backend:
+        print("--ota-build needs --backend <url>")
+        return 1
+    images = [p.strip() for p in args.flash_bin.split(",") if p.strip()] if args.flash_bin else []
+    if args.flash_bin and len(images) != 2:
+        print("--flash-bin needs two images, A then B, comma separated")
+        return 1
 
     ports = [p.strip() for p in args.ports.split(",") if p.strip()] if args.ports else order_ports(port_finder())
     if args.list:
@@ -541,12 +734,21 @@ def main(argv=None, port_finder=find_ports, board_factory=None):
         print("hardware run skipped: %s (report in %s)" % (report["reason"], run_dir))
         return 2
     port_a, port_b = ports[0], ports[1]
+    flashed = {}
+    if images:
+        do_flash = flasher or flash_bin
+        for port, image, name in zip((port_a, port_b), images, ("A", "B")):
+            if not do_flash(port, image, APP_SLOT_OFFSET):
+                print("flashing %s onto %s failed" % (image, port))
+                return 1
+            flashed[name] = image
+        time.sleep(boot_wait_s)   # both boards boot
     if args.flash:
         for port in (port_a, port_b):
             if not flash(port, args.demo, args.env):
                 print("flashing %s failed" % port)
                 return 1
-        time.sleep(3.0)   # both boards boot
+        time.sleep(boot_wait_s)   # both boards boot
     notes = []
     skip_reboot = args.skip_reboot
     if not skip_reboot and not args.force_reboot and (is_native_usb(port_a) or is_native_usb(port_b)):
@@ -555,14 +757,17 @@ def main(argv=None, port_finder=find_ports, board_factory=None):
                      "re-enumerates across a reboot; use the UART-bridge ports or pass --force-reboot")
     factory = board_factory or SerialBoard
     boards = (factory("A", port_a, args.baud), factory("B", port_b, args.baud))
+    client = (backend_client_factory or BackendClient)(args.backend, args.backend_key or None) if args.ota_build else None
     try:
         if factory is SerialBoard:
             time.sleep(1.0)   # let the consoles settle
-        report = run_steps(boards[0], boards[1], options={"skip_reboot": skip_reboot, "settle_s": args.settle})
+        report = run_steps(boards[0], boards[1], options={"skip_reboot": skip_reboot, "settle_s": args.settle, "profile": args.profile,
+                                                          "ota_job": args.ota_build or None, "backend_client": client, "device_a": args.device_a or None})
     finally:
         for board in boards:
             board.close()
     report["ports"] = {"A": port_a, "B": port_b}
+    report["flashed"] = flashed
     report["notes"] = notes
     run_dir = write_report(report, args.report_dir, boards=boards)
     print(render_markdown(report))

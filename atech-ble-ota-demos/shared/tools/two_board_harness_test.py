@@ -28,7 +28,9 @@ class ScriptedPair:
         self.a.board_id, self.b.board_id = ID_A, ID_B
         self.peer = {self.a: self.b, self.b: self.a}
         self.paired = False
-        self.state = {}
+        self.state = {self.a: {}, self.b: {}}     # each board's own state table (one radio between them)
+        self.wifi = {self.a: "wifi-both" in self.quirks, self.b: "wifi-both" in self.quirks or "wifi-on-B" in self.quirks}
+        self.paused = {self.a: False, self.b: False}
         self.stats = {"authFailures": 0, "unknownSenders": 1 if "pre-run-noise" in self.quirks else 0, "rxOverflows": 0,
                       "dropped": 1 if "pre-run-noise" in self.quirks else 0}
         self.status_calls = 0
@@ -41,16 +43,22 @@ class ScriptedPair:
 
     def status_json(self, board):
         return json.dumps({
-            "sync": 1, "id": board.board_id, "channel": 1, "radio": True, "paired": self.paired, "connected": self.paired,
-            "peer": self.peer[board].board_id if self.paired else "", "state": {k: {"v": v} for k, v in self.state.items()},
+            "sync": 1, "id": board.board_id, "channel": 1, "wifi": self.wifi[board], "radio": True, "paused": self.paused[board],
+            "fw": "scripted demo1 build test-%s" % board.name, "paired": self.paired, "connected": self.paired,
+            "peer": self.peer[board].board_id if self.paired else "", "state": {k: {"v": v} for k, v in self.state[board].items()},
             "queued": 0, "stats": dict(self.stats),
         }, separators=(",", ":"))
 
     def set_value(self, board, key, value):
-        self.state[key] = value
-        board.emit("[app] %s = %s (set here, revision 1 by %s)" % (key, value, board.board_id))
+        # A generated application has no `[app] key = value` log lines: only `sync get` shows the state.
+        logs = "generated-app" not in self.quirks
+        self.state[board][key] = value
+        if logs:
+            board.emit("[app] %s = %s (set here, revision 1 by %s)" % (key, value, board.board_id))
         if self.paired and "silent-peer" not in self.quirks:
-            self.peer[board].emit("[app] %s = %s (from the other board, revision 1 by %s)" % (key, value, board.board_id))
+            self.state[self.peer[board]][key] = value
+            if logs:
+                self.peer[board].emit("[app] %s = %s (from the other board, revision 1 by %s)" % (key, value, board.board_id))
 
     def on_command(self, board, line):
         other = self.peer[board]
@@ -80,10 +88,10 @@ class ScriptedPair:
             key = line.split(" ", 2)[2]
             if "burst-drops" in self.quirks:
                 self.stats["dropped"] += 1
-            self.set_value(board, key, "false" if self.state.get(key) == "true" else "true")
+            self.set_value(board, key, "false" if self.state[board].get(key) == "true" else "true")
         elif line.startswith("sync get "):
             key = line.split(" ", 2)[2]
-            value = self.state.get(key)
+            value = self.state[board].get(key)
             board.emit("[sync] %s = %s (bool, revision 1 by %s)" % (key, value, board.board_id) if value is not None
                        else "[sync] %s is not set" % key)
         else:
@@ -92,9 +100,42 @@ class ScriptedPair:
     def reset(self, board):
         other = self.peer[board]
         other.emit("[sync] peer %s: connected -> offline" % board.board_id)
-        board.emit("[sync] paired with %s (confirmed, channel 1), %d state key(s) restored" % (other.board_id, len(self.state)))
+        board.emit("[sync] paired with %s (confirmed, channel 1), %d state key(s) restored" % (other.board_id, len(self.state[board])))
         board.emit("[sync] ESP-NOW ready on %s, channel 1" % board.board_id)
         other.emit("[sync] peer %s: offline -> connected" % board.board_id)
+
+
+class FakeBackendClient:
+    """The backend's deploy call, scripted: starting a deployment makes A pause its sync (the OTA transfer),
+    reboot (B sees it offline) and come back (B sees it connected), as a real board does."""
+
+    def __init__(self, pair, response=None):
+        self.pair = pair
+        self.calls = []
+        self.response = response if response is not None else {"id": "dep1", "transport": "lan"}
+
+    def deploy(self, job_id, device_id):
+        self.calls.append((job_id, device_id))
+        pair = self.pair
+        if "ota-never-pauses" in pair.quirks:
+            return dict(self.response)
+        pair.paused[pair.a] = True
+        pair.b.emit("[sync] peer %s: connected -> offline" % ID_A)
+        pair.a.emit("[sync] paired with %s (confirmed, channel 1), %d state key(s) restored" % (ID_B, len(pair.state[pair.a])))
+        pair.a.emit("[sync] ESP-NOW ready on %s, channel 1" % ID_A)
+        pair.b.emit("[sync] peer %s: offline -> connected" % ID_A)
+        return dict(self.response)
+
+
+def scripted_factory(made):
+    """A main() board factory that hands out one ScriptedPair's boards."""
+    def factory(name, port, baud):
+        if not made:
+            made.append(ScriptedPair())
+        board = made[0].a if name == "A" else made[0].b
+        board.port = port
+        return board
+    return factory
 
 
 FAST = {"settle_s": 0.0, "pair_timeout_s": 0.2, "latency_timeout_s": 0.2, "status_timeout_s": 0.2,
@@ -108,22 +149,25 @@ class HarnessTest(unittest.TestCase):
         self.assertEqual(report["kind"], "hardware")
         self.assertEqual(report["boards"], {"A": ID_A, "B": ID_B})
         names = [s["name"] for s in report["steps"]]
-        self.assertEqual(names, ["banner", "unpair-both", "code-on-A", "pair-on-B", "status-paired", "set-from-A", "toggle-from-B",
-                                 "rapid-10-toggles", "counters-clean", "reboot-B"])
+        self.assertEqual(names, ["banner", "network-profile", "unpair-both", "code-on-A", "pair-on-B", "status-paired", "set-from-A",
+                                 "toggle-from-B", "rapid-10-toggles", "counters-clean", "reboot-B"])
         failed = [s for s in report["steps"] if not s["ok"]]
         self.assertEqual(failed, [], failed)
         self.assertEqual(report["failed"], 0)
-        self.assertEqual(report["passed"], 10)
+        self.assertEqual(report["passed"], 11)
+        self.assertEqual(report["firmware"], {"A": "scripted demo1 build test-A", "B": "scripted demo1 build test-B"})
+        self.assertEqual(report["profile"], {"requested": "any", "wifi": {"A": False, "B": False}})
+        self.assertIsNone(report["ota"])
         self.assertEqual(report["skipped"], 0)
         self.assertEqual(report["code"], CODE)
         set_step = next(s for s in report["steps"] if s["name"] == "set-from-A")
         self.assertIn("latencyMs", set_step)
         self.assertTrue(all(isinstance(s["ms"], (int, float)) for s in report["steps"]))
 
-    def test_skip_reboot_leaves_nine_steps(self):
+    def test_skip_reboot_leaves_ten_steps(self):
         pair = ScriptedPair()
         report = h.run_steps(pair.a, pair.b, options=dict(FAST, skip_reboot=True))
-        self.assertEqual(len(report["steps"]), 9)
+        self.assertEqual(len(report["steps"]), 10)
         self.assertEqual(report["failed"], 0)
 
     def test_pairing_failure_skips_the_later_steps(self):
@@ -136,7 +180,7 @@ class HarnessTest(unittest.TestCase):
         self.assertEqual(by_name["set-from-A"]["detail"], "skipped: pair-on-B failed")
         self.assertEqual(report["failed"], 1)
         self.assertEqual(report["skipped"], 6)
-        self.assertEqual(report["passed"], 3)
+        self.assertEqual(report["passed"], 4)
 
     def test_a_silent_peer_fails_the_latency_step_with_the_timeout_in_the_detail(self):
         pair = ScriptedPair(quirks={"silent-peer"})
@@ -186,6 +230,187 @@ class HarnessTest(unittest.TestCase):
         code = h.main(["--list"], port_finder=lambda: ["/dev/cu.usbmodem1", "/dev/cu.usbmodem2"])
         self.assertEqual(code, 0)
 
+
+
+class ProfileTest(unittest.TestCase):
+    def step(self, report):
+        return next(s for s in report["steps"] if s["name"] == "network-profile")
+
+    def test_offline_profile_passes_when_neither_board_is_on_wifi(self):
+        pair = ScriptedPair()
+        report = h.run_steps(pair.a, pair.b, options=dict(FAST, skip_reboot=True, profile="offline"))
+        self.assertTrue(self.step(report)["ok"], self.step(report)["detail"])
+        self.assertEqual(report["profile"], {"requested": "offline", "wifi": {"A": False, "B": False}})
+        self.assertEqual(report["failed"], 0)
+
+    def test_offline_profile_fails_when_one_board_is_on_wifi_and_skips_the_rest(self):
+        pair = ScriptedPair(quirks={"wifi-on-B"})
+        report = h.run_steps(pair.a, pair.b, options=dict(FAST, skip_reboot=True, profile="offline"))
+        step = self.step(report)
+        self.assertFalse(step["ok"])
+        self.assertIn("B", step["detail"])
+        self.assertIn("wifi", step["detail"].lower())
+        self.assertTrue(next(s for s in report["steps"] if s["name"] == "pair-on-B")["skipped"])
+        self.assertEqual(report["profile"]["wifi"], {"A": False, "B": True})
+
+    def test_wifi_profile_needs_both_boards_on_wifi(self):
+        both = ScriptedPair(quirks={"wifi-both"})
+        report = h.run_steps(both.a, both.b, options=dict(FAST, skip_reboot=True, profile="wifi"))
+        self.assertTrue(self.step(report)["ok"], self.step(report)["detail"])
+        one = ScriptedPair(quirks={"wifi-on-B"})
+        report = h.run_steps(one.a, one.b, options=dict(FAST, skip_reboot=True, profile="wifi"))
+        self.assertFalse(self.step(report)["ok"])
+        self.assertIn("A", self.step(report)["detail"])
+
+    def test_any_profile_records_the_flags_without_judging(self):
+        pair = ScriptedPair(quirks={"wifi-on-B"})
+        report = h.run_steps(pair.a, pair.b, options=dict(FAST, skip_reboot=True))
+        self.assertTrue(self.step(report)["ok"])
+        self.assertEqual(report["profile"], {"requested": "any", "wifi": {"A": False, "B": True}})
+
+
+class GeneratedAppTest(unittest.TestCase):
+    def test_set_and_toggle_are_judged_by_sync_get_when_the_app_logs_nothing(self):
+        pair = ScriptedPair(quirks={"generated-app"})
+        report = h.run_steps(pair.a, pair.b, options=dict(FAST, skip_reboot=True))
+        by_name = {s["name"]: s for s in report["steps"]}
+        self.assertTrue(by_name["set-from-A"]["ok"], by_name["set-from-A"]["detail"])
+        self.assertIn("latencyMs", by_name["set-from-A"])
+        self.assertTrue(by_name["toggle-from-B"]["ok"], by_name["toggle-from-B"]["detail"])
+        self.assertEqual(report["failed"], 0)
+        self.assertFalse(any("[app]" in line for line in pair.b.transcript), "the scripted app logged nothing, as a generated one does")
+
+    def test_a_silent_peer_still_fails_by_value(self):
+        pair = ScriptedPair(quirks={"generated-app", "silent-peer"})
+        report = h.run_steps(pair.a, pair.b, options=dict(FAST, skip_reboot=True))
+        step = next(s for s in report["steps"] if s["name"] == "set-from-A")
+        self.assertFalse(step["ok"])
+        self.assertIn("sync get", step["detail"])
+
+    def test_expect_value_polls_sync_get_until_the_value_appears(self):
+        pair = ScriptedPair()
+        pair.state[pair.b]["k"] = "1"
+        ms = h.expect_value(pair.b, "k", "1", 0.5, dict(FAST))
+        self.assertIsInstance(ms, int)
+        with self.assertRaises(h.StepFailed) as caught:
+            h.expect_value(pair.b, "k", "2", 0.15, dict(FAST))
+        self.assertIn("k = 2", str(caught.exception))
+
+
+OTA_FAST = dict(FAST, skip_reboot=True, ota_job="job1", ota_pause_timeout_s=0.3, ota_offline_timeout_s=0.3, ota_reconnect_timeout_s=0.3, ota_poll_s=0.01)
+
+
+class OtaCoexistenceTest(unittest.TestCase):
+    def test_the_ota_step_follows_counters_clean_and_records_the_deployment(self):
+        pair = ScriptedPair()
+        client = FakeBackendClient(pair)
+        report = h.run_steps(pair.a, pair.b, options=dict(OTA_FAST, backend_client=client))
+        names = [s["name"] for s in report["steps"]]
+        self.assertEqual(names[-2:], ["counters-clean", "ota-coexistence"])
+        step = report["steps"][-1]
+        self.assertTrue(step["ok"], step["detail"])
+        self.assertEqual(client.calls, [("job1", ID_A)])
+        self.assertEqual(report["ota"]["deployment"], "dep1")
+        self.assertEqual(report["ota"]["device"], ID_A)
+        self.assertEqual(report["ota"]["value"], pair.state[pair.a]["demo.power"])
+        for key in ("pausedMs", "offlineMs", "reconnectMs"):
+            self.assertIsInstance(report["ota"][key], int)
+        self.assertEqual(report["failed"], 0)
+
+    def test_the_ota_step_fails_when_a_never_pauses(self):
+        pair = ScriptedPair(quirks={"ota-never-pauses"})
+        client = FakeBackendClient(pair)
+        report = h.run_steps(pair.a, pair.b, options=dict(OTA_FAST, backend_client=client))
+        step = report["steps"][-1]
+        self.assertEqual(step["name"], "ota-coexistence")
+        self.assertFalse(step["ok"])
+        self.assertIn("paused", step["detail"])
+        self.assertEqual(report["failed"], 1)
+
+    def test_the_ota_step_fails_when_the_backend_refuses(self):
+        pair = ScriptedPair()
+        client = FakeBackendClient(pair, response={"error": "Unknown build job1"})
+        report = h.run_steps(pair.a, pair.b, options=dict(OTA_FAST, backend_client=client))
+        step = report["steps"][-1]
+        self.assertFalse(step["ok"])
+        self.assertIn("Unknown build", step["detail"])
+
+    def test_without_a_job_there_is_no_ota_step_and_device_a_can_be_overridden(self):
+        pair = ScriptedPair()
+        report = h.run_steps(pair.a, pair.b, options=dict(FAST, skip_reboot=True))
+        self.assertNotIn("ota-coexistence", [s["name"] for s in report["steps"]])
+        client = FakeBackendClient(pair)
+        h.run_steps(pair.a, pair.b, options=dict(OTA_FAST, backend_client=client, device_a="ATECH-000000000001"))
+        self.assertEqual(client.calls, [("job1", "ATECH-000000000001")])
+
+
+class FlashBinTest(unittest.TestCase):
+    PORTS = "/dev/cu.usbserial-1,/dev/cu.usbserial-2"
+
+    def test_flash_bin_writes_each_image_to_the_app_slot_before_the_run(self):
+        calls = []
+
+        def flasher(port, path, offset):
+            calls.append((port, path, offset))
+            return True
+
+        with tempfile.TemporaryDirectory() as tmp:
+            code = h.main(["--ports", self.PORTS, "--flash-bin", "left.bin,right.bin", "--report-dir", tmp, "--settle", "0"],
+                          board_factory=scripted_factory([]), flasher=flasher, boot_wait_s=0)
+            self.assertEqual(code, 0)
+            run = os.listdir(tmp)[0]
+            with open(os.path.join(tmp, run, "report.json")) as f:
+                report = json.load(f)
+        self.assertEqual(calls, [("/dev/cu.usbserial-1", "left.bin", "0x10000"), ("/dev/cu.usbserial-2", "right.bin", "0x10000")])
+        self.assertEqual(report["flashed"], {"A": "left.bin", "B": "right.bin"})
+
+    def test_a_failed_flash_stops_before_the_run(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            code = h.main(["--ports", self.PORTS, "--flash-bin", "left.bin,right.bin", "--report-dir", tmp],
+                          board_factory=scripted_factory([]), flasher=lambda port, path, offset: False, boot_wait_s=0)
+            self.assertEqual(code, 1)
+            self.assertEqual(os.listdir(tmp), [], "no run report when flashing failed")
+
+    def test_flash_bin_needs_one_image_per_board_and_ota_build_needs_a_backend(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertEqual(h.main(["--ports", self.PORTS, "--flash-bin", "only.bin", "--report-dir", tmp],
+                                    board_factory=scripted_factory([]), flasher=lambda *a: True, boot_wait_s=0), 1)
+            self.assertEqual(h.main(["--ports", self.PORTS, "--ota-build", "job1", "--report-dir", tmp],
+                                    board_factory=scripted_factory([]), boot_wait_s=0), 1)
+
+    def test_main_wires_the_profile_and_the_backend_client(self):
+        made = []
+        clients = []
+
+        def client_factory(url, key):
+            clients.append((url, key))
+            return FakeBackendClient(made[0])
+
+        factory = scripted_factory(made)
+        with tempfile.TemporaryDirectory() as tmp:
+            code = h.main(["--ports", self.PORTS, "--report-dir", tmp, "--settle", "0", "--profile", "offline",
+                           "--ota-build", "job7", "--backend", "http://localhost:3000", "--backend-key", "k"],
+                          board_factory=factory, backend_client_factory=client_factory, boot_wait_s=0)
+            self.assertEqual(code, 0)
+            run = os.listdir(tmp)[0]
+            with open(os.path.join(tmp, run, "report.json")) as f:
+                report = json.load(f)
+        self.assertEqual(clients, [("http://localhost:3000", "k")])
+        self.assertEqual(report["profile"]["requested"], "offline")
+        self.assertEqual(report["ota"]["build"], "job7")
+        self.assertIn("ota-coexistence", [s["name"] for s in report["steps"]])
+
+    def test_esptool_flash_command_targets_the_esp32s3_app_slot(self):
+        runs = []
+        ok = h.flash_bin("/dev/cu.usbserial-9", "image.bin", "0x10000", runner=lambda command: runs.append(command) or 0, esptool="esptool-x")
+        self.assertTrue(ok)
+        self.assertEqual(len(runs), 2, "erase otadata, then write the image")
+        self.assertEqual(runs[0][0], "esptool-x")
+        self.assertIn("erase_region", runs[0])
+        self.assertIn("0xE000", runs[0])
+        self.assertEqual(runs[1][-3:], ["write_flash", "0x10000", "image.bin"])
+        self.assertIn("esp32s3", runs[1])
+        self.assertIn("/dev/cu.usbserial-9", runs[1])
 
 
 class FakeSerialModule:
