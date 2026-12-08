@@ -198,3 +198,27 @@
   .progress::after, .progress.indeterminate > div, .ai-backend::before { animation: none !important; }
   .progress > div { transition-duration: .01ms !important; }
 }
+
+/* Multi-board project panel (atech-projects.js): plan preview, one row per role, group deployment. */
+.projects { margin-top: 20px; }
+.projects .hint { margin: 0; }
+.projects h3, .projects h4 { margin: 10px 0 4px; font-size: 14px; }
+.project-preview { margin-top: 12px; display: grid; gap: 10px; }
+.project-boards, .project-roles, .project-list { display: grid; gap: 8px; margin-top: 10px; }
+.project-board, .project-role, .project-item { display: grid; gap: 6px; padding: 10px 12px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface-2); }
+.project-role-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.project-role-head strong { font-size: 14px; }
+.project-role-head .spacer { flex: 1; }
+.project-role .progress { margin: 0; }
+.project-pick { display: grid; gap: 4px; }
+.project-pick select { max-width: 100%; }
+.project-chips { display: flex; flex-wrap: wrap; gap: 6px; }
+.project-contract table { width: 100%; border-collapse: collapse; font-size: 13px; }
+.project-contract th, .project-contract td { text-align: left; padding: 4px 6px; border-bottom: 1px solid var(--border); }
+.project-contract th { color: var(--muted); font-weight: 500; }
+.project-connectivity { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px; }
+.project-phases span { white-space: nowrap; }
+.project-item { text-align: left; cursor: pointer; font: inherit; color: var(--text); }
+.project-item:hover { border-color: var(--border-strong); }
+.project-item.selected { border-color: var(--ink); }
+#projectStatus[hidden], #projectDeployStatus[hidden] { display: none; }

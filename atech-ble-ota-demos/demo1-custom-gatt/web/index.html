@@ -256,6 +256,43 @@
       </li>
     </ol>
 
+    <section id="projectsPanel" class="card projects" aria-labelledby="projects-heading" hidden>
+      <div class="card-head">
+        <h2 id="projects-heading">Multi-board project</h2>
+        <span id="projectBadge" class="badge neutral">Idle</span>
+      </div>
+      <p class="hint">Describe what two or more boards should do together. The planner proposes the boards, their roles and what they share over ESP-NOW; each board's application is generated and compiled, the boards you assign are flashed one after the other, and the project is checked talking to itself.</p>
+      <textarea id="projectPrompt" class="ai-prompt" rows="3" placeholder="Connect two boards over ESP-NOW. Pressing the button on Board A should toggle the LED on Board B."></textarea>
+      <div class="actions">
+        <button id="projectPlan" class="btn secondary" type="button">Plan</button>
+        <button id="projectCreate" class="btn primary" type="button" disabled>Create and build</button>
+      </div>
+      <p id="projectStatus" class="state neutral" hidden></p>
+      <div id="projectPreview" class="project-preview" hidden>
+        <h3 id="projectPreviewName"></h3>
+        <div id="projectPreviewBoards" class="project-boards"></div>
+        <div id="projectPreviewContract" class="project-contract"></div>
+      </div>
+      <div id="projectProgress" class="progress working" role="progressbar" aria-label="Build progress of every board" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" hidden>
+        <div id="projectProgressBar"></div>
+      </div>
+      <div id="projectRoles" class="project-roles"></div>
+      <p id="projectAssignHint" class="hint" hidden></p>
+      <div class="actions">
+        <button id="projectFlash" class="btn primary" type="button" hidden>Flash the project</button>
+        <button id="projectRetry" class="btn secondary" type="button" hidden>Retry</button>
+      </div>
+      <p id="projectDeployStatus" class="state neutral" hidden></p>
+      <div id="projectDeployPhases" class="phases project-phases" hidden></div>
+      <div id="projectConnectivity" class="project-connectivity" hidden></div>
+      <p id="projectVerification" class="note" hidden></p>
+      <details id="projectDiagnostics" class="disclosure" hidden>
+        <summary>Diagnostics</summary>
+        <div class="disclosure-body"><div id="projectDiagLog" class="log" role="log"></div></div>
+      </details>
+      <div id="projectList" class="project-list"></div>
+    </section>
+
     <details id="bleConsole" class="disclosure section">
       <summary>Advanced</summary>
       <div class="disclosure-body grid">
@@ -353,6 +390,7 @@
   <script src="/shared/atech-identity.js?v=4"></script>
   <script src="/shared/atech-provision.js?v=1"></script>
   <script src="/shared/atech-sync.js?v=1"></script>
+  <script src="/shared/atech-projects.js?v=1"></script>
   <script src="/shared/atech-builder.js?v=6"></script>
   <script src="protocol.js?v=4"></script>
   <script src="app.js?v=4"></script>

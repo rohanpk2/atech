@@ -90,6 +90,8 @@ assert.match(app, /AtechSync\.STATUS_CHAR/, 'app.js must expose the board sync s
 assert.ok(html.indexOf('/shared/atech-sync.js') < html.indexOf('/shared/atech-builder.js'), 'the sync module must load before the builder');
 assert.match(html, /Board connections/, 'step 1 must carry the board connections block');
 assert.ok(html.indexOf('/shared/atech-provision.js') < html.indexOf('/shared/atech-builder.js'), 'the provisioning module must load before the builder');
+assert.ok(html.indexOf('/shared/atech-projects.js') > 0 && html.indexOf('/shared/atech-projects.js') < html.indexOf('/shared/atech-builder.js'),
+          'the projects module must load before the builder');
 assert.match(app, /window\.AtechDemo1Transport/, 'app.js must expose the transport for the builder');
 
 const installHtml = fs.readFileSync(path.join(__dirname, 'install.html'), 'utf8');

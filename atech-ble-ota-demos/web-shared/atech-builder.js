@@ -2077,6 +2077,9 @@
     renderDevice();
     refresh();
     checkBackend();
+    // Multi-board projects (atech-projects.js): one prompt, several boards, one group deployment. The
+    // panel reuses this module's api() (same origin, dashboard key) and polls like the hosted build.
+    if (root.AtechProjects) root.AtechProjects.mount({doc, win, api, apiUrl, usePolling, log, devices: () => state.devices, demo, pollMs});
     return {refresh, currentJob: () => state.job, checkBackend, refreshDevices, selectedDevice, effectiveMethod,
             chooseMethod: method => { state.method = method; refresh(); }, state};
   }
