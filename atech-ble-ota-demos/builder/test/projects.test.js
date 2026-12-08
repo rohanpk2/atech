@@ -197,7 +197,7 @@ test('a project has a secret group key that never leaves the store, and each rev
   const other = new ProjectStore({config, jobs}).create({name: 'Second', roles: ROLES, contract: CONTRACT});
   const otherDisk = JSON.parse(fs.readFileSync(path.join(config.buildsDir, 'projects', other.id, 'project.json'), 'utf8'));
   assert.notEqual(otherDisk.groupKey, onDisk.groupKey, 'every project gets its own key');
-  assert.deepEqual(created[0].buildSecrets, {groupKey: onDisk.groupKey, contractHash: revision.contractHash, members: 2});
+  assert.deepEqual(created[0].buildSecrets, {groupKey: onDisk.groupKey, contractHash: revision.contractHash, members: 2, roster: {left: '', right: ''}});
   assert.equal(created[0].project.groupKey, undefined, 'the job context itself carries no key');
   // A project from before group keys existed gets one when the store loads it.
   delete onDisk.groupKey;
@@ -257,4 +257,17 @@ test('the group key never appears in any prompt a role build sends to the model'
   for (const id of Object.values(jobs.list().reduce((m, j) => ({...m, [j.id]: j.id}), {}))) {
     assert.ok(!JSON.stringify(jobs.get(id)).includes(key));
   }
+});
+
+test('a role build carries the roster of the boards assigned when the revision was created', async () => {
+  const {projects, jobs} = makeStores({responses: [{name: 'Left', summary: 'l', code: DOORBELL_LEFT_CODE}, {name: 'Right', summary: 'r', code: DOORBELL_RIGHT_CODE}]});
+  const created = projects.create({name: 'Rostered', ownerId: 'alice', roles: [{role: 'left', demo: 1}, {role: 'right', demo: 1}], contract: DOORBELL_MANIFEST.contract});
+  projects.assign(created.id, 'left', 'ATECH-A1B2C3D4E5F6');
+  const seen = [];
+  const original = jobs.create.bind(jobs);
+  jobs.create = options => { seen.push(options); return original(options); };
+  const {done} = projects.createRevision(created.id, {prompt: 'doorbell'});
+  await done;
+  assert.deepEqual(seen[0].buildSecrets.roster, {left: 'ATECH-A1B2C3D4E5F6', right: ''});
+  assert.equal(seen[0].project.roster, undefined, 'the roster travels with the build secrets, not the prompt context');
 });

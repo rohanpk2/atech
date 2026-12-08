@@ -233,6 +233,12 @@ struct AtechSync::Impl : public SyncListener {
   char peerIds[MAX_PEERS][PEER_ID_CAP];
   char peerRoles[MAX_PEERS][PEER_ID_CAP];
   volatile size_t peerIdCount = 0;
+  // The last event received from a peer (the application check of a group deployment reads it).
+  char lastEventName[MAX_NAME + 1] = "";
+  char lastEventPayload[MAX_PAYLOAD + 1] = "";
+  uint8_t lastEventFrom[6] = {};
+  uint32_t lastEventMs = 0;
+  uint32_t eventsRx = 0;
 
   Impl() : session(engine), engine(session, *this), persistence(engine), discovery(engine, session, directory) {
     memset(line, 0, sizeof(line));
@@ -335,6 +341,15 @@ struct AtechSync::Impl : public SyncListener {
   }
 
   void onEvent(const EventInfo &event) override {
+    if (event.remote) {
+      ++eventsRx;
+      strncpy(lastEventName, event.name, MAX_NAME);
+      lastEventName[MAX_NAME] = 0;
+      strncpy(lastEventPayload, event.payload, MAX_PAYLOAD);
+      lastEventPayload[MAX_PAYLOAD] = 0;
+      memcpy(lastEventFrom, event.source, 6);
+      lastEventMs = millis();
+    }
     Notification n = {};
     n.kind = 1;
     n.remote = event.remote;
@@ -610,6 +625,21 @@ struct AtechSync::Impl : public SyncListener {
       json += '}';
     }
     json += F("],\"project\":"); json += projectJson();
+    json += F(",\"lastEvent\":");
+    if (!lastEventMs) {
+      json += F("null");
+    } else {
+      json += F("{\"name\":\""); json += jsonEscape(lastEventName);
+      json += F("\",\"payload\":\""); json += jsonEscape(lastEventPayload);
+      json += F("\",\"from\":\""); json += idString(lastEventFrom);
+      json += F("\",\"agoMs\":"); json += String(now - lastEventMs);
+      json += '}';
+    }
+    json += F(",\"heap\":"); json += String(ESP.getFreeHeap());
+    json += F(",\"minHeap\":"); json += String(ESP.getMinFreeHeap());
+    json += F(",\"link\":{\"kind\":\""); json += link ? link->name() : "none";
+    json += F("\",\"channel\":"); json += String(radio.channel);
+    json += '}';
     json += F(",\"state\":{");
     const SyncStore &store = engine.store();
     for (size_t i = 0; i < store.count(); ++i) {
@@ -639,6 +669,10 @@ struct AtechSync::Impl : public SyncListener {
     json += F(",\"rxOverflows\":"); json += String(radio.rxOverflows);
     json += F(",\"notifyOverflows\":"); json += String(notifyOverflows);
     json += F(",\"sendFailures\":"); json += String(counters.sendFailures);
+    json += F(",\"discoverRejected\":"); json += String(counters.discoverRejected);
+    json += F(",\"replays\":"); json += String(counters.replays);
+    json += F(",\"rosterRejected\":"); json += String(discovery.rosterRejected());
+    json += F(",\"eventsRx\":"); json += String(eventsRx);
     json += F("}}");
     return json;
   }
@@ -707,6 +741,7 @@ struct AtechSync::Impl : public SyncListener {
       json += F(",\"role\":\""); json += jsonEscape(membership.role);
       json += F("\"}");
     }
+    json += F(",\"link\":{\"kind\":\""); json += link ? link->name() : "none"; json += F("\"}");
     json += F(",\"state\":{");
     const SyncStore &store = engine.store();
     for (size_t i = 0; i < store.count(); ++i) {
@@ -913,6 +948,11 @@ bool AtechSync::begin(const AtechSyncConfig &config) {
   ProjectMembership::parse(config.projectId ? config.projectId : "", config.projectRev, config.projectRole ? config.projectRole : "",
                            config.projectKey ? config.projectKey : "", config.contractHash ? config.contractHash : "",
                            config.projectMembers, impl.membership);
+  if (impl.membership.valid && !ProjectMembership::parseRoster(config.projectRoster ? config.projectRoster : "", impl.membership)) {
+    Serial.println(F("[sync] project roster malformed; this image runs without project discovery"));
+    impl.membership.valid = false;
+  }
+  if (impl.membership.valid && config.projectMarker) Serial.printf("[sync] image %s\n", config.projectMarker);
   impl.adoptProject(millis());
   for (size_t i = 0; i < MAX_PEERS; ++i) {   // stored peers are reachable as soon as the link is
     const SyncPeer *peer = impl.engine.peer(i);

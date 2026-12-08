@@ -268,7 +268,8 @@ class ProjectStore {
       const job = this.jobs.create({
         demo: role.demo, prompt: role.prompt, deviceId: role.deviceId, ownerId: project.ownerId,
         project: {id: project.id, name: project.name, rev: revision.rev, role: role.role, roles, contract: revision.contract},
-        buildSecrets: {groupKey: project.groupKey, contractHash: revision.contractHash, members: project.roles.length},
+        buildSecrets: {groupKey: project.groupKey, contractHash: revision.contractHash, members: project.roles.length,
+                       roster: Object.fromEntries(revision.roles.map(r => [r.role, r.deviceId || '']))},
       });
       jobIds[role.role] = job.id;
     }

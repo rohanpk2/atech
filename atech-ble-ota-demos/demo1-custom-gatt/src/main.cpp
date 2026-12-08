@@ -92,6 +92,8 @@ constexpr char FIRMWARE_INFO[] =
     "Atech demo1 / v" ATECH_STR(ATECH_APP_VERSION) " / " ATECH_APP_NAME;
 // Embedded so the backend can prove a firmware.bin belongs to its build job.
 constexpr char BUILD_MARKER[] = "ATECH-BUILD:" ATECH_BUILD_ID;
+// Embedded so a flashing tool (and the simulated board) can read a role image's project off the binary.
+constexpr char PROJECT_MARKER[] = "ATECH-PROJECT:" ATECH_PROJECT_ID ":" ATECH_STR(ATECH_PROJECT_REV) ":" ATECH_PROJECT_ROLE;
 // Embedded so a receiving board can refuse an image built for another board.
 constexpr char TARGET_MARKER[] = "ATECH-TARGET:" ATECH_TARGET_DEVICE_ID;
 
@@ -580,6 +582,8 @@ void setup() {
   syncConfig.projectKey = ATECH_PROJECT_KEY;
   syncConfig.contractHash = ATECH_CONTRACT_HASH;
   syncConfig.projectMembers = ATECH_PROJECT_MEMBERS;
+  syncConfig.projectRoster = ATECH_PROJECT_ROSTER;
+  syncConfig.projectMarker = PROJECT_MARKER;
   if (!boardSync.begin(syncConfig)) {
     Serial.printf("Board sync initialization failed: %s\n", boardSync.lastError().c_str());
   }

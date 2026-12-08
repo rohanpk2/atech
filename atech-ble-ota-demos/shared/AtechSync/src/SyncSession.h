@@ -69,6 +69,9 @@ private:
     uint8_t mac[6];
     uint8_t salt[4];
     uint64_t counter;
+    uint8_t oldSalts[4][4];   // salts of the sender's previous boots: a frame under one of them is a replay
+    uint8_t oldCount;
+    uint8_t oldNext;
   };
   bool acceptIv(const uint8_t from[6], const uint8_t *iv);
 

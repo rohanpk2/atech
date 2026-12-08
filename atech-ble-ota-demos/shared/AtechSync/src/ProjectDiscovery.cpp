@@ -61,6 +61,45 @@ bool ProjectMembership::parse(const char *idHex, uint16_t rev, const char *role,
   return true;
 }
 
+bool ProjectMembership::parseRoster(const char *text, ProjectMembership &out) {
+  out.rosterCount = 0;
+  memset(out.roster, 0, sizeof out.roster);
+  if (!text || !text[0]) return true;
+  const char *p = text;
+  while (*p) {
+    const char *eq = strchr(p, '=');
+    const char *end = strchr(p, ';');
+    if (!end) end = p + strlen(p);
+    if (!eq || eq >= end || out.rosterCount >= MAX_PEERS) { out.rosterCount = 0; return false; }
+    const size_t roleLen = size_t(eq - p);
+    const size_t macLen = size_t(end - eq - 1);
+    if (roleLen == 0 || roleLen >= PEER_ID_CAP || macLen != 12) { out.rosterCount = 0; return false; }
+    RosterEntry &e = out.roster[out.rosterCount];
+    char hex[13];
+    memcpy(hex, eq + 1, 12);
+    hex[12] = 0;
+    if (!hexDecode(hex, e.mac, 6)) { out.rosterCount = 0; return false; }
+    memcpy(e.role, p, roleLen);
+    e.role[roleLen] = 0;
+    for (uint8_t i = 0; i < out.rosterCount; ++i) {
+      if (strcmp(out.roster[i].role, e.role) == 0 || memcmp(out.roster[i].mac, e.mac, 6) == 0) { out.rosterCount = 0; return false; }
+    }
+    ++out.rosterCount;
+    p = *end ? end + 1 : end;
+  }
+  return true;
+}
+
+const RosterEntry *ProjectMembership::rosterByRole(const char *role) const {
+  for (uint8_t i = 0; i < rosterCount; ++i) if (strcmp(roster[i].role, role) == 0) return &roster[i];
+  return nullptr;
+}
+
+const RosterEntry *ProjectMembership::rosterByAddress(const uint8_t mac[6]) const {
+  for (uint8_t i = 0; i < rosterCount; ++i) if (memcmp(roster[i].mac, mac, 6) == 0) return &roster[i];
+  return nullptr;
+}
+
 size_t ProjectDiscovery::encode(const ProjectMembership &m, uint8_t channel, const uint8_t nonce[8], uint8_t *out, size_t cap) {
   const size_t roleLen = strlen(m.role);
   if (roleLen == 0 || roleLen >= PEER_ID_CAP || cap < DISCOVER_FIXED + roleLen) return 0;
@@ -106,7 +145,7 @@ void ProjectDiscovery::derivePairKey(const uint8_t groupKey[KEY_BYTES], const ui
 
 ProjectDiscovery::ProjectDiscovery(SyncEngine &engine, SyncSession &session, PeerDirectory &directory)
     : _engine(engine), _session(session), _directory(directory), _random(nullptr), _nextBroadcastMs(0),
-      _broadcasts(0), _discovered(0), _rejected(0) {
+      _broadcasts(0), _discovered(0), _rejected(0), _rosterRejected(0) {
   memset(&_membership, 0, sizeof _membership);
   memset(&_incompatible, 0, sizeof _incompatible);
 }
@@ -143,9 +182,28 @@ bool ProjectDiscovery::complete() const {
   return confirmed + 1 >= _membership.members;
 }
 
+// The roster's two rules: a role named in the roster belongs to that board alone; a board named in the
+// roster has that role alone. When every seat is named, an unlisted board is nobody.
+bool ProjectDiscovery::rosterAllows(const uint8_t from[6], const char *role) const {
+  const ProjectMembership &m = _membership;
+  if (!m.rosterCount) return true;
+  const RosterEntry *byRole = m.rosterByRole(role);
+  if (byRole && memcmp(byRole->mac, from, 6) != 0) return false;
+  const RosterEntry *byAddress = m.rosterByAddress(from);
+  if (byAddress && strcmp(byAddress->role, role) != 0) return false;
+  if (!byAddress && m.rosterComplete()) return false;
+  return true;
+}
+
+bool ProjectDiscovery::rosterAllowsAddress(const uint8_t from[6]) const {
+  const ProjectMembership &m = _membership;
+  return !m.rosterCount || m.rosterByAddress(from) != nullptr || !m.rosterComplete();
+}
+
 bool ProjectDiscovery::pairKeyFor(const uint8_t from[6], uint8_t out[KEY_BYTES]) const {
   if (!_membership.valid || !from || memcmp(from, _engine.mac(), 6) == 0) return false;
   if (_incompatible.present && memcmp(_incompatible.mac, from, 6) == 0) return false;
+  if (!rosterAllowsAddress(from)) return false;
   derivePairKey(_membership.key, _engine.mac(), from, out);
   return true;
 }
@@ -183,6 +241,7 @@ void ProjectDiscovery::onDiscover(const uint8_t from[6], const uint8_t *body, si
     if (peer) _engine.unpair(from, nowMs);   // two revisions of one project never operate together
     return;
   }
+  if (!rosterAllows(from, d.role)) { ++_rosterRejected; return; }   // a member claiming a seat that is not its own
   if (_incompatible.present && memcmp(_incompatible.mac, from, 6) == 0) _incompatible.present = false;   // compatible again
   _directory.bindRole(from, d.role);
   if (peer && peer->confirmed) return;        // already paired: nothing to do

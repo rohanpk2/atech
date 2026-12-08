@@ -250,7 +250,7 @@ test('a failed job also releases the workspace', async () => {
 test('a role build bakes its project membership into the workspace but never into the job record', async () => {
   const contract = {keys: [{key: 'demo.power', type: 'bool', writers: ['left', 'right'], readers: ['left', 'right']}], events: []};
   const project = {id: 'a1b2c3d4e5f6', name: 'Doorbell', rev: 2, role: 'left', roles: [{role: 'left', demo: 1}, {role: 'right', demo: 1}], contract};
-  const secrets = {groupKey: '00112233445566778899aabbccddeeff', contractHash: 'DEADBEEF', members: 2};
+  const secrets = {groupKey: '00112233445566778899aabbccddeeff', contractHash: 'DEADBEEF', members: 2, roster: {left: 'ATECH-A1B2C3D4E5F6', right: 'ATECH-A1B2C3D4E5F7'}};
   const good = {name: 'Left', summary: 's', code: GOOD_CODE.replace('led.set(0, 0, 40);', 'atech::sync::setBool("demo.power", true);')};
   const {store, workspace, config} = makeStore({responses: [good]});
   const job = store.create({demo: 1, prompt: 'Toggle', project, buildSecrets: secrets});
@@ -258,7 +258,8 @@ test('a role build bakes its project membership into the workspace but never int
   const done = await store.run(job.id);
   assert.equal(done.state, 'ready', done.error);
   const meta = workspace.prepared[0].meta;
-  assert.deepEqual(meta.project, {id: 'a1b2c3d4e5f6', rev: 2, role: 'left', members: 2, contractHash: 'DEADBEEF', groupKey: secrets.groupKey});
+  assert.deepEqual(meta.project, {id: 'a1b2c3d4e5f6', rev: 2, role: 'left', members: 2, contractHash: 'DEADBEEF', groupKey: secrets.groupKey,
+                                   roster: {left: 'ATECH-A1B2C3D4E5F6', right: 'ATECH-A1B2C3D4E5F7'}});
   const record = fs.readFileSync(path.join(config.buildsDir, 'jobs', job.id, 'meta.json'), 'utf8');
   assert.ok(!record.includes(secrets.groupKey), 'the persisted job record never holds the group key');
   assert.equal(JSON.stringify(store.get(job.id)).includes(secrets.groupKey), false);

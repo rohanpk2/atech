@@ -280,6 +280,7 @@ class JobStore {
                         id: job.project.id, rev: job.project.rev, role: job.project.role,
                         members: secrets && secrets.members != null ? secrets.members : (Array.isArray(job.project.roles) ? job.project.roles.length : 0),
                         contractHash: secrets ? secrets.contractHash || '' : '', groupKey: secrets ? secrets.groupKey || '' : '',
+                        roster: secrets && secrets.roster && typeof secrets.roster === 'object' ? {...secrets.roster} : {},
                       } : null};
         const {dir, lock} = await deps.prepareWorkspace(job.demo, {code: generated.code, meta}, {config, slot: job.id});
         workspaceHeld = true;

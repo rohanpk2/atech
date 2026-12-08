@@ -266,6 +266,18 @@ test('two real processes racing for a stale workspace lock: exactly one wins', a
   }
 });
 
+test('renderAppBuildHeader bakes the roster of assigned boards and nothing when none is assigned', () => {
+  const base = {buildId: 'b1', appName: 'A', appVersion: 3, targetDeviceId: 'ATECH-A1B2C3D4E5F6'};
+  const project = {id: 'a1b2c3d4e5f6', rev: 1, role: 'left', members: 2, contractHash: 'DEADBEEF', groupKey: '00112233445566778899aabbccddeeff'};
+  assert.match(renderAppBuildHeader({...base, project: {...project, roster: {left: 'ATECH-A1B2C3D4E5F6', right: 'ATECH-A1B2C3D4E5F7'}}}),
+               /#define ATECH_PROJECT_ROSTER "left=A1B2C3D4E5F6;right=A1B2C3D4E5F7"/);
+  assert.match(renderAppBuildHeader({...base, project: {...project, roster: {left: 'ATECH-A1B2C3D4E5F6', right: ''}}}),
+               /#define ATECH_PROJECT_ROSTER "left=A1B2C3D4E5F6"/, 'an unassigned role is left out');
+  assert.match(renderAppBuildHeader({...base, project}), /#define ATECH_PROJECT_ROSTER ""/);
+  assert.match(renderAppBuildHeader({...base, project: {...project, roster: {left: 'garbage'}}}), /#define ATECH_PROJECT_ROSTER ""/, 'a malformed id is left out');
+  assert.match(renderAppBuildHeader(base), /#define ATECH_PROJECT_ROSTER ""/);
+});
+
 test('renderAppBuildHeader writes the project membership for a role build and empty values otherwise', () => {
   const header = renderAppBuildHeader({buildId: 'ab12cd34', appName: 'Left', appVersion: 7, targetDeviceId: 'ATECH-AABBCCDDEEFF',
     project: {id: 'a1b2c3d4e5f6', rev: 2, role: 'left', members: 2, contractHash: 'deadbeef', groupKey: '00112233445566778899aabbccddeeff'}});
