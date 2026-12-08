@@ -111,7 +111,7 @@
     if (!panel || typeof api !== 'function') return null;
     const timers = win || root;
     const state = {projects: [], project: null, rev: null, revision: null, manifest: null, prompt: '', group: null, busy: false,
-                   revisionTimer: null, groupTimer: null, rows: new Map(), transports: [], registryOk: false, transport: '', mode: 'single'};
+                   revisionTimer: null, groupTimer: null, rows: new Map(), transports: [], registryOk: false, transport: '', mode: 'single', boardsSignature: null, boardsTimer: null};
     const MODE_KEY = `atechMode${demo}`;
     const json = body => ({method: 'POST', headers: {'content-type': 'application/json'}, body: JSON.stringify(body)});
     const el = (tag, className, text) => {
@@ -170,7 +170,9 @@
     }
 
     // The board cards follow the registry only while the multi-board flow is on screen.
-    function onModeChanged() {}
+    function onModeChanged() {
+      if (state.mode === 'multi') { renderBoards(true); startBoardsPolling(); } else stopBoardsPolling();
+    }
 
     // ---------------------------------------------------------------- connections (the transport registry)
     function transportNamed(id) {
@@ -456,6 +458,7 @@
       $('projectPrompt').value = (project.plan && project.plan.prompt) || $('projectPrompt').value;
       renderPreview(state.manifest);
       renderRoles();
+      renderBoards(true);
       renderGroup();
       renderList();
     }
@@ -464,33 +467,150 @@
       return state.revision && state.revision.builds ? state.revision.builds[role] || null : null;
     }
 
-    // A Wi-Fi LAN project needs every board on a Wi-Fi network: a board that reports none is marked.
-    function deviceOptions(role) {
-      const wifiProject = Boolean(state.project && state.project.transport === 'wifi-lan');
-      const list = (devices() || []).filter(d => d && d.id && d.paired !== false && (!d.demo || !role.demo || Number(d.demo) === Number(role.demo)));
-      return list.map(d => {
-        const offWifi = wifiProject && d.identity && d.identity.wifi && d.identity.wifi.connected === false;
-        return {value: d.id, label: `${d.name && d.name !== d.id ? `${d.name} (${d.id})` : d.id}${d.online ? '' : ', offline'}${offWifi ? ', not on Wi-Fi' : ''}`};
-      });
+    // ---------------------------------------------------------------- the boards (step 3)
+    const ago = iso => (root.AtechBuilder && typeof root.AtechBuilder.formatAgo === 'function' ? root.AtechBuilder.formatAgo(iso) : String(iso || ''));
+
+    // The paired boards of this page's demo, plus a placeholder for an assigned board the registry no
+    // longer lists (it keeps its role until the user moves it).
+    function boardsForDemo() {
+      const list = (devices() || []).filter(d => d && d.id && d.paired !== false && (!d.demo || !demo || Number(d.demo) === Number(demo)));
+      const assignments = (state.project && state.project.assignments) || {};
+      for (const id of Object.values(assignments)) {
+        if (id && !list.some(d => d.id === id)) list.push({id, name: id, missing: true});
+      }
+      return list;
     }
 
-    function fillSelect(select, role) {
-      const assigned = (state.project.assignments || {})[role.role] || '';
-      const options = deviceOptions(role);
-      const signature = JSON.stringify([assigned, options]);
-      if (select.dataset.signature === signature) return;
-      select.dataset.signature = signature;
-      select.replaceChildren();
-      const none = el('option', '', 'Choose a board');
-      none.value = '';
-      select.append(none);
-      if (assigned && !options.some(o => o.value === assigned)) options.unshift({value: assigned, label: `${assigned} (not in the list)`});
-      for (const option of options) {
-        const node = el('option', '', option.label);
-        node.value = option.value;
-        select.append(node);
+    function roleOf(deviceId) {
+      const assignments = (state.project && state.project.assignments) || {};
+      return Object.keys(assignments).find(role => assignments[role] === deviceId) || '';
+    }
+
+    // A board can only run a role of its own demo; a board the page knows nothing about may run any.
+    function rolesFor(board) {
+      return ((state.project && state.project.roles) || []).filter(r => board.missing || !r.demo || !board.demo || Number(r.demo) === Number(board.demo));
+    }
+
+    function presenceLine(board, wifiProject) {
+      if (board.missing) return 'Not in the list of paired boards.';
+      const wifi = (board.identity && board.identity.wifi) || {};
+      let line;
+      if (board.simulated) line = board.online ? 'Online (simulated by the backend)' : 'Offline (simulated by the backend)';
+      else if (!board.online) line = 'Offline';
+      else if (board.via === 'cloud' || (board.cloud && board.cloud.registered && !board.host)) line = `Online via the cloud${board.cloud && board.cloud.lastSeenAt ? `, seen ${ago(board.cloud.lastSeenAt)}` : ''}`;
+      else if (wifi.connected !== false && wifi.ip) line = `Online over Wi-Fi at ${wifi.ip}`;
+      else line = 'Online';
+      if (wifiProject && wifi.connected === false) line += ', not on Wi-Fi';
+      return line;
+    }
+
+    // Everything a card shows, so a poll re-renders only on a change and never tears down an open picker.
+    function boardsSignature(boards) {
+      const project = state.project;
+      return JSON.stringify([(project.roles || []).map(r => [r.role, r.demo]), project.assignments || {}, project.transport, boards.map(b => {
+        const wifi = (b.identity && b.identity.wifi) || {};
+        return [b.id, b.name, b.online, b.simulated, b.via, b.missing, b.demo, wifi.connected, wifi.ip, b.cloud && b.cloud.lastSeenAt, b.cloud && b.cloud.registered, b.host];
+      })]);
+    }
+
+    function renderBoards(force = false) {
+      const container = $('projectBoards');
+      if (!state.project) { container.replaceChildren(); state.boardsSignature = null; renderAssignHint([]); return; }
+      const boards = boardsForDemo();
+      const signature = boardsSignature(boards);
+      if (!force && signature === state.boardsSignature) return;
+      state.boardsSignature = signature;
+      container.replaceChildren();
+      const wifiProject = state.project.transport === 'wifi-lan';
+      for (const board of boards) {
+        const card = el('div', `board-card${board.missing ? ' missing' : ''}`);
+        const head = el('div', 'board-name');
+        const dot = el('span', `dot ${board.missing ? 'unknown' : board.online ? 'online' : 'offline'}`);
+        dot.setAttribute('aria-hidden', 'true');
+        head.append(dot, el('strong', '', board.missing ? 'Unknown board' : (board.name && board.name !== board.id ? board.name : board.id)));
+        const pick = el('label');
+        pick.append(el('span', '', 'Runs'));
+        const select = el('select');
+        const none = el('option', '', 'No role');
+        none.value = '';
+        select.append(none);
+        for (const role of rolesFor(board)) {
+          const option = el('option', '', role.role);
+          option.value = role.role;
+          select.append(option);
+        }
+        const current = roleOf(board.id);
+        if (current && ![...select.options].some(o => o.value === current)) {
+          const option = el('option', '', current);
+          option.value = current;
+          select.append(option);
+        }
+        select.value = current;
+        select.addEventListener('change', () => { assignBoard(board.id, select.value); });
+        pick.append(select);
+        card.append(head, el('span', 'mono', board.id), el('span', 'presence', presenceLine(board, wifiProject)), pick);
+        container.append(card);
       }
-      select.value = assigned;
+      renderAssignHint(boards);
+    }
+
+    function renderAssignHint(boards) {
+      const hint = $('projectAssignHint');
+      const go = $('projectGoSingle');
+      go.hidden = true;
+      if (!state.project) { hint.textContent = 'Create the project first; the boards are assigned while the applications build.'; return; }
+      if (!boards.length) { hint.textContent = 'No paired boards yet. Connect a board in Single board mode, then come back.'; go.hidden = false; return; }
+      const assignments = state.project.assignments || {};
+      const roles = state.project.roles || [];
+      const elsewhere = roles.filter(r => r.demo && demo && Number(r.demo) !== Number(demo) && !assignments[r.role]);
+      const missing = roles.filter(r => !assignments[r.role] && !elsewhere.includes(r));
+      const parts = [];
+      if (missing.length) parts.push(`Give a board to ${words(missing.map(r => `"${r.role}"`))} before deploying.`);
+      for (const r of elsewhere) parts.push(`Role "${r.role}" is a Demo ${r.demo} board: assign it from the Demo ${r.demo} dashboard.`);
+      hint.textContent = parts.length ? parts.join(' ') : 'Every role has a board.';
+    }
+
+    // A board moves to a role: its previous role is cleared first, then the role is taken (a role held
+    // by another board moves to this one; the backend overwrites). "No role" clears the board's role.
+    async function assignBoard(deviceId, role) {
+      if (!state.project) return;
+      const previous = roleOf(deviceId);
+      const post = body => api(`/api/projects/${state.project.id}/assign`, json(body));
+      try {
+        if (previous && previous !== role) {
+          const cleared = await post({role: previous, deviceId: null});
+          const clearedBody = await readJson(cleared);
+          if (!cleared.ok) { setStatus(clearedBody.error || `The board could not be moved (HTTP ${cleared.status}).`, 'error'); renderBoards(true); return; }
+          state.project = clearedBody;
+        }
+        if (role) {
+          const response = await post({role, deviceId});
+          const body = await readJson(response);
+          if (!response.ok) { setStatus(body.error || `The board could not be assigned (HTTP ${response.status}).`, 'error'); renderBoards(true); return; }
+          state.project = body;
+        }
+        renderRoles();
+        renderList();
+        renderPreview(state.manifest);
+        renderBoards(true);
+        setStatus(role ? `${deviceId} will run the "${role}" application.` : `${deviceId} has no role.`, 'neutral');
+      } catch (error) { setStatus(`The board could not be assigned: ${error.message}`, 'error'); renderBoards(true); }
+    }
+
+    function startBoardsPolling() {
+      if (state.boardsTimer) return;
+      const tick = () => {
+        state.boardsTimer = null;
+        if (state.mode !== 'multi') return;
+        renderBoards();
+        state.boardsTimer = timers.setTimeout(tick, pollMs);
+      };
+      state.boardsTimer = timers.setTimeout(tick, pollMs);
+    }
+
+    function stopBoardsPolling() {
+      if (state.boardsTimer) timers.clearTimeout(state.boardsTimer);
+      state.boardsTimer = null;
     }
 
     function renderRoles() {
@@ -500,8 +620,8 @@
         container.replaceChildren();
         state.rows.clear();
         $('projectProgress').hidden = true;
-        $('projectAssignHint').hidden = true;
         $('projectFlash').hidden = true;
+        renderBoards(true);
         return;
       }
       const roles = project.roles || [];
@@ -519,14 +639,9 @@
           bar.setAttribute('aria-valuemax', '100');
           bar.append(el('div'));
           const stage = el('p', 'hint', '');
-          const pick = el('label', 'project-pick');
-          pick.append(el('span', 'hint', 'Board'));
-          const select = el('select');
-          select.addEventListener('change', () => { assign(role.role, select.value); });
-          pick.append(select);
-          row.append(head, bar, stage, pick);
+          row.append(head, bar, stage);
           container.append(row);
-          state.rows.set(role.role, {row, badge, bar, stage, select});
+          state.rows.set(role.role, {row, badge, bar, stage});
         }
       }
       let total = 0;
@@ -548,7 +663,6 @@
         parts.stage.textContent = build
           ? (buildState === 'failed' ? `Build failed: ${build.error || 'unknown error'}` : buildState === 'ready' ? `${build.appName || 'Application'} ready (build ${build.buildId || ''}).` : `${build.stage || BUILD_BADGES[buildState]}.`)
           : 'Waiting for the build to start.';
-        fillSelect(parts.select, role);
       }
       const overall = roles.length ? Math.round(total / roles.length) : 0;
       const progress = $('projectProgress');
@@ -560,6 +674,7 @@
         if (failed) setBadge('Build failed', 'error');
         else if (allReady) setBadge('Built', 'success');
       }
+      renderBoards();
       renderFlash();
       renderSteps();
     }
@@ -571,8 +686,7 @@
 
     function renderFlash() {
       const button = $('projectFlash');
-      const hint = $('projectAssignHint');
-      if (!state.project || !state.revision) { button.hidden = true; hint.hidden = true; return; }
+      if (!state.project || !state.revision) { button.hidden = true; return; }
       const roles = state.project.roles || [];
       const allReady = roles.every(r => (buildOf(r.role) || {}).state === 'ready');
       const validation = state.revision.validation || {ok: true};
@@ -580,26 +694,14 @@
       const running = Boolean(state.group && GROUP_RUNNING.includes(state.group.state));
       button.hidden = false;
       button.disabled = state.busy || running || !allReady || !validation.ok || missing.length > 0;
-      hint.hidden = false;
-      if (!allReady) hint.textContent = 'Flashing becomes available when every board\'s application is ready.';
-      else if (!validation.ok) hint.textContent = `The applications do not agree on the shared state: ${(validation.problems || []).map(p => p.message || p).join('; ')}`;
-      else if (missing.length) hint.textContent = `Assign a board to ${words(missing.map(r => `"${r}"`))} before flashing. Boards paired in step 1 are offered.`;
-      else if (running) hint.textContent = 'The project is being flashed.';
-      else hint.textContent = `Every role has a board. Flash the project to put revision ${state.rev} on ${roles.length} board${roles.length === 1 ? '' : 's'} and check that they talk.`;
-    }
-
-    async function assign(role, deviceId) {
-      if (!state.project) return;
-      try {
-        const response = await api(`/api/projects/${state.project.id}/assign`, json({role, deviceId: deviceId || null}));
-        const body = await readJson(response);
-        if (!response.ok) { setStatus(body.error || `The board could not be assigned (HTTP ${response.status}).`, 'error'); renderRoles(); return; }
-        state.project = body;
-        renderRoles();
-        renderList();
-        renderPreview(state.manifest);
-        setStatus(deviceId ? `${deviceId} will run the "${role}" application.` : `Role "${role}" has no board.`, 'neutral');
-      } catch (error) { setStatus(`The board could not be assigned: ${error.message}`, 'error'); }
+      if (state.group) return;   // the deployment's own line takes over
+      const status = $('projectDeployStatus');
+      status.hidden = false;
+      status.className = 'state neutral';
+      if (!allReady) status.textContent = 'Deploying becomes available when every application is ready.';
+      else if (!validation.ok) status.textContent = `The applications do not agree on the shared state: ${(validation.problems || []).map(p => p.message || p).join('; ')}`;
+      else if (missing.length) status.textContent = 'Give every role a board in step 3, then deploy.';
+      else status.textContent = `Every role has a board. Deploy to put version ${state.rev} on ${roles.length} board${roles.length === 1 ? '' : 's'} and check that they talk.`;
     }
 
     function startRevisionPolling() {
@@ -696,7 +798,7 @@
       if (!state.project) return;
       try {
         const response = await api(`/api/projects/${state.project.id}`);
-        if (response.ok) { state.project = await readJson(response); renderRoles(); renderList(); }
+        if (response.ok) { state.project = await readJson(response); renderRoles(); renderBoards(true); renderList(); }
       } catch (_) { /* the list is a convenience */ }
     }
 

@@ -17,7 +17,7 @@ const openWindows = [];
 test.after(() => { for (const w of openWindows) { try { w.close(); } catch (_) { /* ignore */ } } });
 const A = 'ATECH-A1B2C3D4E5F6';
 const B = 'ATECH-A1B2C3D4E5F7';
-const HOSTED = {apiBase: '', transport: 'poll', hosted: true, pollMs: 30};
+const HOSTED = {apiBase: '', transport: 'poll', hosted: true, pollMs: 30, devicePollMs: 30};
 const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
 const PROMPT = 'Connect two boards over ESP-NOW. Pressing the button on Board A should toggle the LED on Board B.';
 
@@ -236,19 +236,25 @@ for (const demo of [1, 2]) {
     assert.equal(doc.getElementById('projectProgress').hidden, false);
     assert.equal(doc.getElementById('projectProgressBar').style.width, '100%');
     assert.equal(doc.getElementById('projectBadge').textContent, 'Built');
-    assert.match(doc.getElementById('projectAssignHint').textContent, /assign/i);
+    assert.match(doc.getElementById('projectAssignHint').textContent, /Give a board to "left" and "right" before deploying/);
     assert.equal(doc.getElementById('projectFlash').disabled, true, 'nothing to flash before every role has a board');
 
-    const selects = doc.querySelectorAll('#projectRoles select');
-    assert.equal(selects.length, 2);
-    assert.ok([...selects[0].options].some(o => o.value === A), 'paired boards of this demo are offered');
-    selects[0].value = A;
-    selects[0].dispatchEvent(new window.Event('change'));
+    const boardCards = () => [...doc.querySelectorAll('#projectBoards .board-card')];
+    assert.equal(boardCards().length, 2, 'one card per paired board of this demo');
+    assert.match(boardCards()[0].textContent, /Board A[\s\S]*ATECH-A1B2C3D4E5F6[\s\S]*Online over Wi-Fi at 10\.0\.0\.5/);
+    assert.ok(boardCards()[0].querySelector('.dot.online'), 'presence is a dot and a word');
+    const runs = boardCards()[0].querySelector('select');
+    assert.deepEqual([...runs.options].map(o => o.textContent), ['No role', 'left', 'right']);
+    assert.equal(runs.value, '');
+    runs.value = 'left';
+    runs.dispatchEvent(new window.Event('change'));
     await wait(60);
     const assign = calls.find(c => c.url === '/api/projects/p1/assign');
     assert.ok(assign, 'assigning posts to the project');
     assert.deepEqual(assign.body, {role: 'left', deviceId: A});
     assert.equal(doc.getElementById('projectFlash').disabled, false, 'the fake answered with both roles assigned');
+    assert.equal(boardCards()[1].querySelector('select').value, 'right', 'the cards show the assignments the backend holds');
+    assert.match(doc.getElementById('projectAssignHint').textContent, /Every role has a board/);
     assert.deepEqual([...svg().querySelectorAll('text.node-sub')].map(t => t.textContent), ['Board A', 'Board B'], 'assigned boards are named on the drawing');
     assert.equal(doc.getElementById('projectStepAssign').dataset.state, 'done');
     assert.equal(doc.getElementById('projectStepDeploy').dataset.state, 'active');
@@ -442,10 +448,11 @@ test('a Bluetooth LE project: the choice reaches the planner, the hint names ran
   assert.match(doc.getElementById('projectPreviewBoards').textContent, /over Bluetooth LE/);
   doc.getElementById('projectCreate').click();
   await wait(150);
-  const selects = doc.querySelectorAll('#projectRoles select');
-  assert.ok(![...selects[0].options].some(o => /not on Wi-Fi/.test(o.textContent)), 'Bluetooth needs no Wi-Fi, so no board is marked');
-  selects[0].value = A;
-  selects[0].dispatchEvent(new window.Event('change'));
+  const bleCards = [...doc.querySelectorAll('#projectBoards .board-card')];
+  assert.ok(bleCards.every(c => !/not on Wi-Fi/.test(c.textContent)), 'Bluetooth needs no Wi-Fi, so no board is marked');
+  const bleRuns = bleCards[0].querySelector('select');
+  bleRuns.value = 'left';
+  bleRuns.dispatchEvent(new window.Event('change'));
   await wait(60);
   doc.getElementById('projectFlash').click();
   await wait(200);
@@ -492,12 +499,12 @@ test('a Wi-Fi LAN project: the choice reaches the planner, the preview names the
   assert.match(doc.getElementById('projectPreviewBoards').textContent, /over Wi-Fi LAN/);
   doc.getElementById('projectCreate').click();
   await wait(150);
-  const selects = doc.querySelectorAll('#projectRoles select');
-  const labels = [...selects[0].options].map(o => o.textContent);
-  assert.ok(labels.some(l => /Board B.*not on Wi-Fi/.test(l)), labels.join(' | '));
-  assert.ok(labels.some(l => /Board A/.test(l) && !/not on Wi-Fi/.test(l)));
-  selects[0].value = A;
-  selects[0].dispatchEvent(new window.Event('change'));
+  const wifiCards = [...doc.querySelectorAll('#projectBoards .board-card')];
+  assert.match(wifiCards[1].textContent, /Board B[\s\S]*not on Wi-Fi/, 'a Wi-Fi LAN project marks a board that reports no network');
+  assert.doesNotMatch(wifiCards[0].textContent, /not on Wi-Fi/);
+  const wifiRuns = wifiCards[0].querySelector('select');
+  wifiRuns.value = 'left';
+  wifiRuns.dispatchEvent(new window.Event('change'));
   await wait(60);
   doc.getElementById('projectFlash').click();
   await wait(200);
@@ -506,5 +513,117 @@ test('a Wi-Fi LAN project: the choice reaches the planner, the preview names the
   assert.match(diag, /left[\s\S]*wifi[\s\S]*10\.0\.0\.5/);
   assert.match(diag, /right[\s\S]*wifi[\s\S]*10\.0\.0\.6/);
   assert.equal(doc.getElementById('projectDiagnostics').hidden, false, 'link facts open the diagnostics');
+  assert.deepEqual(errors, [], errors.join(' | '));
+});
+
+// ---------------------------------------------------------------- the board cards
+function listedProject(overrides = {}, devices = DEVICES(1)) {
+  const p = project(1, overrides);
+  return {...MODE_ROUTES, '/api/devices': devices, '/api/projects': [p], '/api/projects/p1': p,
+          '/api/projects/p1/revisions/1': revisionView(1, 'ready', 'ready', {assignments: p.assignments}), '/api/group-deployments': []};
+}
+
+test('boards: moving a board to another role clears its old role first; an assigned board missing from the registry keeps its card', async () => {
+  const calls = [];
+  let current = project(1, {assignments: {left: A, right: B}});
+  const routes = {
+    ...listedProject({assignments: {left: A, right: B}}, {devices: [boardRecord(A, 'Board A', 1, '10.0.0.5')]}),
+    '/api/projects': [current], '/api/projects/p1': () => current,
+    '/api/projects/p1/assign': (init, body) => {
+      const next = {...current, assignments: {...current.assignments}};
+      if (body.deviceId) next.assignments[body.role] = body.deviceId; else delete next.assignments[body.role];
+      current = next;
+      return next;
+    },
+  };
+  const {doc, errors, window} = await bootDashboard(1, {routes, calls, hash: '#multi-board'});
+  doc.getElementById('projectList').querySelector('button').click();
+  await wait(100);
+  const cards = () => [...doc.querySelectorAll('#projectBoards .board-card')];
+  assert.equal(cards().length, 2, 'the registry board and the assigned board the registry no longer lists');
+  assert.match(cards()[1].textContent, /ATECH-A1B2C3D4E5F7[\s\S]*Not in the list of paired boards/);
+  assert.ok(cards()[1].classList.contains('missing'));
+  assert.equal(cards()[1].querySelector('select').value, 'right');
+  assert.equal(cards()[0].querySelector('select').value, 'left');
+  assert.equal(doc.getElementById('projectFlash').disabled, false, 'an assigned board that is missing still counts for the deploy gate');
+  const runs = cards()[0].querySelector('select');
+  runs.value = 'right';
+  runs.dispatchEvent(new window.Event('change'));
+  await wait(120);
+  assert.deepEqual(calls.filter(c => c.url === '/api/projects/p1/assign').map(c => c.body), [{role: 'left', deviceId: null}, {role: 'right', deviceId: A}]);
+  assert.equal(cards().length, 1, 'B holds no role any more and is not in the registry, so its card goes');
+  assert.equal(cards()[0].querySelector('select').value, 'right');
+  assert.match(doc.getElementById('projectAssignHint').textContent, /Give a board to "left" before deploying/);
+  assert.equal(doc.getElementById('projectFlash').disabled, true);
+  assert.deepEqual(errors, [], errors.join(' | '));
+});
+
+test('boards: offline and simulated boards read in words beside their dot; "No role" clears an assignment', async () => {
+  const calls = [];
+  const devices = DEVICES(1);
+  devices.devices[0].simulated = true;
+  devices.devices[1].online = false;
+  const routes = {...listedProject({assignments: {left: A}}, devices), '/api/projects/p1/assign': () => project(1)};
+  const {doc, errors, window} = await bootDashboard(1, {routes, calls, hash: '#multi-board'});
+  doc.getElementById('projectList').querySelector('button').click();
+  await wait(100);
+  const cards = [...doc.querySelectorAll('#projectBoards .board-card')];
+  assert.match(cards[0].textContent, /Online \(simulated by the backend\)/);
+  assert.ok(cards[0].querySelector('.dot.online'));
+  assert.match(cards[1].textContent, /Offline/);
+  assert.ok(cards[1].querySelector('.dot.offline'));
+  const runs = cards[0].querySelector('select');
+  assert.equal(runs.value, 'left');
+  runs.value = '';
+  runs.dispatchEvent(new window.Event('change'));
+  await wait(60);
+  assert.deepEqual(calls.find(c => c.url === '/api/projects/p1/assign').body, {role: 'left', deviceId: null});
+  assert.deepEqual(errors, [], errors.join(' | '));
+});
+
+test('boards: a role of the other demo cannot be given from this page and the hint says so', async () => {
+  const mixed = project(1);
+  mixed.roles[1].demo = 2;
+  const routes = {...listedProject(), '/api/projects': [mixed], '/api/projects/p1': mixed};
+  const {doc, errors} = await bootDashboard(1, {routes, hash: '#multi-board'});
+  doc.getElementById('projectList').querySelector('button').click();
+  await wait(100);
+  const cards = [...doc.querySelectorAll('#projectBoards .board-card')];
+  assert.deepEqual([...cards[0].querySelector('select').options].map(o => o.textContent), ['No role', 'left'], 'only roles of this demo are offered');
+  assert.match(doc.getElementById('projectAssignHint').textContent, /Role "right" is a Demo 2 board: assign it from the Demo 2 dashboard/);
+  assert.deepEqual(errors, [], errors.join(' | '));
+});
+
+test('boards: with no paired boards the hint offers the single-board mode', async () => {
+  const routes = listedProject({}, {devices: []});
+  const {doc, errors} = await bootDashboard(1, {routes, hash: '#multi-board'});
+  doc.getElementById('projectList').querySelector('button').click();
+  await wait(100);
+  assert.equal(doc.querySelectorAll('#projectBoards .board-card').length, 0);
+  assert.match(doc.getElementById('projectAssignHint').textContent, /No paired boards yet/);
+  assert.equal(doc.getElementById('projectGoSingle').hidden, false);
+  doc.getElementById('projectGoSingle').click();
+  assert.equal(doc.body.dataset.mode, 'single');
+  assert.deepEqual(errors, [], errors.join(' | '));
+});
+
+test('boards: the cards follow the registry while the multi-board flow is open, and catch up when it reopens', async () => {
+  let online = true;
+  const routes = {...listedProject(), '/api/devices': () => { const d = DEVICES(1); d.devices[0].online = online; return d; }};
+  const {doc, errors} = await bootDashboard(1, {routes, hash: '#multi-board'});
+  doc.getElementById('projectList').querySelector('button').click();
+  await wait(100);
+  const dotOf = () => doc.querySelector('#projectBoards .board-card .dot').className;
+  assert.equal(dotOf(), 'dot online');
+  online = false;
+  await wait(200);
+  assert.equal(dotOf(), 'dot offline', 'the card followed the registry');
+  doc.getElementById('modeSingle').click();
+  online = true;
+  await wait(200);
+  assert.equal(dotOf(), 'dot offline', 'nothing re-renders while the flow is off screen');
+  doc.getElementById('modeMulti').click();
+  await wait(20);
+  assert.equal(dotOf(), 'dot online', 'reopening the flow catches up');
   assert.deepEqual(errors, [], errors.join(' | '));
 });
