@@ -490,3 +490,41 @@ test('one prompt plans a project: preview without creating, then create and buil
     server.close();
   }
 });
+
+test('group deployment routes: deploy a revision, follow it, read the project state', async () => {
+  const {bootGroupFixture} = require('./group-fixture');
+  const f = await bootGroupFixture({ownerId: null});   // no dashboard users: every route runs as 'local'
+  const server = createServer({config: f.config, jobs: f.jobs, devices: f.devices, deployments: f.deployments, projects: f.projects, groups: f.groups,
+                               installer: {manifest: () => ({builds: []}), partFile: () => null, ensureBaseBuild: async () => ({dir: '/nowhere'})}});
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  const base = `http://127.0.0.1:${server.address().port}`;
+  const post = (p, body = {}) => fetch(base + p, {method: 'POST', headers: {'content-type': 'application/json'}, body: JSON.stringify(body)});
+  try {
+    assert.equal((await post(`/api/projects/${f.project.id}/revisions/9/deploy`)).status, 400);
+    const started = await post(`/api/projects/${f.project.id}/revisions/1/deploy`);
+    assert.equal(started.status, 202);
+    const {id, group} = await started.json();
+    assert.equal(group.state, 'queued');
+    assert.equal((await post(`/api/projects/${f.project.id}/revisions/1/deploy`)).status, 409, 'one group deployment per project at a time');
+    const events = await fetch(`${base}/api/group-deployments/${id}/events`);
+    assert.equal(events.headers.get('content-type'), 'text/event-stream');
+    const text = await events.text();
+    assert.match(text, /event: group/);
+    assert.match(text, /event: done/);
+    const final = await (await fetch(`${base}/api/group-deployments/${id}`)).json();
+    assert.equal(final.state, 'succeeded', JSON.stringify(final.steps.map(s => s.error)));
+    assert.equal(final.verification.connectivity.ok, true);
+    const list = await (await fetch(`${base}/api/group-deployments?project=${f.project.id}`)).json();
+    assert.equal(list.length, 1);
+    const project = await (await fetch(`${base}/api/projects/${f.project.id}`)).json();
+    assert.equal(project.active.rev, 1);
+    assert.equal(project.mixed, false);
+    assert.equal((await post(`/api/group-deployments/${id}/retry`)).status, 400, 'nothing to retry');
+    assert.equal((await fetch(`${base}/api/group-deployments/nope`)).status, 404);
+    assert.equal((await post('/api/group-deployments/nope/abort')).status, 404);
+  } finally {
+    server.closeAllConnections();
+    server.close();
+    await f.stop();
+  }
+});

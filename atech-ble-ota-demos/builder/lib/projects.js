@@ -21,11 +21,23 @@ function clone(value) {
   return JSON.parse(JSON.stringify(value));
 }
 
-// What callers and the API see: everything but the group key.
+// What callers and the API see: everything but the group key, plus what runs on the boards:
+// `active` (the revision a group deployment last put on every board), `deployed` (per role, what
+// its board last received) and `mixed` (boards of this project run different revisions, or some
+// have a revision and others have none).
 function publicProject(project) {
   const copy = clone(project);
   delete copy.groupKey;
+  copy.active = project.active || null;
+  copy.deployed = project.deployed || {};
+  copy.mixed = mixedOf(project);
   return copy;
+}
+
+function mixedOf(project) {
+  const entries = Object.values(project.deployed || {});
+  if (!entries.length) return false;
+  return new Set(entries.map(e => e.rev)).size > 1 || entries.length < project.roles.length;
 }
 
 // The first 8 hex digits of SHA-256 over the canonical contract: the firmware's contract version.
@@ -227,6 +239,24 @@ class ProjectStore {
       roles: manifest.boards.map(b => ({role: b.role, prompt: b.prompt})),
     });
     return {project: publicProject(project), revision, builds, done};
+  }
+
+  // A group deployment put a role's build on its board.
+  recordDeployed(id, role, {rev, groupId, deviceId, buildId}) {
+    const project = this.lookup(id);
+    if (!project.roles.some(r => r.role === role)) throw new Error(`Unknown role "${role}" in project ${project.name}`);
+    project.deployed = project.deployed || {};
+    project.deployed[role] = {rev: Number(rev), groupId: String(groupId), deviceId: String(deviceId || ''), buildId: String(buildId || ''), at: new Date().toISOString()};
+    this.persist(project);
+    return publicProject(project);
+  }
+
+  // A group deployment put one revision on every board and verified it.
+  recordActive(id, {rev, groupId}) {
+    const project = this.lookup(id);
+    project.active = {rev: Number(rev), groupId: String(groupId), at: new Date().toISOString()};
+    this.persist(project);
+    return publicProject(project);
   }
 
   // Creates the jobs of a revision (none runs yet); throws before any job runs when one cannot be created.
