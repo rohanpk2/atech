@@ -18,6 +18,14 @@
   const GROUP_RUNNING = ['queued', 'deploying', 'verifying'];
   const GROUP_RETRYABLE = ['failed', 'cancelled', 'interrupted'];
   const BUILD_FINAL = ['ready', 'failed'];
+  // One plain sentence per connection the dashboard knows; the registry's summary serves any other id.
+  const TRANSPORT_BLURBS = Object.freeze({
+    'esp-now': 'Boards talk directly over the radio. No router.',
+    'wifi-lan': 'Boards talk over the Wi-Fi network they share.',
+    ble: 'Boards talk over Bluetooth, one connecting to the other.',
+  });
+  // What the cards show when the registry route is unavailable: the planner's own default.
+  const FALLBACK_TRANSPORTS = Object.freeze([{id: 'esp-now', name: 'ESP-NOW', maxBoards: 4, requiresWifi: false, requirements: [], whenToUse: '', summary: ''}]);
 
   // The intro line under the heading, per mode.
   const INTRO = {
@@ -31,7 +39,7 @@
     if (!panel || typeof api !== 'function') return null;
     const timers = win || root;
     const state = {projects: [], project: null, rev: null, revision: null, manifest: null, prompt: '', group: null, busy: false,
-                   revisionTimer: null, groupTimer: null, rows: new Map(), transports: [], transport: 'esp-now', mode: 'single'};
+                   revisionTimer: null, groupTimer: null, rows: new Map(), transports: [], registryOk: false, transport: '', mode: 'single'};
     const MODE_KEY = `atechMode${demo}`;
     const json = body => ({method: 'POST', headers: {'content-type': 'application/json'}, body: JSON.stringify(body)});
     const el = (tag, className, text) => {
@@ -93,40 +101,64 @@
     // The board cards follow the registry only while the multi-board flow is on screen.
     function onModeChanged() {}
 
-    // ---------------------------------------------------------------- transports and hardware status
+    // ---------------------------------------------------------------- connections (the transport registry)
     function transportNamed(id) {
       const found = state.transports.find(t => t.id === id);
-      return found ? found.name : (id === 'esp-now' ? 'ESP-NOW' : id === 'wifi-lan' ? 'Wi-Fi LAN' : String(id || 'ESP-NOW'));
+      return found ? found.name : (id === 'esp-now' ? 'ESP-NOW' : id === 'wifi-lan' ? 'Wi-Fi LAN' : id === 'ble' ? 'Bluetooth LE' : String(id || 'ESP-NOW'));
     }
 
+    // The hint repeats the registry's requirements word for word: they are the backend's statement
+    // of what a connection needs, not something the dashboard paraphrases.
     function renderTransportHint() {
-      const select = $('projectTransport');
-      const chosen = state.transports.find(t => t.id === select.value) || null;
-      state.transport = select.value || '';
-      $('projectTransportHint').textContent = chosen
-        ? `${chosen.name}: ${chosen.summary} Needs ${chosen.requirements.join('; ')}. ${chosen.whenToUse}`
-        : 'The planner picks the connection from your request (ESP-NOW unless the request asks for the Wi-Fi network). Choose one here to insist on it.';
+      const chosen = state.transports.find(t => t.id === state.transport) || null;
+      if (!chosen) {
+        $('projectTransportHint').textContent = 'The planner picks the connection from your request (ESP-NOW unless the request asks for the Wi-Fi network or Bluetooth). Choose one to insist on it.';
+        return;
+      }
+      const needs = (chosen.requirements || []).length ? `${chosen.name} needs ${chosen.requirements.join('; ')}.` : `${chosen.name}.`;
+      $('projectTransportHint').textContent = `${needs} ${chosen.whenToUse || ''}`.trim();
+    }
+
+    function chooseTransport(id) {
+      state.transport = state.transports.some(t => t.id === id) ? id : '';
+      for (const card of $('projectTransports').querySelectorAll('.method')) {
+        const on = card.dataset.transport === state.transport;
+        card.classList.toggle('selected', on);
+        card.setAttribute('aria-pressed', String(on));
+      }
+      renderTransportHint();
+    }
+
+    // Auto first, then one card per registry entry in the registry's order. Name, board limit and
+    // the Wi-Fi need come from the registry; the one-line blurb is the dashboard's for the ids it knows.
+    function renderTransportCards() {
+      const group = $('projectTransports');
+      group.replaceChildren();
+      const card = (id, name, blurb, facts) => {
+        const button = el('button', 'method');
+        button.type = 'button';
+        button.dataset.transport = id;
+        button.setAttribute('aria-pressed', 'false');
+        button.append(el('strong', '', name), el('small', '', [blurb, ...facts].filter(Boolean).join(' ')));
+        button.addEventListener('click', () => { chooseTransport(id); });
+        group.append(button);
+      };
+      card('', 'Auto', 'The planner picks the connection from your request.', []);
+      for (const t of state.transports) {
+        card(t.id, t.name, TRANSPORT_BLURBS[t.id] || t.summary || '', [t.maxBoards ? `Up to ${t.maxBoards} boards.` : '', t.requiresWifi ? 'Needs Wi-Fi.' : '']);
+      }
     }
 
     async function loadTransports() {
-      const select = $('projectTransport');
       try {
         const response = await api('/api/transports');
         const body = response.ok ? await readJson(response) : null;
         state.transports = Array.isArray(body) ? body.filter(t => t && t.id) : [];
       } catch (_) { state.transports = []; }
-      const options = state.transports.length ? state.transports : [{id: 'esp-now', name: 'ESP-NOW'}];
-      select.replaceChildren();
-      const any = el('option', '', 'Let the planner choose');
-      any.value = '';
-      select.append(any);
-      for (const t of options) {
-        const option = el('option', '', t.name);
-        option.value = t.id;
-        select.append(option);
-      }
-      select.value = '';
-      renderTransportHint();
+      state.registryOk = state.transports.length > 0;
+      if (!state.registryOk) state.transports = FALLBACK_TRANSPORTS.map(t => ({...t}));
+      renderTransportCards();
+      chooseTransport('');
     }
 
     // Hardware acceptance is the physical two-board runs' record, never a simulated result.
@@ -213,7 +245,7 @@
       setBadge('Planning', 'working');
       setStatus('Planning the boards, their roles and what they share.', 'working');
       try {
-        const chosenTransport = state.transport || $('projectTransport').value || '';
+        const chosenTransport = state.transport || '';
         const response = await api('/api/projects/plan', json(chosenTransport ? {prompt, dryRun: true, transport: chosenTransport} : {prompt, dryRun: true}));
         const body = await readJson(response);
         if (response.ok && body.manifest) {
@@ -710,7 +742,6 @@
     $('modeSingle').addEventListener('click', () => { setMode('single'); });
     $('modeMulti').addEventListener('click', () => { setMode('multi'); });
     $('projectGoSingle').addEventListener('click', () => { setMode('single'); });
-    $('projectTransport').addEventListener('change', renderTransportHint);
     $('projectPlan').addEventListener('click', () => { plan(); });
     $('projectCreate').addEventListener('click', () => { create(); });
     $('projectFlash').addEventListener('click', () => { flash(); });
@@ -726,7 +757,7 @@
     return {state, refresh: refreshList, select, plan, create, flash, retry, setMode};
   }
 
-  const api = Object.freeze({mount, BUILD_BADGES, GROUP_BADGES});
+  const api = Object.freeze({mount, BUILD_BADGES, GROUP_BADGES, TRANSPORT_BLURBS});
   root.AtechProjects = api;
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
 })(typeof globalThis !== 'undefined' ? globalThis : this);

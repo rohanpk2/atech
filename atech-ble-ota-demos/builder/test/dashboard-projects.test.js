@@ -168,15 +168,23 @@ for (const demo of [1, 2]) {
     const {doc, errors, window} = await bootDashboard(demo, {routes, calls, hash: '#multi-board'});
     assert.deepEqual(errors, [], errors.join(' | '));
     assert.equal(doc.getElementById('projectsPanel').hidden, false, 'the backend has project routes, so the panel shows');
-    const transport = doc.getElementById('projectTransport');
-    assert.deepEqual([...transport.options].map(o => o.value), ['', 'esp-now', 'wifi-lan', 'ble'], 'the planner chooses unless the user insists');
-    assert.equal(transport.value, '');
-    assert.match(doc.getElementById('projectTransportHint').textContent, /planner/i);
-    transport.value = 'esp-now';
-    transport.dispatchEvent(new window.Event('change'));
-    assert.match(doc.getElementById('projectTransportHint').textContent, /radio range/);
-    transport.value = '';
-    transport.dispatchEvent(new window.Event('change'));
+    const cards = () => [...doc.querySelectorAll('#projectTransports .method')];
+    assert.deepEqual(cards().map(c => c.dataset.transport), ['', 'esp-now', 'wifi-lan', 'ble'], 'Auto, then the registry in its order');
+    assert.deepEqual(cards().map(c => c.querySelector('strong').textContent), ['Auto', 'ESP-NOW', 'Wi-Fi LAN', 'Bluetooth LE']);
+    assert.equal(cards()[0].getAttribute('aria-pressed'), 'true', 'the planner chooses unless the user insists');
+    assert.ok(cards()[0].classList.contains('selected'));
+    assert.match(cards()[3].textContent, /Up to 3 boards/);
+    assert.match(cards()[2].textContent, /Needs Wi-Fi/);
+    assert.doesNotMatch(cards()[2].textContent, /UDP/, 'cards speak plainly');
+    assert.match(doc.getElementById('projectTransportHint').textContent, /planner picks/i);
+    cards()[1].click();
+    assert.equal(cards()[1].getAttribute('aria-pressed'), 'true');
+    assert.equal(cards()[0].getAttribute('aria-pressed'), 'false');
+    assert.match(doc.getElementById('projectTransportHint').textContent, /ESP-NOW needs boards within radio range/);
+    cards()[3].click();
+    assert.match(doc.getElementById('projectTransportHint').textContent, /Bluetooth range[\s\S]*three boards/);
+    cards()[0].click();
+    assert.equal(cards()[0].getAttribute('aria-pressed'), 'true');
     assert.match(doc.getElementById('projectHardwareStatus').textContent, /pending/i);
 
     doc.getElementById('projectPrompt').value = PROMPT;
@@ -322,6 +330,19 @@ test('a failed application check is shown apart from a healthy connection', asyn
 
 const MODE_ROUTES = {'/api/projects': [], '/api/transports': TRANSPORTS, '/api/hardware-acceptance': HARDWARE_PENDING};
 
+test('connection cards follow the registry: four entries give four cards, a failed registry gives Auto and ESP-NOW', async () => {
+  const four = [...TRANSPORTS, {id: 'thread', name: 'Thread', requiresWifi: false, maxBoards: 8, pairing: 'discovery', summary: 'Boards talk over a Thread mesh.',
+                                requirements: ['a Thread radio'], whenToUse: 'Rarely.'}];
+  const a = await bootDashboard(1, {routes: {...MODE_ROUTES, '/api/transports': four}, hash: '#multi-board'});
+  const aCards = [...a.doc.querySelectorAll('#projectTransports .method')];
+  assert.deepEqual(aCards.map(c => c.dataset.transport), ['', 'esp-now', 'wifi-lan', 'ble', 'thread']);
+  assert.match(aCards[4].textContent, /Thread mesh[\s\S]*Up to 8 boards/, 'an id the dashboard does not know shows the registry summary');
+  const b = await bootDashboard(1, {routes: {...MODE_ROUTES, '/api/transports': {status: 500, body: {error: 'x'}}}, hash: '#multi-board'});
+  assert.deepEqual([...b.doc.querySelectorAll('#projectTransports .method')].map(c => c.dataset.transport), ['', 'esp-now']);
+  assert.match(b.doc.getElementById('projectTransportHint').textContent, /planner picks/i);
+  assert.deepEqual(a.errors.concat(b.errors), []);
+});
+
 test('modes: the page boots single, the switch opens the multi-board flow, the choice is stored and the hash wins', async () => {
   const {doc, window, errors} = await bootDashboard(1, {routes: MODE_ROUTES});
   assert.equal(doc.body.dataset.mode, 'single');
@@ -392,10 +413,8 @@ test('a Bluetooth LE project: the choice reaches the planner, the hint names ran
     '/api/group-deployments': [],
   };
   const {doc, errors, window} = await bootDashboard(1, {routes, calls, hash: '#multi-board'});
-  const transport = doc.getElementById('projectTransport');
-  transport.value = 'ble';
-  transport.dispatchEvent(new window.Event('change'));
-  assert.match(doc.getElementById('projectTransportHint').textContent, /Bluetooth range[\s\S]*three boards/);
+  doc.querySelector('#projectTransports .method[data-transport="ble"]').click();
+  assert.match(doc.getElementById('projectTransportHint').textContent, /Bluetooth LE needs boards within Bluetooth range[\s\S]*three boards/);
   doc.getElementById('projectPrompt').value = PROMPT;
   doc.getElementById('projectPlan').click();
   await wait(60);
@@ -444,10 +463,8 @@ test('a Wi-Fi LAN project: the choice reaches the planner, the preview names the
   };
   const {doc, errors, window} = await bootDashboard(1, {routes, calls, hash: '#multi-board'});
   assert.match(doc.getElementById('projectHardwareStatus').textContent, /stock: pass[\s\S]*wifi-lan: fail/i);
-  const transport = doc.getElementById('projectTransport');
-  transport.value = 'wifi-lan';
-  transport.dispatchEvent(new window.Event('change'));
-  assert.match(doc.getElementById('projectTransportHint').textContent, /same Wi-Fi network/);
+  doc.querySelector('#projectTransports .method[data-transport="wifi-lan"]').click();
+  assert.match(doc.getElementById('projectTransportHint').textContent, /Wi-Fi LAN needs every board joined to the same Wi-Fi network/);
   doc.getElementById('projectPrompt').value = PROMPT;
   doc.getElementById('projectPlan').click();
   await wait(60);

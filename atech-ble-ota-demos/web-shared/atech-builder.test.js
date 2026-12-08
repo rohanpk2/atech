@@ -37,7 +37,7 @@ const KNOWN_IDS = new Set(['aiPrompt', 'aiBuild', 'aiStatus', 'aiBadge', 'aiSumm
   'projectFlash', 'projectRetry', 'projectDeployStatus', 'projectDeployPhases', 'projectConnectivity', 'projectVerification', 'projectDiagnostics',
   'projectDiagLog', 'projectList', 'projectApplication',
   // V4: the transport choice and its requirements, the link facts per board, the hardware acceptance status
-  'projectTransport', 'projectTransportHint', 'projectLinkDiag', 'projectHardwareStatus', 'sdkDocsLink',
+  'projectTransportHint', 'projectLinkDiag', 'projectHardwareStatus', 'sdkDocsLink',
   // final delivery: the two modes, the four-step multi-board flow, the topology, the board cards, the SDK card
   'introLine', 'modeSwitch', 'modeSingle', 'modeMulti', 'singleFlow', 'projectTitle', 'projectStepDescribe', 'projectStepPlan',
   'projectStepAssign', 'projectStepDeploy', 'projectTransports', 'projectTopology', 'projectTopologyNote', 'projectBoards', 'projectGoSingle',
