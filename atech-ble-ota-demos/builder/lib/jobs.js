@@ -70,6 +70,9 @@ class JobStore {
       ...deps,
     };
     this.jobs = new Map();
+    // Build-time secrets of project role jobs (the group key), kept in memory only: never in a job
+    // record, a snapshot or meta.json. A job interrupted by a restart is failed anyway.
+    this.secrets = new Map();
     this.subscribers = new Map();
     this.queue = Promise.resolve();
     this.jobsDir = path.join(config.buildsDir, 'jobs');
@@ -110,7 +113,8 @@ class JobStore {
   // project: for a build that is one role of a multi-board project (projects.js):
   // {id, name, rev, role, roles: [{role, demo}], contract}; the prompt gains the role's view of the
   // contract and the generated code is checked against it like the source policy.
-  create({demo, prompt, deviceId = '', ownerId = null, project = null}) {
+  // buildSecrets: {groupKey, contractHash, members} baked into that role's app_build.h only.
+  create({demo, prompt, deviceId = '', ownerId = null, project = null, buildSecrets = null}) {
     const demoNumber = Number(demo);
     if (!this.config.demos[demoNumber]) throw new Error(`Unknown demo "${demo}"; use 1 or 2`);
     const text = String(prompt ?? '').trim();
@@ -129,6 +133,7 @@ class JobStore {
       project: project ? JSON.parse(JSON.stringify(project)) : null,
     };
     this.jobs.set(id, job);
+    if (buildSecrets && typeof buildSecrets === 'object') this.secrets.set(id, {...buildSecrets});
     fs.mkdirSync(path.join(this.jobsDir, id), {recursive: true});
     this.persist(job);
     this.log(redactSecrets(`job ${id} demo ${demoNumber} queued: "${text.slice(0, 60)}"${text.length > 60 ? '...' : ''}`));
@@ -269,8 +274,13 @@ class JobStore {
         }
 
         this.update(job, {state: 'compiling', stage: 'Compiling with PlatformIO', violations: [], diagnostics: [], logTail: ''});
-        const meta = {buildId: job.buildId, appName: generated.name, appVersion: job.appVersion,
-                      targetDeviceId: job.deviceId};
+        const secrets = this.secrets.get(job.id) || null;
+        const meta = {buildId: job.buildId, appName: generated.name, appVersion: job.appVersion, targetDeviceId: job.deviceId,
+                      project: job.project ? {
+                        id: job.project.id, rev: job.project.rev, role: job.project.role,
+                        members: secrets && secrets.members != null ? secrets.members : (Array.isArray(job.project.roles) ? job.project.roles.length : 0),
+                        contractHash: secrets ? secrets.contractHash || '' : '', groupKey: secrets ? secrets.groupKey || '' : '',
+                      } : null};
         const {dir, lock} = await deps.prepareWorkspace(job.demo, {code: generated.code, meta}, {config, slot: job.id});
         workspaceHeld = true;
         if (lock && !heartbeat) heartbeat = deps.holdWorkspaceLock(lock);
@@ -315,6 +325,7 @@ class JobStore {
     } catch (error) {
       this.update(job, {state: 'failed', stage: 'Failed', error: redactSecrets(error.message || String(error)), firmware: null});
     } finally {
+      this.secrets.delete(job.id);
       if (heartbeat) heartbeat.stop();
       if (workspaceHeld) {
         await deps.releaseWorkspace(job.demo, {config, slot: job.id})

@@ -37,9 +37,11 @@ function parseSyncReport(text) {
   let parsed;
   try { parsed = JSON.parse(String(text)); } catch { return null; }
   if (!parsed || typeof parsed !== 'object') return null;
+  const project = parsed.project && typeof parsed.project === 'object' && !Array.isArray(parsed.project)
+    ? {id: String(parsed.project.id || ''), rev: Number(parsed.project.rev) || 0, role: String(parsed.project.role || '')} : null;
   return {paired: Boolean(parsed.paired), connected: Boolean(parsed.connected), peer: String(parsed.peer || ''),
           peerState: String(parsed.peerState || 'none'), code: String(parsed.code || ''),
-          state: parsed.state && typeof parsed.state === 'object' ? parsed.state : {}};
+          state: parsed.state && typeof parsed.state === 'object' ? parsed.state : {}, project};
 }
 
 // Fields a board sends with login and poll, as strings from a form body, normalized once.

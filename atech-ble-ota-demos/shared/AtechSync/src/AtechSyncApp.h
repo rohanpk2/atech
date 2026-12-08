@@ -67,6 +67,8 @@ const char *peerId();      // the first paired board's id, or "" when none
 bool ready();              // the sync module has started; callbacks may be registered before that and are kept
 size_t peerCount();        // paired boards, connected or not
 const char *peerIdAt(size_t index);   // the logical id of the index-th paired board, "" past the end
+const char *role();                   // this board's role in its multi-board project, "" on a stock image
+const char *peerRoleAt(size_t index); // the role of the index-th paired board, "" when unknown
 
 }  // namespace sync
 }  // namespace atech

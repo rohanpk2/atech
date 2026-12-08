@@ -26,3 +26,23 @@
 #ifndef ATECH_TARGET_DEVICE_ID
 #define ATECH_TARGET_DEVICE_ID ""
 #endif
+
+// Multi-board project membership of a role image (MULTI_BOARD_PROJECTS.md); a stock image has none.
+#ifndef ATECH_PROJECT_ID
+#define ATECH_PROJECT_ID ""
+#endif
+#ifndef ATECH_PROJECT_REV
+#define ATECH_PROJECT_REV 0
+#endif
+#ifndef ATECH_PROJECT_ROLE
+#define ATECH_PROJECT_ROLE ""
+#endif
+#ifndef ATECH_PROJECT_KEY
+#define ATECH_PROJECT_KEY ""
+#endif
+#ifndef ATECH_CONTRACT_HASH
+#define ATECH_CONTRACT_HASH ""
+#endif
+#ifndef ATECH_PROJECT_MEMBERS
+#define ATECH_PROJECT_MEMBERS 0
+#endif

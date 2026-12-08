@@ -20,6 +20,22 @@ function clone(value) {
   return JSON.parse(JSON.stringify(value));
 }
 
+// What callers and the API see: everything but the group key.
+function publicProject(project) {
+  const copy = clone(project);
+  delete copy.groupKey;
+  return copy;
+}
+
+// The first 8 hex digits of SHA-256 over the canonical contract: the firmware's contract version.
+function contractHashOf(contract) {
+  return crypto.createHash('sha256').update(JSON.stringify(normalizeContract(contract))).digest('hex').slice(0, 8).toUpperCase();
+}
+
+function newGroupKey() {
+  return crypto.randomBytes(16).toString('hex');
+}
+
 class ProjectStore {
   // jobs: the JobStore revisions build through; devices: the registry assignments are checked against.
   constructor({config = loadConfig(), jobs = null, devices = null} = {}) {
@@ -38,7 +54,12 @@ class ProjectStore {
       if (!fs.existsSync(file)) continue;
       try {
         const project = JSON.parse(fs.readFileSync(file, 'utf8'));
-        if (project && project.id === id) this.projects.set(id, project);
+        if (!project || project.id !== id) continue;
+        this.projects.set(id, project);
+        if (!/^[0-9a-f]{32}$/.test(String(project.groupKey || ''))) {   // a project from before group keys existed
+          project.groupKey = newGroupKey();
+          this.persist(project);
+        }
       } catch { /* ignore an unreadable project */ }
     }
   }
@@ -92,15 +113,18 @@ class ProjectStore {
     const project = {
       id: crypto.randomBytes(6).toString('hex'), name: text, ownerId: ownerId == null ? null : String(ownerId),
       roles: normalizedRoles, contract: normalizedContract, assignments: {}, revisions: [], createdAt: now, updatedAt: now,
+      // The project's group key: the secret its role images share so its boards find and pair with
+      // each other and no other project can join. Baked into each role build; never served.
+      groupKey: newGroupKey(),
     };
     this.projects.set(project.id, project);
     this.persist(project);
-    return clone(project);
+    return publicProject(project);
   }
 
   get(id) {
     const project = this.projects.get(String(id));
-    return project ? clone(project) : null;
+    return project ? publicProject(project) : null;
   }
 
   // The same visibility rule as builds and devices: the owner, anyone for an unowned project, and a
@@ -114,7 +138,7 @@ class ProjectStore {
     return [...this.projects.values()]
       .filter(project => this.canAccess(project.id, ownerId))
       .sort((a, b) => (a.createdAt < b.createdAt ? 1 : -1))
-      .map(project => clone(project));
+      .map(project => publicProject(project));
   }
 
   // deviceId null or '' clears the assignment.
@@ -130,7 +154,7 @@ class ProjectStore {
       project.assignments[role] = device;
     }
     this.persist(project);
-    return clone(project);
+    return publicProject(project);
   }
 
   // The revision record for a brief: one prompt per role (the role's own prompt when given, else the
@@ -152,7 +176,7 @@ class ProjectStore {
     });
     const revisionContract = contract == null ? project.contract : this.validateContractFor(contract, project.roles);
     return {rev: project.revisions.length + 1, prompt: text, roles: revisionRoles, contract: revisionContract,
-            builds: {}, createdAt: new Date().toISOString()};
+            contractHash: contractHashOf(revisionContract), builds: {}, createdAt: new Date().toISOString()};
   }
 
   // Appends a revision without building it (buildRevision() builds it later).
@@ -192,6 +216,7 @@ class ProjectStore {
       const job = this.jobs.create({
         demo: role.demo, prompt: role.prompt, deviceId: role.deviceId, ownerId: project.ownerId,
         project: {id: project.id, name: project.name, rev: revision.rev, role: role.role, roles, contract: revision.contract},
+        buildSecrets: {groupKey: project.groupKey, contractHash: revision.contractHash, members: project.roles.length},
       });
       jobIds[role.role] = job.id;
     }

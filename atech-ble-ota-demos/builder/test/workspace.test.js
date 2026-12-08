@@ -216,3 +216,25 @@ test('two real processes racing for one workspace lock: exactly one wins', async
   assert.ok(lock && lock.slot.startsWith('racer-'), 'the winner holds the lock');
   fs.rmSync(config.buildsDir, {recursive: true, force: true});
 });
+
+test('renderAppBuildHeader writes the project membership for a role build and empty values otherwise', () => {
+  const header = renderAppBuildHeader({buildId: 'ab12cd34', appName: 'Left', appVersion: 7, targetDeviceId: 'ATECH-AABBCCDDEEFF',
+    project: {id: 'a1b2c3d4e5f6', rev: 2, role: 'left', members: 2, contractHash: 'deadbeef', groupKey: '00112233445566778899aabbccddeeff'}});
+  assert.match(header, /#define ATECH_PROJECT_ID "A1B2C3D4E5F6"/);
+  assert.match(header, /#define ATECH_PROJECT_REV 2$/m);
+  assert.match(header, /#define ATECH_PROJECT_ROLE "left"/);
+  assert.match(header, /#define ATECH_PROJECT_MEMBERS 2$/m);
+  assert.match(header, /#define ATECH_CONTRACT_HASH "DEADBEEF"/);
+  assert.match(header, /#define ATECH_PROJECT_KEY "00112233445566778899aabbccddeeff"/);
+  const plain = renderAppBuildHeader({buildId: 'ab12cd34', appName: 'Blink', appVersion: 3, targetDeviceId: ''});
+  assert.match(plain, /#define ATECH_PROJECT_ID ""/);
+  assert.match(plain, /#define ATECH_PROJECT_REV 0$/m);
+  assert.match(plain, /#define ATECH_PROJECT_ROLE ""/);
+  assert.match(plain, /#define ATECH_PROJECT_MEMBERS 0$/m);
+  assert.match(plain, /#define ATECH_CONTRACT_HASH ""/);
+  assert.match(plain, /#define ATECH_PROJECT_KEY ""/);
+  const odd = renderAppBuildHeader({buildId: 'x', appName: 'x', appVersion: 3, targetDeviceId: '', project: {id: 'zz', rev: 'two', role: 'a"b', members: 9, contractHash: 'x', groupKey: 'nothex'}});
+  assert.match(odd, /#define ATECH_PROJECT_ID ""/, 'a malformed id is written empty, not as garbage');
+  assert.match(odd, /#define ATECH_PROJECT_REV 0$/m);
+  assert.match(odd, /#define ATECH_PROJECT_KEY ""/);
+});
