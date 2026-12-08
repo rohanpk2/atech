@@ -37,7 +37,7 @@ const KNOWN_IDS = new Set(['aiPrompt', 'aiBuild', 'aiStatus', 'aiBadge', 'aiSumm
   'projectFlash', 'projectRetry', 'projectDeployStatus', 'projectDeployPhases', 'projectConnectivity', 'projectVerification', 'projectDiagnostics',
   'projectDiagLog', 'projectList', 'projectApplication',
   // V4: the transport choice and its requirements, the link facts per board, the hardware acceptance status
-  'projectTransport', 'projectTransportHint', 'projectLinkDiag', 'projectHardwareStatus']);
+  'projectTransport', 'projectTransportHint', 'projectLinkDiag', 'projectHardwareStatus', 'sdkDocsLink']);
 const referenced = [...source.matchAll(/\$\('([^']+)'\)/g)].map(match => match[1]);
 assert.ok(referenced.length > 10, 'module must address the builder card by element id');
 assert.deepEqual(referenced.filter(id => !KNOWN_IDS.has(id)), [], 'every referenced id must be documented');
@@ -121,5 +121,18 @@ assert.match(projectsSource, /dryRun: true/, 'Plan previews without creating');
 assert.match(projectsSource, /\/api\/group-deployments\//, 'the group deployment is followed');
 assert.match(projectsSource, /\/retry/, 'a failed group can be retried');
 assert.doesNotMatch(projectsSource, /\.code\b/, 'no code on screen: the panel never reads a build\'s code');
+
+// Both dashboards carry a visible link to the connectivity SDK's documentation in the header, where it
+// shows whatever the backend offers (the project panel hides itself on a backend without projects).
+const SDK_README = 'https://github.com/rohanpk2/atech/blob/main/atech-ble-ota-demos/shared/AtechSync/README.md';
+for (const demo of ['demo1-custom-gatt', 'demo2-bleota-library']) {
+  const page = fs.readFileSync(path.join(__dirname, '..', demo, 'web', 'index.html'), 'utf8');
+  const header = page.slice(page.indexOf('<header class="topbar">'), page.indexOf('</header>'));
+  const link = header.match(/<a id="sdkDocsLink"[^>]*>/);
+  assert.ok(link, `${demo}: the header carries the SDK documentation link`);
+  assert.ok(link[0].includes(`href="${SDK_README}"`), `${demo}: the link points at the SDK README on GitHub`);
+  assert.ok(/target="_blank"/.test(link[0]) && /rel="noreferrer"/.test(link[0]), `${demo}: the link opens in a new tab without a referrer`);
+  assert.match(header, /<a id="sdkDocsLink"[^>]*>SDK docs<\/a>/, `${demo}: the link reads "SDK docs"`);
+}
 
 console.log('Atech builder UI structure tests passed');
