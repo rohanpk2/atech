@@ -398,8 +398,11 @@ struct AtechSync::Impl : public SyncListener {
     uint32_t storedHash = 0;
     const bool stored = persistence.loadProject(*storage, storedId, storedRev, storedHash);
     const bool same = stored && ProjectDiscovery::sameProject(membership, storedId, storedRev, storedHash);
-    if (stored && !same) {
-      Serial.println(F("[sync] project changed since the last boot; forgetting the previous project's peers and state"));
+    // A role image forgets peers that are not this project's (another project or revision, or a pairing
+    // made by hand before the image arrived); a stock image forgets a previous project's.
+    const bool forget = membership.valid ? !same : stored;
+    if (forget) {
+      Serial.println(F("[sync] project changed since the last boot; forgetting the previous peers and state"));
       ProjectDiscovery::forgetProject(engine, nowMs);
       persistence.markPeersDirty();
       storage->remove(SyncPersistence::STATE_KEY);

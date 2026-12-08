@@ -79,14 +79,24 @@ void SyncSession::onFrame(const uint8_t from[6], const uint8_t *frame, size_t le
     uint8_t body[MAX_BODY];
     size_t decoded = 0;
     if (!_hasDiscovery || !_discovery || !_sealer->unseal(_groupKey, frame, len, body, decoded)) { _counters.discoverRejected++; return; }
+    if (!acceptIv(from, frame + 5)) { _counters.replays++; return; }   // a recorded announcement is not a member speaking
     _discovery->onDiscover(from, body, decoded, nowMs);
+    return;
+  }
+  uint8_t body[MAX_BODY];
+  size_t decoded = 0;
+  // A member of this project pairs with the key both boards derive for the pair: its PAIR_REQ is
+  // accepted whether or not a manual pairing window is open, and leaves that window alone.
+  uint8_t derived[KEY_BYTES];
+  if (type == Type::PairReq && _hasDiscovery && _discovery && _discovery->pairKeyFor(from, derived) &&
+      _sealer->unseal(derived, frame, len, body, decoded)) {
+    if (!acceptIv(from, frame + 5)) { _counters.replays++; return; }
+    _engine.receivePairReq(from, derived, body, decoded, nowMs);
     return;
   }
   const uint8_t *key = peer ? peer->key : nullptr;
   if (!key && type == Type::PairReq && _engine.pairingOpen(nowMs)) key = _engine.pairingKey();
   if (!key) { _counters.unknownSenders++; return; }
-  uint8_t body[MAX_BODY];
-  size_t decoded = 0;
   if (!_sealer->unseal(key, frame, len, body, decoded)) {
     // A board we already know may be pairing again with a fresh code: its PAIR_REQ is sealed with
     // that code's key, not with the stored one.

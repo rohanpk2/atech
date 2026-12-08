@@ -130,15 +130,24 @@ void ProjectDiscovery::begin(const ProjectMembership &membership, uint32_t (*ran
   memset(&_incompatible, 0, sizeof _incompatible);
 }
 
+// A peer counts as a found member only once its role is known, so a pairing made by hand before the
+// project image arrived does not stop discovery from naming the roles.
 bool ProjectDiscovery::complete() const {
   if (!_membership.valid || _membership.members <= 1) return true;
   size_t confirmed = 0;
   for (size_t i = 0; i < MAX_PEERS; ++i) {
     const SyncPeer *peer = _engine.peer(i);
     if (!peer) break;
-    if (peer->confirmed) ++confirmed;
+    if (peer->confirmed && _directory.roleFor(peer->mac)[0] != 0) ++confirmed;
   }
   return confirmed + 1 >= _membership.members;
+}
+
+bool ProjectDiscovery::pairKeyFor(const uint8_t from[6], uint8_t out[KEY_BYTES]) const {
+  if (!_membership.valid || !from || memcmp(from, _engine.mac(), 6) == 0) return false;
+  if (_incompatible.present && memcmp(_incompatible.mac, from, 6) == 0) return false;
+  derivePairKey(_membership.key, _engine.mac(), from, out);
+  return true;
 }
 
 void ProjectDiscovery::tick(uint32_t nowMs, uint8_t channel) {
@@ -174,13 +183,14 @@ void ProjectDiscovery::onDiscover(const uint8_t from[6], const uint8_t *body, si
     if (peer) _engine.unpair(from, nowMs);   // two revisions of one project never operate together
     return;
   }
+  if (_incompatible.present && memcmp(_incompatible.mac, from, 6) == 0) _incompatible.present = false;   // compatible again
   _directory.bindRole(from, d.role);
   if (peer && peer->confirmed) return;        // already paired: nothing to do
   if (!peer) ++_discovered;
+  if (memcmp(_engine.mac(), from, 6) > 0) return;   // the higher address accepts the lower one's PAIR_REQ (SyncSession, pairKeyFor)
   uint8_t key[KEY_BYTES];
   derivePairKey(_membership.key, _engine.mac(), from, key);
-  if (memcmp(_engine.mac(), from, 6) > 0) _engine.openPairing(key, nowMs);            // the higher address accepts
-  else _engine.pairWith(from, key, d.channel, nowMs);                                  // the lower one requests
+  _engine.pairWith(from, key, d.channel, nowMs);    // the lower address requests
 }
 
 }  // namespace syncproto

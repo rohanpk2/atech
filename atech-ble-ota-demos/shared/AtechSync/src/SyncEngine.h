@@ -117,6 +117,9 @@ public:
 
   // ---- transport ----
   void receive(const uint8_t mac[6], Type type, const uint8_t *body, size_t len, uint32_t nowMs);
+  // A PAIR_REQ the transport authenticated under `key` (a project's derived per-pair key): the sender
+  // becomes a confirmed peer with that key, no pairing window needed, the manual window untouched.
+  void receivePairReq(const uint8_t mac[6], const uint8_t key[KEY_BYTES], const uint8_t *body, size_t len, uint32_t nowMs);
   void sendResult(const uint8_t mac[6], bool ok, uint32_t nowMs);   // MAC-layer send status, optional
   void tick(uint32_t nowMs);
   // Makes the next tick send a HELLO to every confirmed peer (after a channel change).
@@ -154,7 +157,7 @@ private:
   size_t queuedFor(int peerIndex) const;
   bool touch(SyncPeer &peer, uint32_t nowMs);
   bool seen(SyncPeer &peer, uint32_t msgId);
-  void handlePairReq(const uint8_t mac[6], const Message &m, uint32_t nowMs);
+  void handlePairReq(const uint8_t mac[6], const Message &m, uint32_t nowMs, const uint8_t *derivedKey = nullptr);
   void handleHello(int peerIndex, const Message &m, bool justConnected, uint32_t nowMs);
   void handleState(int peerIndex, const Message &m, uint32_t nowMs);
   void handleEvent(int peerIndex, const Message &m, uint32_t nowMs);

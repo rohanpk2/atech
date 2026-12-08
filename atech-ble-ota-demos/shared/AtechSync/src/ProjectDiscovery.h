@@ -4,8 +4,10 @@
 // members - 1 it broadcasts a DISCOVER frame, sealed under the group key, every DISCOVER_INTERVAL_MS.
 // A DISCOVER that authenticates (the seal proves the sender holds this project's key) and matches the
 // project id, revision and contract hash makes both boards derive the same pairing key from the group
-// key and their two addresses, and the engine's unchanged handshake runs: the higher address opens
-// pairing with that key, the lower one requests it. A matching project with another revision or
+// key and their two addresses, and the engine's unchanged handshake runs: the lower address requests
+// with that key, the higher one accepts a request sealed under the key it derives for that sender
+// (SyncSession asks pairKeyFor), so no pairing window is opened and a manual code on a role image
+// keeps working. A matching project with another revision or
 // contract hash is incompatible: it is reported and, when it comes from a known peer, that peer is
 // unpaired, so two revisions of one project never operate together. Frames of another project fail
 // to unseal and never reach this unit. Portable C++ (host-tested with two stacks on a loopback link).
@@ -72,10 +74,13 @@ public:
   void tick(uint32_t nowMs, uint8_t channel);
   // From the session: an authenticated DISCOVER body.
   void onDiscover(const uint8_t from[6], const uint8_t *body, size_t len, uint32_t nowMs) override;
+  // From the session: the key a PAIR_REQ from `from` must be sealed under to count as this project's
+  // member pairing (false on a stock image, for ourselves, or for a sender reported incompatible).
+  bool pairKeyFor(const uint8_t from[6], uint8_t out[KEY_BYTES]) const override;
 
   const ProjectMembership &membership() const { return _membership; }
   const Incompatible &incompatible() const { return _incompatible; }
-  bool complete() const;                   // every other member is a confirmed peer
+  bool complete() const;                   // every other member is a confirmed peer whose role is known
   size_t discovered() const { return _discovered; }
   uint32_t broadcasts() const { return _broadcasts; }
   uint32_t rejected() const { return _rejected; }   // malformed or foreign bodies that still unsealed

@@ -3,8 +3,10 @@
 // key for a PAIR_REQ), seals the body and hands the frame to the link. Inbound, it is the link's
 // SyncLinkSink: it validates the header, chooses the key before anything is decrypted (an unknown
 // sender is tried against the open pairing key only for a PAIR_REQ; a known peer pairing again with
-// a fresh code is retried against that code's key), unseals and feeds the engine. It counts what the
-// engine never sees: unknown senders, authentication failures, malformed frames, driver refusals.
+// a fresh code is retried against that code's key; a PAIR_REQ from a member of this project is tried
+// first against the key derived for that sender), unseals and feeds the engine. It counts what the
+// engine never sees: unknown senders, authentication failures, malformed frames, driver refusals,
+// replayed frames (DISCOVER included).
 // Portable C++ (host-tested with two complete stacks over a loopback link).
 #pragma once
 
@@ -24,11 +26,14 @@ struct SessionCounters {
   uint32_t replays;            // authenticated frames whose IV did not advance (replayed)
 };
 
-// Receives authenticated DISCOVER bodies (ProjectDiscovery implements it).
+// Receives authenticated DISCOVER bodies and derives the per-pair key for a sender (ProjectDiscovery
+// implements it). A PAIR_REQ sealed under that derived key is accepted as a member's pairing request
+// without any pairing window being open, so discovery never takes the engine's manual pairing-key slot.
 class DiscoverySink {
 public:
   virtual ~DiscoverySink() {}
   virtual void onDiscover(const uint8_t from[6], const uint8_t *body, size_t len, uint32_t nowMs) = 0;
+  virtual bool pairKeyFor(const uint8_t from[6], uint8_t out[KEY_BYTES]) const { (void)from; (void)out; return false; }
 };
 
 class SyncSession : public SyncTransport, public SyncLinkSink {

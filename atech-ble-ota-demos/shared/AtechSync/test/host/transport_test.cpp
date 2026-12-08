@@ -495,6 +495,92 @@ static void a_replayed_frame_is_dropped_and_a_rebooted_peer_is_accepted() {
   CHECK(e && std::strcmp(e->value, "false") == 0);
 }
 
+// Review finding: discovery must never take the engine's one pairing-key slot. With three members the
+// highest board would otherwise flip its open key between the two derived keys; a manual code would
+// be overwritten by the next DISCOVER. The higher address accepts a PAIR_REQ sealed under the key it
+// derives for that sender instead, so every pair forms and manual codes keep working.
+static void three_members_discover_and_pair_without_a_code() {
+  LinkBus bus;
+  Stack a(bus, MAC_A, 11), b(bus, MAC_B, 22), c(bus, MAC_C, 33);
+  a.join(member("left", 1, GROUP1, 0x1234ABCDu, 3));
+  b.join(member("right", 1, GROUP1, 0x1234ABCDu, 3));
+  c.join(member("middle", 1, GROUP1, 0x1234ABCDu, 3));
+  run({&a, &b, &c}, 50);
+  run({&a, &b, &c}, 15000);
+  CHECK(connectedTo(a, MAC_B) && connectedTo(a, MAC_C));
+  CHECK(connectedTo(b, MAC_A) && connectedTo(b, MAC_C));
+  CHECK(connectedTo(c, MAC_A) && connectedTo(c, MAC_B));
+  CHECK_STR(a.directory.roleFor(MAC_C), "middle");
+  CHECK_STR(c.directory.roleFor(MAC_B), "right");
+  CHECK(a.discovery.complete() && b.discovery.complete() && c.discovery.complete());
+  CHECK(!b.engine.pairingOpen(g_now));   // discovery never opens a pairing window
+  CHECK_EQ(bus.count(Type::PairAck), 3);
+  CHECK_EQ(a.session.counters().authFailures, 0u);   // no PAIR_REQ was ever sealed under a key the receiver had replaced
+  CHECK_EQ(b.session.counters().authFailures, 0u);
+  CHECK_EQ(c.session.counters().authFailures, 0u);
+}
+
+static void a_manual_code_keeps_working_on_a_role_image() {
+  LinkBus bus;
+  Stack a(bus, MAC_A, 11), b(bus, MAC_B, 22), c(bus, MAC_C, 33);   // c is a stock board: no project
+  a.join(member("left"));
+  b.join(member("right"));
+  b.engine.openPairing(KEY2, g_now);   // a manual code on the higher member before discovery runs
+  run({&a, &b, &c}, 8000);
+  CHECK(connectedTo(a, MAC_B) && connectedTo(b, MAC_A));   // discovery paired the members
+  CHECK(b.engine.pairingOpen(g_now));                        // and left the manual window alone
+  CHECK_EQ(std::memcmp(b.engine.pairingKey(), KEY2, KEY_BYTES), 0);
+  c.engine.pairWith(MAC_B, KEY2, 1, g_now);                  // the stock board uses the code
+  run({&a, &b, &c}, 3000);
+  CHECK(connectedTo(c, MAC_B) && connectedTo(b, MAC_C));
+  CHECK(!b.engine.pairingOpen(g_now));                       // the code was consumed by its pairing
+  CHECK(b.discovery.complete());
+}
+
+// Review finding: an authenticated DISCOVER went to the discovery unit without the replay guard, so a
+// recorded announcement (an old revision, say) could be replayed to unpair a member at will.
+static void a_replayed_discover_is_dropped() {
+  LinkBus bus;
+  Stack a(bus, MAC_A, 11), b(bus, MAC_B, 22);
+  a.join(member("left"));
+  b.join(member("right", 2));            // B announces revision 2 first
+  run({&b}, 200);                        // B alone: every DISCOVER on the bus so far is B's
+  std::vector<uint8_t> staleDiscover;
+  for (const auto &f : bus.posted) if (f.size() > 3 && f[3] == static_cast<uint8_t>(Type::Discover)) { staleDiscover = f; break; }
+  CHECK(!staleDiscover.empty());
+  run({&a, &b}, 300);                    // A hears it: incompatible, never paired
+  CHECK(a.discovery.incompatible().present);
+  CHECK(a.engine.peerFor(MAC_B) == nullptr);
+  b.join(member("right", 1));            // B is reflashed to revision 1
+  run({&a, &b}, 8000);
+  CHECK(connectedTo(a, MAC_B) && connectedTo(b, MAC_A));
+  CHECK(!a.discovery.incompatible().present);   // the member is compatible again
+  const uint32_t replays = a.session.counters().replays;
+  a.link.deliver(MAC_B, staleDiscover);  // an attacker replays B's old revision-2 announcement
+  run({&a, &b}, 200);
+  CHECK_EQ(a.session.counters().replays, replays + 1);
+  CHECK(connectedTo(a, MAC_B));          // B stays paired
+  CHECK(!a.discovery.incompatible().present);
+}
+
+// Review finding: complete() counted any confirmed peer, so a pair that was paired by hand before the
+// project image arrived never broadcast and never learned roles.
+static void a_manually_paired_pair_that_joins_a_project_learns_roles() {
+  LinkBus bus;
+  Stack a(bus, MAC_A, 11), b(bus, MAC_B, 22);
+  run({&a, &b}, 50);
+  pairStacks(a, b);
+  CHECK(connectedTo(a, MAC_B));
+  a.join(member("left"));
+  b.join(member("right"));
+  run({&a, &b}, 8000);
+  CHECK(connectedTo(a, MAC_B) && connectedTo(b, MAC_A));   // the pairing is kept
+  CHECK_STR(a.directory.roleFor(MAC_B), "right");           // discovery still ran and named the roles
+  CHECK_STR(b.directory.roleFor(MAC_A), "left");
+  CHECK(a.discovery.broadcasts() >= 1 && b.discovery.broadcasts() >= 1);
+  CHECK(a.discovery.complete() && b.discovery.complete());
+}
+
 int main() {
   RUN(loopback_link_satisfies_the_link_contract);
   RUN(fake_sealer_satisfies_the_sealer_contract);
@@ -508,5 +594,9 @@ int main() {
   RUN(a_known_peer_announcing_another_revision_is_unpaired);
   RUN(a_member_reflashed_to_another_revision_forgets_its_peers_and_stays_apart);
   RUN(a_replayed_frame_is_dropped_and_a_rebooted_peer_is_accepted);
+  RUN(three_members_discover_and_pair_without_a_code);
+  RUN(a_manual_code_keeps_working_on_a_role_image);
+  RUN(a_replayed_discover_is_dropped);
+  RUN(a_manually_paired_pair_that_joins_a_project_learns_roles);
   return report("transport_test");
 }
