@@ -204,6 +204,20 @@ for (const demo of [1, 2]) {
     assert.match(doc.getElementById('projectPreviewContract').textContent, /button\.pressed/);
     assert.equal(doc.getElementById('projectCreate').disabled, false);
     assert.equal(doc.getElementById('projectBadge').textContent, 'Plan ready');
+    const svg = () => doc.getElementById('projectTopology').querySelector('svg');
+    assert.ok(svg(), 'the plan is drawn');
+    assert.equal(svg().getAttribute('role'), 'img');
+    assert.match(svg().getAttribute('aria-label'), /left and right over ESP-NOW/);
+    assert.match(svg().querySelector('title').textContent, /demo\.power and button\.pressed travel from left to right/);
+    assert.deepEqual([...svg().querySelectorAll('text.node-label')].map(t => t.textContent), ['left', 'right']);
+    assert.deepEqual([...svg().querySelectorAll('text.node-sub')].map(t => t.textContent), [`Demo ${demo}`, `Demo ${demo}`]);
+    assert.match([...svg().querySelectorAll('text.arrow-label')].map(t => t.textContent).join(' '), /demo\.power, button\.pressed/);
+    assert.equal(svg().querySelectorAll('line.arrow').length, 1);
+    assert.match(doc.getElementById('projectTopologyNote').textContent, /Boards talk over ESP-NOW\. Arrows show what travels/);
+    assert.equal(doc.getElementById('projectTitle').textContent, 'Doorbell');
+    assert.equal(doc.getElementById('projectStepDescribe').dataset.state, 'done');
+    assert.equal(doc.getElementById('projectStepPlan').dataset.state, 'active');
+    assert.equal(doc.getElementById('projectStepAssign').dataset.state, 'todo');
 
     doc.getElementById('projectCreate').click();
     await wait(12);   // before the fast fake's builds finish
@@ -214,6 +228,8 @@ for (const demo of [1, 2]) {
     assert.equal(calls.filter(c => c.url === '/api/projects/plan').length, 2);
     assert.equal(doc.querySelectorAll('#projectRoles .project-role').length, 2);
     assert.equal(doc.getElementById('projectBadge').textContent, 'Building');
+    assert.equal(doc.getElementById('projectStepPlan').dataset.state, 'done');
+    assert.equal(doc.getElementById('projectStepAssign').dataset.state, 'active');
     await wait(250);
     assert.ok(calls.filter(c => c.url === '/api/projects/p1/revisions/1').length >= 3, 'the revision is polled');
     assert.deepEqual([...doc.querySelectorAll('#projectRoles .badge')].map(b => b.textContent), ['Ready', 'Ready']);
@@ -233,6 +249,9 @@ for (const demo of [1, 2]) {
     assert.ok(assign, 'assigning posts to the project');
     assert.deepEqual(assign.body, {role: 'left', deviceId: A});
     assert.equal(doc.getElementById('projectFlash').disabled, false, 'the fake answered with both roles assigned');
+    assert.deepEqual([...svg().querySelectorAll('text.node-sub')].map(t => t.textContent), ['Board A', 'Board B'], 'assigned boards are named on the drawing');
+    assert.equal(doc.getElementById('projectStepAssign').dataset.state, 'done');
+    assert.equal(doc.getElementById('projectStepDeploy').dataset.state, 'active');
 
     doc.getElementById('projectFlash').click();
     await wait(12);   // the 202 and the first poll (deploying), before the fast fake finishes
@@ -251,6 +270,7 @@ for (const demo of [1, 2]) {
     assert.match(doc.getElementById('projectVerification').textContent, /found each other/);
     assert.doesNotMatch(doc.getElementById('projectVerification').textContent, /demo\.power/, 'connectivity and application are reported apart');
     assert.equal(doc.getElementById('projectBadge').textContent, 'Verified');
+    assert.equal(doc.getElementById('projectStepDeploy').dataset.state, 'done');
     assert.equal(doc.getElementById('projectRetry').hidden, true);
     const polls = calls.filter(c => c.url === '/api/group-deployments/g1').length;
     await wait(120);

@@ -27,6 +27,78 @@
   // What the cards show when the registry route is unavailable: the planner's own default.
   const FALLBACK_TRANSPORTS = Object.freeze([{id: 'esp-now', name: 'ESP-NOW', maxBoards: 4, requiresWifi: false, requirements: [], whenToUse: '', summary: ''}]);
 
+  const words = list => (list.length <= 1 ? list.join('') : `${list.slice(0, -1).join(', ')} and ${list[list.length - 1]}`);
+  const KNOWN_TRANSPORT_NAMES = Object.freeze({'esp-now': 'ESP-NOW', 'wifi-lan': 'Wi-Fi LAN', ble: 'Bluetooth LE'});
+
+  // ---------------------------------------------------------------- the topology model
+  // The plan as a picture: the boards as nodes (two side by side, more on a ring), one link per pair
+  // carrying the connection's name once, and one arrow per direction the contract uses, labelled with
+  // what travels. Pure: the SVG is drawn from this by renderTopology. Coordinates are in a 640-wide box.
+  const TOPO_WIDTH = 640, NODE_W = 150, NODE_H = 56, RING_R = 100, ARROW_GAP = 10;
+
+  // The point on a's box edge in the direction of b.
+  function edgePoint(a, b) {
+    const dx = b.x - a.x, dy = b.y - a.y;
+    if (!dx && !dy) return {x: a.x, y: a.y};
+    const t = Math.min(dx ? (NODE_W / 2) / Math.abs(dx) : Infinity, dy ? (NODE_H / 2) / Math.abs(dy) : Infinity);
+    return {x: a.x + dx * t, y: a.y + dy * t};
+  }
+
+  function topologyModel(manifest, assignments = {}, names = {}, transportName = null) {
+    const boards = (manifest && Array.isArray(manifest.boards) ? manifest.boards : []).filter(b => b && b.role);
+    const n = boards.length;
+    const height = n <= 2 ? 200 : 300;
+    const cx = TOPO_WIDTH / 2, cy = height / 2;
+    const nodes = boards.map((b, i) => {
+      let x, y;
+      if (n <= 2) { x = i === 0 ? 120 : 520; y = cy; }
+      else { const angle = -Math.PI / 2 + (2 * Math.PI * i) / n; x = Math.round(cx + RING_R * Math.cos(angle)); y = Math.round(cy + RING_R * Math.sin(angle)); }
+      const assigned = assignments && assignments[b.role];
+      return {role: b.role, demo: b.demo, label: b.role, sub: assigned ? (names[assigned] || assigned) : `Demo ${b.demo || '?'}`, x, y};
+    });
+    const byRole = new Map(nodes.map(node => [node.role, node]));
+    const transport = transportName || KNOWN_TRANSPORT_NAMES[manifest && manifest.connection] || String((manifest && manifest.connection) || 'ESP-NOW');
+    const links = [];
+    for (let i = 0; i < nodes.length; i++) {
+      for (let j = i + 1; j < nodes.length; j++) {
+        const p1 = edgePoint(nodes[i], nodes[j]), p2 = edgePoint(nodes[j], nodes[i]);
+        links.push({from: nodes[i].role, to: nodes[j].role, x1: p1.x, y1: p1.y, x2: p2.x, y2: p2.y});
+      }
+    }
+    const directed = new Map();
+    const add = (from, to, label) => {
+      if (from === to || !byRole.has(from) || !byRole.has(to)) return;
+      const key = `${from}>${to}`;
+      if (!directed.has(key)) directed.set(key, {from, to, labels: []});
+      if (!directed.get(key).labels.includes(label)) directed.get(key).labels.push(label);
+    };
+    const contract = (manifest && manifest.contract) || {};
+    for (const key of Array.isArray(contract.keys) ? contract.keys : []) for (const w of key.writers || []) for (const r of key.readers || []) add(w, r, key.key);
+    for (const event of Array.isArray(contract.events) ? contract.events : []) for (const f of event.from || []) for (const t of event.to || []) add(f, t, event.name);
+    const arrows = [];
+    for (const arrow of directed.values()) {
+      const a = byRole.get(arrow.from), b = byRole.get(arrow.to);
+      const both = directed.has(`${arrow.to}>${arrow.from}`);
+      const p1 = edgePoint(a, b), p2 = edgePoint(b, a);
+      // The perpendicular of the pair's fixed orientation (lower index to higher), so the two
+      // directions of one pair land on opposite sides of the centre line.
+      const forward = nodes.indexOf(a) < nodes.indexOf(b);
+      const lo = forward ? a : b, hi = forward ? b : a;
+      const dx = hi.x - lo.x, dy = hi.y - lo.y, len = Math.hypot(dx, dy) || 1;
+      const nx = -dy / len, ny = dx / len;
+      const side = both ? (forward ? -1 : 1) : -1;
+      const gap = both ? ARROW_GAP : 0;
+      const x1 = p1.x + nx * gap * side, y1 = p1.y + ny * gap * side, x2 = p2.x + nx * gap * side, y2 = p2.y + ny * gap * side;
+      arrows.push({from: arrow.from, to: arrow.to, labels: arrow.labels, x1, y1, x2, y2,
+                   lx: (x1 + x2) / 2 + nx * 14 * side, ly: (y1 + y2) / 2 + ny * 14 * side + 4});
+    }
+    const first = links[0] || null;
+    const transportLabel = first ? {x: (first.x1 + first.x2) / 2, y: (first.y1 + first.y2) / 2 + (arrows.some(a => a.ly > (first.y1 + first.y2) / 2) ? 44 : 20)} : {x: cx, y: height - 12};
+    const travel = arrows.map(a => `${words(a.labels)} travel${a.labels.length === 1 ? 's' : ''} from ${a.from} to ${a.to}`);
+    const description = `Topology: ${words(nodes.map(node => node.role))} over ${transport}; ${travel.length ? travel.join('; ') : 'nothing travels between them'}`;
+    return {nodes, links, arrows, transport, transportLabel, width: TOPO_WIDTH, height, description};
+  }
+
   // The intro line under the heading, per mode.
   const INTRO = {
     single: 'Connect a board, describe what it should do, and deploy.',
@@ -48,7 +120,6 @@
       if (text !== undefined) node.textContent = text;
       return node;
     };
-    const words = list => (list.length <= 1 ? list.join('') : `${list.slice(0, -1).join(', ')} and ${list[list.length - 1]}`);
 
     function setBadge(text, tone = 'neutral') {
       $('projectBadge').textContent = text;
@@ -181,15 +252,84 @@
     }
 
     // ---------------------------------------------------------------- the plan
+    const SVG_NS = 'http://www.w3.org/2000/svg';
+    function svgEl(tag, attrs = {}, text) {
+      const node = doc.createElementNS(SVG_NS, tag);
+      for (const [key, value] of Object.entries(attrs)) node.setAttribute(key, String(value));
+      if (text !== undefined) node.textContent = text;
+      return node;
+    }
+
+    function boardNames() {
+      const names = {};
+      for (const d of devices() || []) if (d && d.id) names[d.id] = d.name && d.name !== d.id ? d.name : d.id;
+      return names;
+    }
+
+    function renderTopology(model) {
+      const host = $('projectTopology');
+      const note = $('projectTopologyNote');
+      host.replaceChildren();
+      if (!model || !model.nodes.length) { host.hidden = true; note.hidden = true; return; }
+      const svg = svgEl('svg', {viewBox: `0 0 ${model.width} ${model.height}`, width: '100%', role: 'img', 'aria-label': model.description});
+      svg.append(svgEl('title', {}, model.description));
+      const defs = svgEl('defs');
+      const marker = svgEl('marker', {id: 'arrowhead', viewBox: '0 0 10 10', refX: 9, refY: 5, markerWidth: 7, markerHeight: 7, orient: 'auto'});
+      marker.append(svgEl('path', {class: 'arrowhead', d: 'M 0 0 L 10 5 L 0 10 z'}));
+      defs.append(marker);
+      svg.append(defs);
+      for (const link of model.links) svg.append(svgEl('line', {class: 'link', x1: link.x1, y1: link.y1, x2: link.x2, y2: link.y2}));
+      svg.append(svgEl('text', {class: 'transport', x: model.transportLabel.x, y: model.transportLabel.y, 'text-anchor': 'middle'}, model.transport));
+      for (const arrow of model.arrows) {
+        svg.append(svgEl('line', {class: 'arrow', x1: arrow.x1, y1: arrow.y1, x2: arrow.x2, y2: arrow.y2, 'marker-end': 'url(#arrowhead)'}));
+        svg.append(svgEl('text', {class: 'arrow-label', x: arrow.lx, y: arrow.ly, 'text-anchor': 'middle'}, arrow.labels.join(', ')));
+      }
+      for (const node of model.nodes) {
+        svg.append(svgEl('rect', {class: 'node', x: node.x - NODE_W / 2, y: node.y - NODE_H / 2, width: NODE_W, height: NODE_H, rx: 10}));
+        svg.append(svgEl('text', {class: 'node-label', x: node.x, y: node.y - 4, 'text-anchor': 'middle'}, node.label));
+        svg.append(svgEl('text', {class: 'node-sub', x: node.x, y: node.y + 16, 'text-anchor': 'middle'}, node.sub));
+      }
+      host.append(svg);
+      host.hidden = false;
+      note.textContent = `Boards talk over ${model.transport}. Arrows show what travels and in which direction.`;
+      note.hidden = false;
+    }
+
+    function renderTitle() {
+      $('projectTitle').textContent = (state.project && state.project.name) || (state.manifest && state.manifest.name) || 'New project';
+    }
+
+    // The four step markers: describe, plan, assign, deploy.
+    function setStep(id, value) {
+      const node = $(id);
+      if (node) node.dataset.state = value;
+    }
+
+    function renderSteps() {
+      const project = state.project;
+      const planned = Boolean(state.manifest);
+      const roles = project ? (project.roles || []) : [];
+      const assignedAll = Boolean(project) && roles.length > 0 && roles.every(r => (project.assignments || {})[r.role]);
+      const allReady = Boolean(project && state.revision) && roles.every(r => (buildOf(r.role) || {}).state === 'ready');
+      const deployed = Boolean(state.group && state.group.state === 'succeeded' && state.group.rev === state.rev);
+      setStep('projectStepDescribe', planned || project ? 'done' : 'active');
+      setStep('projectStepPlan', project ? 'done' : planned ? 'active' : 'todo');
+      setStep('projectStepAssign', assignedAll ? 'done' : project ? 'active' : 'todo');
+      setStep('projectStepDeploy', deployed ? 'done' : allReady && assignedAll ? 'active' : 'todo');
+    }
+
     function renderPreview(manifest, errors = []) {
       const preview = $('projectPreview');
       const boards = $('projectPreviewBoards');
       const contract = $('projectPreviewContract');
       boards.replaceChildren();
       contract.replaceChildren();
-      if (!manifest) { preview.hidden = true; return; }
+      renderTitle();
+      renderSteps();
+      if (!manifest) { preview.hidden = true; renderTopology(null); return; }
       preview.hidden = false;
       $('projectPreviewName').textContent = manifest.summary ? `${manifest.name}: ${manifest.summary}` : String(manifest.name || 'Project');
+      renderTopology(topologyModel(manifest, state.project ? state.project.assignments || {} : {}, boardNames(), transportNamed(manifest.connection)));
       (manifest.boards || []).forEach((board, index) => {
         const row = el('div', 'project-board');
         const head = el('div', 'project-role-head');
@@ -421,6 +561,7 @@
         else if (allReady) setBadge('Built', 'success');
       }
       renderFlash();
+      renderSteps();
     }
 
     function unassignedRoles() {
@@ -456,6 +597,7 @@
         state.project = body;
         renderRoles();
         renderList();
+        renderPreview(state.manifest);
         setStatus(deviceId ? `${deviceId} will run the "${role}" application.` : `Role "${role}" has no board.`, 'neutral');
       } catch (error) { setStatus(`The board could not be assigned: ${error.message}`, 'error'); }
     }
@@ -676,6 +818,7 @@
       for (const line of linkLines) linkDiag.append(el('div', '', line));
       diagnostics.hidden = lines.length === 0 && linkLines.length === 0;
       renderFlash();
+      renderSteps();
     }
 
     // ---------------------------------------------------------------- existing projects
@@ -747,7 +890,7 @@
     $('projectFlash').addEventListener('click', () => { flash(); });
     $('projectRetry').addEventListener('click', () => { retry(); });
     $('projectPrompt').addEventListener('input', () => {
-      if (state.manifest && $('projectPrompt').value.trim() !== state.prompt) { state.manifest = null; $('projectCreate').disabled = true; setBadge('Idle', 'neutral'); }
+      if (state.manifest && $('projectPrompt').value.trim() !== state.prompt) { state.manifest = null; $('projectCreate').disabled = true; setBadge('Idle', 'neutral'); renderTitle(); renderSteps(); }
     });
     setBadge('Idle', 'neutral');
     setStatus('', 'neutral');
@@ -757,7 +900,7 @@
     return {state, refresh: refreshList, select, plan, create, flash, retry, setMode};
   }
 
-  const api = Object.freeze({mount, BUILD_BADGES, GROUP_BADGES, TRANSPORT_BLURBS});
+  const api = Object.freeze({mount, topologyModel, BUILD_BADGES, GROUP_BADGES, TRANSPORT_BLURBS});
   root.AtechProjects = api;
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
 })(typeof globalThis !== 'undefined' ? globalThis : this);
