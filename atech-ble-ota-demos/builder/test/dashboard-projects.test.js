@@ -44,6 +44,8 @@ const TRANSPORTS = [
    requirements: ['boards within radio range of each other', 'no router needed'], whenToUse: 'The default.'},
   {id: 'wifi-lan', name: 'Wi-Fi LAN', requiresWifi: true, maxBoards: 4, pairing: 'discovery', summary: 'Boards talk over the Wi-Fi network they are joined to.',
    requirements: ['every board joined to the same Wi-Fi network', 'the network allows UDP broadcast between its clients'], whenToUse: 'When the boards are spread over a house.'},
+  {id: 'ble', name: 'Bluetooth LE', requiresWifi: false, maxBoards: 3, pairing: 'discovery', summary: 'Boards talk over Bluetooth, one connecting to the other.',
+   requirements: ['boards within Bluetooth range of each other (same room, about 10 m)', 'at most three boards'], whenToUse: 'When the request says Bluetooth.'},
 ];
 const HARDWARE_PENDING = {pending: true, runs: []};
 
@@ -163,7 +165,7 @@ for (const demo of [1, 2]) {
     assert.deepEqual(errors, [], errors.join(' | '));
     assert.equal(doc.getElementById('projectsPanel').hidden, false, 'the backend has project routes, so the panel shows');
     const transport = doc.getElementById('projectTransport');
-    assert.deepEqual([...transport.options].map(o => o.value), ['', 'esp-now', 'wifi-lan'], 'the planner chooses unless the user insists');
+    assert.deepEqual([...transport.options].map(o => o.value), ['', 'esp-now', 'wifi-lan', 'ble'], 'the planner chooses unless the user insists');
     assert.equal(transport.value, '');
     assert.match(doc.getElementById('projectTransportHint').textContent, /planner/i);
     transport.value = 'esp-now';
@@ -320,6 +322,53 @@ test('a backend without project routes keeps the panel hidden and says nothing',
   assert.equal(doc.getElementById('projectsPanel').hidden, true);
   assert.ok(calls.some(c => c.url === '/api/projects'), 'the panel asked once');
   assert.doesNotMatch(doc.getElementById('log').textContent, /project/i, 'a missing feature is not an error to show');
+  assert.deepEqual(errors, [], errors.join(' | '));
+});
+
+test('a Bluetooth LE project: the choice reaches the planner, the hint names range and three boards, link facts list connections and MTU', async () => {
+  const calls = [];
+  const ble = manifest(1, 'ble');
+  const base = project(1, {transport: 'ble', plan: {prompt: PROMPT, manifest: ble, model: 'm', plannedAt: 'now'}});
+  const assigned = project(1, {transport: 'ble', assignments: {left: A, right: B}});
+  const VERIFIED_BLE = JSON.parse(JSON.stringify(VERIFIED));
+  VERIFIED_BLE.connectivity.boards[A].link = {kind: 'ble', ip: '', channel: 0, connections: 1, mtu: 247};
+  VERIFIED_BLE.connectivity.boards[B].link = {kind: 'ble', ip: '', channel: 0, connections: 1, mtu: 247};
+  const routes = {
+    '/api/transports': TRANSPORTS,
+    '/api/hardware-acceptance': HARDWARE_PENDING,
+    '/api/devices': DEVICES(1),
+    '/api/projects': [],
+    '/api/projects/plan': (init, body) => (body && body.dryRun ? {manifest: ble, model: 'm'} : {status: 202, body: {project: base, rev: 1, builds: {left: 'j1', right: 'j2'}, manifest: ble}}),
+    '/api/projects/p1': base,
+    '/api/projects/p1/revisions/1': revisionView(1, 'ready', 'ready'),
+    '/api/projects/p1/assign': () => assigned,
+    '/api/projects/p1/revisions/1/deploy': {status: 202, body: {id: 'g1', group: groupView('queued', ['queued', 'queued'], {transport: 'ble', warnings: []})}},
+    '/api/group-deployments/g1': groupView('succeeded', ['succeeded', 'succeeded'], {transport: 'ble', warnings: [], verification: VERIFIED_BLE}),
+    '/api/group-deployments': [],
+  };
+  const {doc, errors, window} = await bootDashboard(1, {routes, calls});
+  const transport = doc.getElementById('projectTransport');
+  transport.value = 'ble';
+  transport.dispatchEvent(new window.Event('change'));
+  assert.match(doc.getElementById('projectTransportHint').textContent, /Bluetooth range[\s\S]*three boards/);
+  doc.getElementById('projectPrompt').value = PROMPT;
+  doc.getElementById('projectPlan').click();
+  await wait(60);
+  assert.equal(calls.find(c => c.url === '/api/projects/plan').body.transport, 'ble');
+  assert.match(doc.getElementById('projectPreviewBoards').textContent, /over Bluetooth LE/);
+  doc.getElementById('projectCreate').click();
+  await wait(150);
+  const selects = doc.querySelectorAll('#projectRoles select');
+  assert.ok(![...selects[0].options].some(o => /not on Wi-Fi/.test(o.textContent)), 'Bluetooth needs no Wi-Fi, so no board is marked');
+  selects[0].value = A;
+  selects[0].dispatchEvent(new window.Event('change'));
+  await wait(60);
+  doc.getElementById('projectFlash').click();
+  await wait(200);
+  assert.equal(doc.getElementById('projectBadge').textContent, 'Verified');
+  const diag = doc.getElementById('projectLinkDiag').textContent;
+  assert.match(diag, /left[\s\S]*ble link, 1 connection, MTU 247/);
+  assert.match(diag, /right[\s\S]*ble link, 1 connection, MTU 247/);
   assert.deepEqual(errors, [], errors.join(' | '));
 });
 

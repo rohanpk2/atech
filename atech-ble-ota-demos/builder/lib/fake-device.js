@@ -15,7 +15,7 @@ const CHUNK_MAX = 256 * 1024;
 const SESSION_TIMEOUT_MS = 20000;
 
 // project: {id, rev, role} writes the ATECH-PROJECT marker a role image carries (the real one comes from
-// app_build.h); transport: 'espnow' | 'wifi' writes ATECH-TRANSPORT. Null leaves the marker out.
+// app_build.h); transport: 'espnow' | 'wifi' | 'ble' writes ATECH-TRANSPORT. Null leaves the marker out.
 function syntheticFirmware({demo = 1, build = 'stock', target = '', size = 64 * 1024, chipId = 9, flashCode = 4, appDesc = true, project = null, transport = null} = {}) {
   const buf = Buffer.alloc(size);
   buf[0] = 0xE9; buf[1] = 4; buf[3] = (flashCode << 4) & 0xF0;

@@ -16,7 +16,7 @@ const LIMITS = Object.freeze({maxValue: 96, maxName: 32, maxPayload: 96, maxKeys
 const PAIRING_OPS = new Set(['code', 'pair', 'unpair']);
 const OPS = new Set(['code', 'pair', 'unpair', 'set', 'toggle', 'event', 'status']);
 
-// kind: what the simulated medium stands for ('espnow' | 'wifi'); lossRate, duplicateRate and reorderMs
+// kind: what the simulated medium stands for ('espnow' | 'wifi' | 'ble'); lossRate, duplicateRate and reorderMs
 // inject the faults a real medium has.
 function createSyncBus({delayMs = 3, lossRate = 0, duplicateRate = 0, reorderMs = 0, kind = 'espnow'} = {}) {
   const nodes = new Map();
@@ -368,7 +368,9 @@ function createFakeSync({id, bus, helloMs = 3000, timeoutMs = 8000, retryMs = 15
       project: membership ? {...membership} : null,
       lastEvent: lastEvent ? {name: lastEvent.name, payload: lastEvent.payload, from: lastEvent.from, agoMs: t - lastEvent.atMs} : null,
       lastEvents: recentEvents.map(e => ({name: e.name, payload: e.payload, from: e.from, agoMs: t - e.atMs})),
-      heap: 200000, minHeap: 180000, link: {kind: linkKind, channel},
+      heap: 200000, minHeap: 180000,
+      // The link facts a board of that kind reports: Bluetooth counts its connections and names the MTU.
+      link: linkKind === 'ble' ? {kind: 'ble', connections: peers.filter(p => p.state === 'connected').length, mtu: 247} : {kind: linkKind, channel},
       state, queued: queue.length, stats: {...stats},
     };
   }

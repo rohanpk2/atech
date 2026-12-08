@@ -6,7 +6,7 @@ const path = require('node:path');
 const {JobStore} = require('../lib/jobs');
 const {createServer} = require('../server');
 const {tempConfig, GOOD_CODE, fakeProvider, fakeWorkspace, PROJECT_CONTRACT, LEFT_ROLE_CODE, RIGHT_ROLE_CODE, DOORBELL_MANIFEST,
-       DOORBELL_LEFT_CODE, DOORBELL_RIGHT_CODE, WIFI_MANIFEST} = require('./helpers');
+       DOORBELL_LEFT_CODE, DOORBELL_RIGHT_CODE, WIFI_MANIFEST, BLE_MANIFEST} = require('./helpers');
 
 async function boot() {
   const config = tempConfig();
@@ -565,7 +565,7 @@ test('creating from an approved manifest uses it verbatim and makes no model cal
 test('the transport registry is served, and a chosen transport reaches the planner and is enforced', async () => {
   const config = tempConfig();
   const workspace = fakeWorkspace([]);
-  const provider = fakeProvider([], {plans: [WIFI_MANIFEST, DOORBELL_MANIFEST]});
+  const provider = fakeProvider([], {plans: [WIFI_MANIFEST, DOORBELL_MANIFEST, BLE_MANIFEST]});
   const jobs = new JobStore({config, provider, deps: {prepareWorkspace: workspace.prepareWorkspace, compileWorkspace: workspace.compileWorkspace,
                                                     releaseWorkspace: workspace.releaseWorkspace, holdWorkspaceLock: workspace.holdWorkspaceLock, readApiHeader: () => '// header'}});
   const server = createServer({config, jobs, installer: {manifest: () => ({builds: []}), partFile: () => null, ensureBaseBuild: async () => ({dir: '/nowhere'})}});
@@ -574,7 +574,8 @@ test('the transport registry is served, and a chosen transport reaches the plann
   const post = (p, body) => fetch(base + p, {method: 'POST', headers: {'content-type': 'application/json'}, body: JSON.stringify(body)});
   try {
     const listed = await (await fetch(`${base}/api/transports`)).json();
-    assert.deepEqual(listed.map(t => t.id), ['esp-now', 'wifi-lan']);
+    assert.deepEqual(listed.map(t => t.id), ['esp-now', 'wifi-lan', 'ble']);
+    assert.ok(listed[2].requirements.some(r => /Bluetooth range/.test(r)));
     assert.ok(listed[1].requirements.some(r => /same Wi-Fi network/.test(r)));
     const preview = await post('/api/projects/plan', {prompt: 'Two boards over Wi-Fi', transport: 'wifi-lan', dryRun: true});
     assert.equal(preview.status, 200);
@@ -583,7 +584,10 @@ test('the transport registry is served, and a chosen transport reaches the plann
     const refused = await post('/api/projects/plan', {prompt: 'Two boards over Wi-Fi', transport: 'wifi-lan', dryRun: true});   // the model answered esp-now
     assert.equal(refused.status, 400);
     assert.ok((await refused.json()).errors.some(e => e.rule === 'connection'));
-    assert.equal((await post('/api/projects/plan', {prompt: 'x', transport: 'ble', dryRun: true})).status, 400);
+    const bluetooth = await post('/api/projects/plan', {prompt: 'Two boards over Bluetooth', transport: 'ble', dryRun: true});
+    assert.equal(bluetooth.status, 200);
+    assert.equal((await bluetooth.json()).manifest.connection, 'ble');
+    assert.equal((await post('/api/projects/plan', {prompt: 'x', transport: 'matter', dryRun: true})).status, 400);
   } finally {
     server.closeAllConnections();
     server.close();

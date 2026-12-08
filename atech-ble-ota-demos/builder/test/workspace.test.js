@@ -291,11 +291,12 @@ test('a contender keeps waiting for a young takeover guard instead of giving up'
 test('renderAppBuildHeader names the transport the role image uses, ESP-NOW unless the project says Wi-Fi LAN', () => {
   const base = {buildId: 'b1', appName: 'A', appVersion: 3, targetDeviceId: ''};
   const project = {id: 'a1b2c3d4e5f6', rev: 1, role: 'left', members: 2, contractHash: 'DEADBEEF', groupKey: '00112233445566778899aabbccddeeff'};
-  assert.deepEqual(FIRMWARE_TRANSPORTS, {'esp-now': 'espnow', 'wifi-lan': 'wifi'});
+  assert.deepEqual(FIRMWARE_TRANSPORTS, {'esp-now': 'espnow', 'wifi-lan': 'wifi', ble: 'ble'});
   assert.match(renderAppBuildHeader({...base, project: {...project, transport: 'wifi-lan'}}), /#define ATECH_PROJECT_TRANSPORT "wifi"/);
   assert.match(renderAppBuildHeader({...base, project: {...project, transport: 'esp-now'}}), /#define ATECH_PROJECT_TRANSPORT "espnow"/);
   assert.match(renderAppBuildHeader({...base, project}), /#define ATECH_PROJECT_TRANSPORT "espnow"/, 'no transport means ESP-NOW');
-  assert.match(renderAppBuildHeader({...base, project: {...project, transport: 'ble'}}), /#define ATECH_PROJECT_TRANSPORT "espnow"/, 'an unknown transport never reaches the image');
+  assert.match(renderAppBuildHeader({...base, project: {...project, transport: 'ble'}}), /#define ATECH_PROJECT_TRANSPORT "ble"/, 'a Bluetooth project image runs the Bluetooth link');
+  assert.match(renderAppBuildHeader({...base, project: {...project, transport: 'matter'}}), /#define ATECH_PROJECT_TRANSPORT "espnow"/, 'an unknown transport never reaches the image');
   assert.match(renderAppBuildHeader(base), /#define ATECH_PROJECT_TRANSPORT "espnow"/, 'a stock build is ESP-NOW');
 });
 

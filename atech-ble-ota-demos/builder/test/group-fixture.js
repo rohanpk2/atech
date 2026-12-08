@@ -13,6 +13,7 @@ const {createFakeDevice, syntheticFirmware} = require('../lib/fake-device');
 const {createSyncBus, createFakeSync} = require('../lib/fake-sync');
 const {sha256Hex} = require('../lib/lan-auth');
 const {tempConfig, fakeProvider, PROJECT_CONTRACT, LEFT_ROLE_CODE, RIGHT_ROLE_CODE} = require('./helpers');
+const {firmwareIdFor} = require('../lib/transports');
 
 const A = 'ATECH-A1B2C3D4E5F6';
 const B = 'ATECH-A1B2C3D4E5F7';
@@ -30,7 +31,7 @@ function readyJob(jobs, {demo, deviceId, code, project, ownerId = 'alice', image
     : imageProject === null ? null
     : {id: imageProject.id || project.id, rev: imageProject.rev ?? project.rev, role: imageProject.role || project.role};
   const image = syntheticFirmware({demo, build: job.buildId, target: deviceId, size: 200 * 1024, project: marker,
-                                   transport: project.transport === 'wifi-lan' ? 'wifi' : 'espnow'});
+                                   transport: firmwareIdFor(project.transport) || 'espnow'});
   fs.writeFileSync(path.join(jobs.jobsDir, job.id, 'firmware.bin'), image);
   jobs.update(jobs.jobs.get(job.id), {state: 'ready', stage: 'Ready', appName: `${project.role} app`, summary: 's', code,
                                      firmware: {size: image.length, crc32: '0', sha256: sha256Hex(image), path: 'x'}});
@@ -50,7 +51,7 @@ async function bootGroupFixture({faultsA = {}, faultsB = {}, groupOptions = {}, 
   const config = {...tempConfig(), lanChunkBytes: 64 * 1024, lanRebootWaitMs: 4000, lanLoopWaitMs: 1500,
                   group: {stepTimeoutMs: 20000, discoveryWaitMs: 1500, pairAssistAfterMs: 100, propagationTimeoutMs: 3000, pollMs: 25,
                           retryDelaysMs: [10, 10], ...groupOptions}};
-  const bus = createSyncBus({delayMs: 2, kind: transport === 'wifi-lan' ? 'wifi' : 'espnow', ...busOptions});
+  const bus = createSyncBus({delayMs: 2, kind: firmwareIdFor(transport) || 'espnow', ...busOptions});
   const syncA = createFakeSync({id: A, bus, tickMs: 10, ...syncOptionsA});
   const syncB = createFakeSync({id: B, bus, tickMs: 10, ...syncOptionsB});
   syncA.start();

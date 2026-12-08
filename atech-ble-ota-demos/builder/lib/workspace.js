@@ -78,7 +78,7 @@ function cEscape(text) {
 
 // The link a role image uses between boards, by the project's transport id (builder/lib/transports.js
 // must agree): ESP-NOW unless the project says Wi-Fi LAN. Anything else is ESP-NOW, never a guess.
-const FIRMWARE_TRANSPORTS = Object.freeze({'esp-now': 'espnow', 'wifi-lan': 'wifi'});
+const FIRMWARE_TRANSPORTS = Object.freeze({'esp-now': 'espnow', 'wifi-lan': 'wifi', ble: 'ble'});
 
 // project: {id, rev, role, members, contractHash, groupKey, transport} for one role of a multi-board project; the
 // firmware reads these as its ProjectMembership. A malformed field is written empty rather than as

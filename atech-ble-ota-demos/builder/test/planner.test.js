@@ -13,7 +13,7 @@ test('the doorbell manifest is valid', () => {
 });
 
 test('only the registry transports are accepted as the connection', () => {
-  for (const connection of ['wifi', 'ble', 'matter', 'mesh', 'other', '']) {
+  for (const connection of ['wifi', 'matter', 'mesh', 'other', '']) {
     assert.ok(rules(manifest({connection})).includes('connection'), connection);
   }
   assert.equal(validateManifest(manifest({connection: 'wifi-lan'}), {config}).ok, true, 'Wi-Fi LAN is a transport');
@@ -27,7 +27,7 @@ test('a requested transport is enforced: a plan that picks another is refused', 
   assert.equal(validateManifest(manifest({connection: 'wifi-lan'}), {config, transport: 'wifi-lan'}).ok, true);
   assert.equal(validateManifest(manifest(), {config, transport: null}).ok, true, 'no preference: any transport');
   assert.ok(rules(manifest({connection: 'wifi-lan'})).length === 0);
-  assert.throws(() => validateManifest(manifest(), {config, transport: 'ble'}), /transport/i, 'an unknown preference is a caller error');
+  assert.throws(() => validateManifest(manifest(), {config, transport: 'matter'}), /transport/i, 'an unknown preference is a caller error');
 });
 
 test('hardware outside the vocabulary or on a reserved pin is refused with its name', () => {
@@ -56,6 +56,18 @@ test('board count, roles, demo and prompts are checked', () => {
   assert.ok(rules(demo).includes('demo'));
   const prompt = manifest(); prompt.boards[1].prompt = '';
   assert.ok(rules(prompt).includes('prompt'));
+});
+
+test('a Bluetooth LE plan connects at most three boards', () => {
+  const extra = (n, base) => Array.from({length: n}, (_, i) => ({...base, role: i === 0 ? 'left' : i === 1 ? 'right' : `aux${i}`}));
+  const three = manifest({connection: 'ble'}); three.boards = extra(3, three.boards[0]);
+  assert.equal(validateManifest(three, {config}).ok, true, 'three boards fit the Bluetooth host');
+  const four = manifest({connection: 'ble'}); four.boards = extra(4, four.boards[0]);
+  const result = validateManifest(four, {config});
+  assert.equal(result.ok, false);
+  assert.ok(result.errors.some(e => e.rule === 'boards' && /Bluetooth LE connects at most 3 boards; the plan has 4/.test(e.message)), JSON.stringify(result.errors));
+  const fourEspNow = manifest(); fourEspNow.boards = extra(4, fourEspNow.boards[0]);
+  assert.equal(validateManifest(fourEspNow, {config}).ok, true, 'ESP-NOW still takes four');
 });
 
 test('a planner that lists unsupported requests makes the manifest fail with those requests', () => {

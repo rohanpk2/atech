@@ -446,8 +446,10 @@ class GroupDeploymentStore {
       const lastEvent = toEvent(sync.lastEvent);
       // The recent events, newest first: older firmware reports only the last one.
       const lastEvents = Array.isArray(sync.lastEvents) ? sync.lastEvents.map(toEvent).filter(Boolean) : (lastEvent ? [lastEvent] : []);
+      // The link's own facts, whatever the link: an address and a channel (ESP-NOW, Wi-Fi), connections and an MTU (Bluetooth).
       const link = sync.link && typeof sync.link === 'object'
-        ? {kind: String(sync.link.kind || ''), ip: sync.link.ip ? String(sync.link.ip) : '', channel: Number(sync.link.channel) || 0} : null;
+        ? {kind: String(sync.link.kind || ''), ip: sync.link.ip ? String(sync.link.ip) : '', channel: Number(sync.link.channel) || 0,
+           connections: Number(sync.link.connections) || 0, mtu: Number(sync.link.mtu) || 0} : null;
       return {paired: Boolean(sync.paired), connected: Boolean(sync.connected), peer: String(sync.peer || ''),
               peers: Array.isArray(sync.peers) ? sync.peers.map(p => ({id: String(p.id || ''), state: String(p.state || ''), confirmed: Boolean(p.confirmed)})) : null,
               project, link, lastEvent, lastEvents, state, error: null};

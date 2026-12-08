@@ -290,6 +290,30 @@ test('a role build made for another transport than the revision is refused with 
   } finally { await f.stop(); }
 });
 
+test('a Bluetooth LE project deploys, pairs by discovery and verifies with no network warning', async () => {
+  const f = await bootGroupFixture({transport: 'ble'});
+  try {
+    const done = await f.groups.run(f.groups.create({projectId: f.project.id, rev: 1, ownerId: 'alice'}).id);
+    assert.equal(done.state, 'succeeded', JSON.stringify(done.verification) + ' ' + JSON.stringify(done.steps.map(s => s.error)));
+    assert.equal(done.transport, 'ble');
+    assert.deepEqual(done.warnings, [], 'Bluetooth needs no network, so nothing to warn about');
+    for (const id of [A, B]) {
+      const link = done.verification.connectivity.boards[id].link;
+      assert.equal(link.kind, 'ble');
+      assert.ok(link.connections >= 1, 'the board reports its peer connection');
+      assert.equal(link.mtu, 247);
+    }
+    assert.equal(f.devA.state.transport, 'ble', 'the image told the board which link to use');
+  } finally { await f.stop(); }
+});
+
+test('a Bluetooth LE project refuses a role build made for the Wi-Fi link', async () => {
+  const f = await bootGroupFixture({transport: 'ble', jobTransport: {right: 'wifi-lan'}});
+  try {
+    assert.throws(() => f.groups.create({projectId: f.project.id, rev: 1, ownerId: 'alice'}), /"right".*uses wifi-lan, the revision uses ble; rebuild/);
+  } finally { await f.stop(); }
+});
+
 test('an ESP-NOW project is unchanged: its boards report the espnow link', async () => {
   const f = await bootGroupFixture();
   try {
