@@ -104,11 +104,13 @@ Each change gets its failing test first.
   per-sender salt marks (`exportMarks`/`importMarks`, a blob of `count:u8` then per sender `mac[6]
   markCount:u8 next:u8` and per mark `salt[4] counter:u64`; at most 6 senders, 409 bytes) and reports
   `marksDirty()`. `SyncPersistence` stores it under the NVS key `ivmarks`: staged when dirty and either an
-  Event frame was accepted at least 2 s ago (events are the one frame kind not protected by versions) or
-  30 s passed since the last stage; loaded at boot before the link starts. A corrupt blob is ignored.
-  Residual window, documented: an event received in the 2 s before a power loss can be replayed once
+  Event frame was accepted at least 10 s ago (events are the one frame kind not protected by versions;
+  revised from 2 s after the review: an application emitting an event every second would have written
+  NVS every 2 s for the life of the board, wearing the partition that also holds the Wi-Fi credentials)
+  or 30 s passed since the last stage; loaded at boot before the link starts. A corrupt blob is ignored.
+  Residual window, documented: an event received in the 10 s before a power loss can be replayed once
   after the reboot; state frames carry versions and a replayed one is stale. NVS wear: at most one
-  write per 2 s under a constant event stream, one per 30 s otherwise.
+  write per 10 s under a constant event stream, one per 30 s otherwise.
 - **A member's UDP endpoint changes only after the old one falls silent (decision).** An authenticated
   frame from an address other than the confirmed endpoint makes that address the endpoint's
   *challenger*; while a challenger exists every unicast goes to both the confirmed endpoint and the
@@ -228,7 +230,13 @@ over NimBLE. Transport id `ble`, firmware id `ble`, `ATECH-TRANSPORT:ble`, `link
   0, which NimBLE raises on termination), a notify returning `BLE_HS_ENOTCONN`, and a liveness check of
   every known connection handle with `ble_gap_conn_find` once a second from `service()`. After a peer
   board attaches as a central, the medium restarts advertising unless an OTA transfer is running or the
-  host's three connections are in use, so the phone can still connect.
+  host's three connections are in use, so the phone can still connect. (Revised after the review: the
+  medium restores advertising once a second whenever the host allows it, not only when a peer attaches,
+  since a phone that came and went while a peer connection was held would otherwise leave the board
+  invisible; a central connection that ends before its setup completes, or gets no event within 13 s, is
+  reported as a failed connect so the connect slot and the scan are never wedged; setup, subscribe and
+  disconnect events travel on their own queue ahead of chunks and adverts, which are rate-limited per
+  address.)
 - **Central side bounds and the radio trade-off (decision).** One connect attempt at a time, and only
   towards an advertiser heard in the last 3 s; scanning is stopped (`ble_gap_disc_cancel`) before
   `ble_gap_connect` and resumed afterwards while the link still asks for it; a scan runs only while the

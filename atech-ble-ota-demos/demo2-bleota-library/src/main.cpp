@@ -192,7 +192,9 @@ class Callbacks : public BLEServerCallbacks {
   }
 #endif
   // Several centrals may be connected (the dashboard, a peer board over the Bluetooth sync link): the
-  // flag follows the count the server keeps, which NimBLE decrements before this callback runs.
+  // flag follows the count the server keeps, which NimBLE decrements before this callback runs. On a
+  // Bluetooth project image the sync link's medium also restores advertising once a second whenever the
+  // host allows it, so a held peer connection never leaves the board invisible to the dashboard.
   void onDisconnect(BLEServer *bleServer) override {
     connected = bleServer->getConnectedCount() > 0;
     abortRequested = !connected;

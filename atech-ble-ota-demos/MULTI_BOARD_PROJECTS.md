@@ -306,10 +306,12 @@ integrity-checked traffic, a backend trusted by its owner.
 ## 10. Limits and what is not here yet
 
 - Replay protection across the *receiving* board's own reboot: the session's per-sender marks are
-  persisted (`ivmarks`) two seconds after an event frame was accepted and every thirty seconds
+  persisted (`ivmarks`) ten seconds after an event frame was accepted and every thirty seconds
   otherwise, and restored before the link speaks, so a recorded frame stays a replay after the reboot.
-  Residual window: an event received in the two seconds before a power loss can be replayed once after
-  the boot; state frames carry versions and a replayed one is stale.
+  Residual window: an event received in the ten seconds before a power loss can be replayed once after
+  the boot; state frames carry versions and a replayed one is stale. Ten seconds, not two, so an
+  application that emits an event every second does not write the NVS partition (which also holds the
+  Wi-Fi credentials) every two seconds for the life of the board.
 - Bluetooth LE connects at most three boards (two peer connections per board plus the dashboard
   phone); three boards are host-tested only, the acceptance target is two.
 

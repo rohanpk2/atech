@@ -156,10 +156,15 @@ status shows the peer offline, bring it back and confirm the reconnection withou
 (`link.reconnects` on the central side, `-> connected` on both consoles); connect the dashboard phone
 to each board while they are paired and confirm the identity, the provisioning status and the sync
 status still answer (the advertisement is the link's: the OTA service and the name are still there);
-then `--ota-build <jobId> --backend <url> --link ble --run-label ble-ota` for the OTA coexistence step
-on the Bluetooth link (the connection stays, the engine pauses); then `--bench --link ble --run-label
-ble-bench` for the benchmark numbers next to runs 5 and 7. Record the free heap with three
-connections (two peers and the phone) if a third board is available.
+then, two paths the host tests cannot reach: disconnect the phone from board B while A stays paired
+and connect the phone again (B must still advertise: the sync link restores advertising once a second),
+and pull board B's power for about 200 ms while A is connecting to it (A must report a failed connect,
+back off and connect again when B is back, never stop scanning); then `--ota-build <jobId> --backend
+<url> --link ble --run-label ble-ota` for the OTA coexistence step on the Bluetooth link (the
+connection stays, the engine pauses); then `--bench --link ble --run-label ble-bench` for the benchmark
+numbers next to runs 5 and 7, and compare the Wi-Fi paths (cloud poll, LAN identity) with the link idle
+and during a connect attempt (the initiator scans at full duty for those seconds). Record the free heap
+with three connections (two peers and the phone) if a third board is available.
 
 ## Results
 

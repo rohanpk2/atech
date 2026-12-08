@@ -129,10 +129,22 @@ connection; a lost, stray or stalled chunk drops that frame and the engine retri
 never identify (5 s) or never authenticate (15 s) are dropped and backed off; one whose IDENT names
 another project is dropped at once (`strangers`); a wanted peer reconnects with a 1 to 30 s backoff;
 two connections to one peer resolve to the one where the lower address is the central. The dashboard
-phone never touches the sync service, so the link never sees its connection; after a peer board
-attaches the medium restarts advertising so the phone can still connect, and the host's three
-connections hold two peers and the phone. While an OTA transfer runs the link neither scans nor
-initiates and the engine is paused; connections stay up. Link facts: `{"kind":"ble","connections":n,
+phone never touches the sync service, so the link never sees its connection. While the link runs the
+medium owns advertising: once a second it restarts it whenever the host allows (not during an OTA
+transfer, not with three connections up), so neither a held peer connection nor a phone that came and
+went leaves the board invisible to the dashboard; the mains' own restart on the last disconnect still
+works. The host's three connections hold two peers and the phone. A connect attempt that ends before
+its setup completes (the peer walked away, a dropped event) is reported as a failed connect and backed
+off, and one with no outcome at all ends after 13 s, so the central side never wedges; setup steps,
+subscribe and disconnect events travel on their own queue ahead of chunks and adverts, and adverts are
+rate-limited per address at the callback. While an OTA transfer runs the link neither scans nor
+initiates and the engine is paused; connections stay up. Two knowledge claims hold until run 8 proves
+them: NimBLE raises `onSubscribe` with value 0 when a subscribed connection terminates (the once-a-second
+liveness check covers the gap if not), and `ble_gatts_notify_custom` consumes its mbuf on every path.
+A developer's explorer (nRF Connect) that subscribes to `a7ec0402` becomes link-visible and is dropped
+after five seconds without an IDENT; the dashboards never touch the service. The initiator scans at
+full duty for the few seconds of a connect attempt, the heaviest Wi-Fi coexistence cost of the link; it
+is on run 9's tuning list with the connection interval. Link facts: `{"kind":"ble","connections":n,
 "central":n,"peripheral":n,"scanning":b,"mtu":n,"reconnects":n,"connectFailures":n,"chunksTx":n,
 "chunksRx":n,"badChunk":n,"incomplete":n,"busy":n,"strangers":n,"evicted":n}`. Host-tested over a
 fake Bluetooth world (`ble_link_test.cpp`, `conformance_ble_test.cpp` at MTU 247 and 23); the NimBLE
