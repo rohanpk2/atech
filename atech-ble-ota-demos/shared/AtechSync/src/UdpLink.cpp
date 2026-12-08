@@ -71,10 +71,11 @@ void UdpLink::service(uint32_t nowMs, const LinkPeerHint &) {
     if (!_socket.open(_port)) { _ready = false; return; }
     _ready = true;
     _lastIp = _socket.localIp();
-    if (_sink) _sink->onLinkChanged(nowMs);   // a (new) network context: the sync layer announces itself
+    forgetEndpoints();                          // a new network: the peers' addresses may all have changed
+    if (_sink) _sink->onLinkChanged(nowMs);   // the sync layer announces itself, by broadcast until re-confirmed
   } else {
     const uint32_t ip = _socket.localIp();
-    if (ip != _lastIp) { _lastIp = ip; if (_sink) _sink->onLinkChanged(nowMs); }
+    if (ip != _lastIp) { _lastIp = ip; forgetEndpoints(); if (_sink) _sink->onLinkChanged(nowMs); }
     _ready = true;
   }
   uint8_t buffer[ENVELOPE + MAX_FRAME];
@@ -82,7 +83,9 @@ void UdpLink::service(uint32_t nowMs, const LinkPeerHint &) {
     uint32_t ip = 0;
     uint16_t port = 0;
     size_t len = 0;
-    if (!_socket.receive(ip, port, buffer, sizeof buffer, len)) break;
+    const Receive got = _socket.receive(ip, port, buffer, sizeof buffer, len);
+    if (got == Receive::None) break;
+    if (got == Receive::Discarded) { _counters.badEnvelope++; continue; }   // too large for any envelope: counted, the drain goes on
     uint8_t src[6], dst[6];
     const uint8_t *frame = nullptr;
     size_t frameLen = 0;
@@ -118,6 +121,12 @@ bool UdpLink::send(const uint8_t to[6], const uint8_t *frame, size_t len) {
   if (!_socket.send(ip, port, out, n)) { _counters.sendFailures++; return false; }
   _counters.sent++;
   return true;
+}
+
+// Every confirmed endpoint becomes unconfirmed (the address stays as a hint for nothing): frames go to
+// the broadcast until the sync layer authenticates a frame from each peer again.
+void UdpLink::forgetEndpoints() {
+  for (size_t i = 0; i < ENDPOINTS; ++i) { _endpoints[i].confirmed = false; _endpoints[i].hasCandidate = false; }
 }
 
 void UdpLink::noteAuthenticated(const uint8_t from[6]) {

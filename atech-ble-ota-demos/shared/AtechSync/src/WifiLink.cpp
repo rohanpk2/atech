@@ -47,17 +47,18 @@ bool ArduinoDatagramSocket::send(uint32_t ip, uint16_t port, const uint8_t *data
   return _udp.endPacket() == 1;
 }
 
-bool ArduinoDatagramSocket::receive(uint32_t &ip, uint16_t &port, uint8_t *out, size_t cap, size_t &len) {
-  if (!_open) return false;
+atech::syncproto::Receive ArduinoDatagramSocket::receive(uint32_t &ip, uint16_t &port, uint8_t *out, size_t cap, size_t &len) {
+  using atech::syncproto::Receive;
+  if (!_open) return Receive::None;
   const int size = _udp.parsePacket();
-  if (size <= 0) return false;
-  if (size_t(size) > cap) { _udp.flush(); return false; }   // not one of ours: too large for any envelope
+  if (size <= 0) return Receive::None;
+  if (size_t(size) > cap) { _udp.clear(); return Receive::Discarded; }   // not one of ours: too large for any envelope (clear() drops the packet)
   const int got = _udp.read(out, size);
-  if (got <= 0) return false;
+  if (got <= 0) return Receive::Discarded;
   len = size_t(got);
   ip = toHost(_udp.remoteIP());
   port = _udp.remotePort();
-  return true;
+  return Receive::Datagram;
 }
 
 const uint8_t *WifiLink::stationMac() {

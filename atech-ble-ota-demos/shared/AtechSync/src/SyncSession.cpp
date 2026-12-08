@@ -22,31 +22,30 @@ void SyncSession::setDiscovery(const uint8_t groupKey[KEY_BYTES], DiscoverySink 
 bool SyncSession::acceptIv(const uint8_t from[6], const uint8_t *iv) {
   uint64_t counter = 0;
   for (int i = 0; i < 8; ++i) counter |= uint64_t(iv[4 + i]) << (8 * i);
+  SeenIv *sender = nullptr;
   for (size_t i = 0; i < MAX_PEERS + 2; ++i) {
-    SeenIv &s = _seen[i];
-    if (!s.used || memcmp(s.mac, from, 6) != 0) continue;
-    if (memcmp(s.salt, iv, 4) == 0) {
-      if (counter <= s.counter) return false;   // replayed, or older than one already accepted
-      s.counter = counter;
-      return true;
-    }
-    for (uint8_t k = 0; k < s.oldCount; ++k) if (memcmp(s.oldSalts[k], iv, 4) == 0) return false;   // a previous boot's frame
-    // A salt never seen from this sender: it rebooted. Remember the salt it leaves behind.
-    memcpy(s.oldSalts[s.oldNext], s.salt, 4);
-    s.oldNext = uint8_t((s.oldNext + 1) % 4);
-    if (s.oldCount < 4) ++s.oldCount;
-    memcpy(s.salt, iv, 4);
-    s.counter = counter;
+    if (_seen[i].used && memcmp(_seen[i].mac, from, 6) == 0) { sender = &_seen[i]; break; }
+  }
+  if (!sender) {
+    sender = &_seen[_seenNext];   // a new sender takes the next slot (round robin)
+    _seenNext = (_seenNext + 1) % (MAX_PEERS + 2);
+    memset(sender, 0, sizeof *sender);
+    sender->used = true;
+    memcpy(sender->mac, from, 6);
+  }
+  for (size_t k = 0; k < SALT_MARKS; ++k) {
+    SaltMark &m = sender->marks[k];
+    if (!m.used || memcmp(m.salt, iv, 4) != 0) continue;
+    if (counter <= m.counter) return false;   // replayed, or older than one already accepted under this boot
+    m.counter = counter;
     return true;
   }
-  SeenIv &s = _seen[_seenNext];   // a new sender takes the next slot (round robin)
-  _seenNext = (_seenNext + 1) % (MAX_PEERS + 2);
-  s.used = true;
-  memcpy(s.mac, from, 6);
-  memcpy(s.salt, iv, 4);
-  s.counter = counter;
-  s.oldCount = 0;
-  s.oldNext = 0;
+  // A salt never seen from this sender: a reboot. It takes the oldest slot; the other marks stay.
+  SaltMark &m = sender->marks[sender->next];
+  sender->next = uint8_t((sender->next + 1) % SALT_MARKS);
+  m.used = true;
+  memcpy(m.salt, iv, 4);
+  m.counter = counter;
   return true;
 }
 

@@ -234,11 +234,18 @@ struct AtechSync::Impl : public SyncListener {
   char peerIds[MAX_PEERS][PEER_ID_CAP];
   char peerRoles[MAX_PEERS][PEER_ID_CAP];
   volatile size_t peerIdCount = 0;
-  // The last event received from a peer (the application check of a group deployment reads it).
-  char lastEventName[MAX_NAME + 1] = "";
-  char lastEventPayload[MAX_PAYLOAD + 1] = "";
-  uint8_t lastEventFrom[6] = {};
-  uint32_t lastEventMs = 0;
+  // The last events received from peers, newest first in the status (the application check of a group
+  // deployment looks for its probe among them, so a chattering application cannot hide it).
+  static constexpr size_t RECENT_EVENTS = 8;
+  struct RecentEvent {
+    char name[MAX_NAME + 1];
+    char payload[MAX_PAYLOAD + 1];
+    uint8_t from[6];
+    uint32_t atMs;
+  };
+  RecentEvent recentEvents[RECENT_EVENTS] = {};
+  uint8_t recentNext = 0;
+  uint8_t recentCount = 0;
   uint32_t eventsRx = 0;
 
   Impl() : session(engine), engine(session, *this), persistence(engine), discovery(engine, session, directory) {
@@ -344,12 +351,15 @@ struct AtechSync::Impl : public SyncListener {
   void onEvent(const EventInfo &event) override {
     if (event.remote) {
       ++eventsRx;
-      strncpy(lastEventName, event.name, MAX_NAME);
-      lastEventName[MAX_NAME] = 0;
-      strncpy(lastEventPayload, event.payload, MAX_PAYLOAD);
-      lastEventPayload[MAX_PAYLOAD] = 0;
-      memcpy(lastEventFrom, event.source, 6);
-      lastEventMs = millis();
+      RecentEvent &slot = recentEvents[recentNext];
+      recentNext = uint8_t((recentNext + 1) % RECENT_EVENTS);
+      if (recentCount < RECENT_EVENTS) ++recentCount;
+      strncpy(slot.name, event.name, MAX_NAME);
+      slot.name[MAX_NAME] = 0;
+      strncpy(slot.payload, event.payload, MAX_PAYLOAD);
+      slot.payload[MAX_PAYLOAD] = 0;
+      memcpy(slot.from, event.source, 6);
+      slot.atMs = millis();
     }
     Notification n = {};
     n.kind = 1;
@@ -432,6 +442,17 @@ struct AtechSync::Impl : public SyncListener {
     } else if (stored) {
       storage->remove(SyncPersistence::PROJECT_KEY);
     }
+  }
+
+  String recentEventJson(const RecentEvent &e, uint32_t now) {
+    String json;
+    json.reserve(160);
+    json += F("{\"name\":\""); json += jsonEscape(e.name);
+    json += F("\",\"payload\":\""); json += jsonEscape(e.payload);
+    json += F("\",\"from\":\""); json += idString(e.from);
+    json += F("\",\"agoMs\":"); json += String(now - e.atMs);
+    json += '}';
+    return json;
   }
 
   // The project part of the status: null on a stock image.
@@ -627,15 +648,13 @@ struct AtechSync::Impl : public SyncListener {
     }
     json += F("],\"project\":"); json += projectJson();
     json += F(",\"lastEvent\":");
-    if (!lastEventMs) {
-      json += F("null");
-    } else {
-      json += F("{\"name\":\""); json += jsonEscape(lastEventName);
-      json += F("\",\"payload\":\""); json += jsonEscape(lastEventPayload);
-      json += F("\",\"from\":\""); json += idString(lastEventFrom);
-      json += F("\",\"agoMs\":"); json += String(now - lastEventMs);
-      json += '}';
+    if (!recentCount) json += F("null"); else json += recentEventJson(recentEvents[(recentNext + RECENT_EVENTS - 1) % RECENT_EVENTS], now);
+    json += F(",\"lastEvents\":[");
+    for (uint8_t i = 0; i < recentCount; ++i) {   // newest first
+      if (i) json += ',';
+      json += recentEventJson(recentEvents[(recentNext + RECENT_EVENTS - 1 - i) % RECENT_EVENTS], now);
     }
+    json += ']';
     json += F(",\"heap\":"); json += String(ESP.getFreeHeap());
     json += F(",\"minHeap\":"); json += String(ESP.getMinFreeHeap());
     char diag[256];

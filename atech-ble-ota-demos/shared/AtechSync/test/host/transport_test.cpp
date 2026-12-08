@@ -651,6 +651,45 @@ static void a_complete_roster_refuses_an_unlisted_address() {
   CHECK(d.discovery.pairKeyFor(MAC_C, key));
 }
 
+// Review finding: the salt history treated any unknown salt as a reboot and made it current, so one
+// recorded frame from a boot that had left the history silenced the live peer until it rebooted again.
+// The guard keeps a high-water mark per salt instead; the live salt is never displaced.
+static void a_frame_from_an_evicted_boot_salt_never_silences_the_live_peer() {
+  LinkBus bus;
+  Stack a(bus, MAC_A, 11), b(bus, MAC_B, 22);
+  run({&a, &b}, 50);
+  pairStacks(a, b);
+  const size_t postedBefore = bus.posted.size();
+  CHECK(a.engine.set("demo.power", ValueType::Bool, "true", g_now));
+  run({&a, &b}, 500);
+  std::vector<uint8_t> oldBootFrame;
+  for (size_t i = postedBefore; i < bus.posted.size(); ++i) {
+    if (bus.posted[i].size() > 3 && bus.posted[i][3] == static_cast<uint8_t>(Type::State)) { oldBootFrame = bus.posted[i]; break; }
+  }
+  CHECK(!oldBootFrame.empty());
+  for (int boot = 0; boot < 6; ++boot) {   // six boots later the frame's salt has left any small history
+    a.sealer.reboot();
+    a.engine.forceHello();
+    run({&a, &b}, 1500);
+  }
+  CHECK(connectedTo(b, MAC_A));
+  b.link.deliver(MAC_A, oldBootFrame);     // an attacker replays the frame from A's first boot
+  run({&a, &b}, 100);
+  CHECK(a.engine.set("demo.power", ValueType::Bool, "false", g_now));   // the live peer must still be heard
+  run({&a, &b}, 2000);
+  const SyncEntry *e = b.engine.get("demo.power");
+  CHECK(e && std::strcmp(e->value, "false") == 0);
+  run({&a, &b}, 15000);
+  CHECK(connectedTo(b, MAC_A));            // and never counted as gone
+  CHECK(b.session.counters().replays <= 1u);
+  b.link.deliver(MAC_A, oldBootFrame);     // replaying it again changes nothing either
+  run({&a, &b}, 100);
+  CHECK(a.engine.set("demo.power", ValueType::Bool, "true", g_now));
+  run({&a, &b}, 2000);
+  e = b.engine.get("demo.power");
+  CHECK(e && std::strcmp(e->value, "true") == 0);
+}
+
 int main() {
   RUN(loopback_link_satisfies_the_link_contract);
   RUN(fake_sealer_satisfies_the_sealer_contract);
@@ -671,5 +710,6 @@ int main() {
   RUN(a_frame_from_a_previous_boot_is_a_replay_after_the_reboot);
   RUN(a_member_claiming_another_members_role_is_rejected);
   RUN(a_complete_roster_refuses_an_unlisted_address);
+  RUN(a_frame_from_an_evicted_boot_salt_never_silences_the_live_peer);
   return report("transport_test");
 }

@@ -73,6 +73,7 @@ private:
   Endpoint *find(const uint8_t mac[6]);
   const Endpoint *find(const uint8_t mac[6]) const;
   Endpoint *findOrAllocate(const uint8_t mac[6]);
+  void forgetEndpoints();
 
   DatagramSocket &_socket;
   uint8_t _mac[6];

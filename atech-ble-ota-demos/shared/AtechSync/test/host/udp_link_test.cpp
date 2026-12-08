@@ -279,6 +279,50 @@ static void two_stacks_pair_and_sync_over_udp_and_settle_on_unicast() {
   CHECK_EQ(b.session.counters().authFailures, 0u);
 }
 
+// Review finding: after a network transition every confirmed endpoint kept its old address for a minute,
+// so when both boards got new leases their hellos went into the void for most of that minute.
+static void both_addresses_change_and_traffic_resumes_within_a_hello_interval() {
+  FakeDatagramNetwork net;
+  UdpStack a(net, IP_A, MAC_A, 11), b(net, IP_B, MAC_B, 22);
+  auto run = [&](uint32_t ms) { const uint32_t until = g_now + ms; while (g_now < until) { g_now += 10; a.service(net); b.service(net); } };
+  run(50);
+  a.engine.openPairing(KEY1, g_now);
+  b.engine.pairWith(MAC_A, KEY1, 0, g_now);
+  run(3000);
+  CHECK(a.engine.peerFor(MAC_B) && a.engine.peerFor(MAC_B)->state == PeerState::Connected);
+  net.setIp(a.socket, 0x0A000021u);   // the router rebooted: both leases changed
+  net.setIp(b.socket, 0x0A000022u);
+  run(500);
+  const uint32_t started = g_now;
+  CHECK(a.engine.set("after.router", ValueType::Int, "1", g_now));
+  uint32_t seenAt = 0;
+  while (g_now - started < 20000 && !seenAt) {
+    run(100);
+    const SyncEntry *e = b.engine.get("after.router");
+    if (e && std::strcmp(e->value, "1") == 0) seenAt = g_now;
+  }
+  CHECK(seenAt != 0);
+  CHECK(seenAt - started < 8000);   // within the engine's connect timeout, not a minute
+  CHECK(a.engine.peerFor(MAC_B)->state == PeerState::Connected);
+}
+
+// Review finding: an oversized datagram was consumed and reported as "nothing waiting", which stopped the
+// drain for the tick and left no trace.
+static void an_oversized_datagram_is_counted_and_does_not_stop_the_drain() {
+  FakeDatagramNetwork net;
+  Node a(net, IP_A, MAC_A), b(net, IP_B, MAC_B);
+  tick(net, {&a, &b}, 20);
+  std::vector<uint8_t> huge(UdpLink::ENVELOPE + MAX_FRAME + 200, 0xEE);
+  a.socket->send(IP_B, UdpLink::DEFAULT_PORT, huge.data(), huge.size());
+  std::vector<uint8_t> frame = someFrame(10);
+  a.link.send(MAC_B, frame.data(), frame.size());
+  g_now += 10;
+  net.pump(g_now);
+  b.link.service(g_now, LinkPeerHint{});
+  CHECK_EQ(b.recorder.frames.size(), 1u);           // the good datagram behind it was delivered in the same tick
+  CHECK_EQ(b.link.counters().badEnvelope, 1u);      // and the oversize one was counted
+}
+
 int main() {
   RUN(encode_and_decode_round_trip_and_reject_bad_datagrams);
   RUN(a_frame_to_an_unknown_mac_goes_to_broadcast_and_a_confirmed_endpoint_gets_unicast);
@@ -289,5 +333,7 @@ int main() {
   RUN(a_stale_endpoint_falls_back_to_broadcast);
   RUN(at_most_eight_datagrams_per_service);
   RUN(two_stacks_pair_and_sync_over_udp_and_settle_on_unicast);
+  RUN(both_addresses_change_and_traffic_resumes_within_a_hello_interval);
+  RUN(an_oversized_datagram_is_counted_and_does_not_stop_the_drain);
   return report("udp_link_test");
 }

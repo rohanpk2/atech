@@ -34,16 +34,16 @@ struct FakeSocket : public atech::syncproto::DatagramSocket {
   uint32_t localIp() const override { return up ? ip : 0; }
   uint32_t broadcastIp() const override { return ip | ~mask; }
   bool send(uint32_t toIp, uint16_t toPort, const uint8_t *data, size_t len) override;
-  bool receive(uint32_t &fromIp, uint16_t &fromPort, uint8_t *out, size_t cap, size_t &len) override {
-    if (!opened || inbox.empty()) return false;
+  atech::syncproto::Receive receive(uint32_t &fromIp, uint16_t &fromPort, uint8_t *out, size_t cap, size_t &len) override {
+    if (!opened || inbox.empty()) return atech::syncproto::Receive::None;
     Datagram d = inbox.front();
     inbox.pop_front();
-    if (d.data.size() > cap) return false;
+    if (d.data.size() > cap) return atech::syncproto::Receive::Discarded;
     fromIp = d.fromIp;
     fromPort = d.fromPort;
     len = d.data.size();
     std::memcpy(out, d.data.data(), len);
-    return true;
+    return atech::syncproto::Receive::Datagram;
   }
 };
 

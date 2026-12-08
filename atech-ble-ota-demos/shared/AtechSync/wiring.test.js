@@ -181,7 +181,7 @@ assert.doesNotMatch(session, /addPeer\(/, 'the session never adds link peers (se
 // runs discovery under the engine lock, forgets the peers of a previous project at boot, and reports
 // the project in its status. The group key never reaches a JSON line or a Serial line.
 for (const needle of ['ProjectDiscovery discovery', 'ProjectMembership membership', 'discovery.tick(', 'session.setDiscovery(',
-                      'discovery.begin(', 'const bool forget = membership.valid ? !same : stored;', 'parseRoster(', 'projectRoster', '\\"lastEvent\\":', '\\"eventsRx\\":', '\\"heap\\":', '\\"minHeap\\":', '\\"link\\":', '\\"rosterRejected\\":', 'persistence.loadProject(', 'persistence.saveProject(', 'ProjectDiscovery::forgetProject(',
+                      'discovery.begin(', 'const bool forget = membership.valid ? !same : stored;', 'parseRoster(', 'projectRoster', '\\"lastEvent\\":', '\\"lastEvents\\":', '\\"eventsRx\\":', '\\"heap\\":', '\\"minHeap\\":', '\\"link\\":', '\\"rosterRejected\\":', 'persistence.loadProject(', 'persistence.saveProject(', 'ProjectDiscovery::forgetProject(',
                       '\\"project\\":', '\\"role\\":', '\\"incompatible\\":']) {
   assert.ok(wrapper.includes(needle), `AtechSync.cpp must contain ${needle}`);
 }

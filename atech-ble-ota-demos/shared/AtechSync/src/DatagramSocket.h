@@ -10,6 +10,12 @@
 namespace atech {
 namespace syncproto {
 
+enum class Receive : uint8_t {
+  None = 0,       // nothing waiting
+  Datagram = 1,   // one datagram copied out
+  Discarded = 2,  // one datagram consumed and dropped (it did not fit, or the read failed): keep draining
+};
+
 class DatagramSocket {
 public:
   virtual ~DatagramSocket() {}
@@ -20,8 +26,8 @@ public:
   virtual uint32_t localIp() const = 0;      // 0 when the network is down
   virtual uint32_t broadcastIp() const = 0;  // the subnet broadcast address
   virtual bool send(uint32_t ip, uint16_t port, const uint8_t *data, size_t len) = 0;
-  // Non-blocking: one waiting datagram, false when none (or when it does not fit cap).
-  virtual bool receive(uint32_t &ip, uint16_t &port, uint8_t *out, size_t cap, size_t &len) = 0;
+  // Non-blocking: one waiting datagram, or None; Discarded when one was consumed but could not be delivered.
+  virtual Receive receive(uint32_t &ip, uint16_t &port, uint8_t *out, size_t cap, size_t &len) = 0;
 };
 
 }  // namespace syncproto

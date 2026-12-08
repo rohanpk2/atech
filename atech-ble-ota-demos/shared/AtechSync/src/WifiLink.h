@@ -23,7 +23,7 @@ public:
   uint32_t localIp() const override;
   uint32_t broadcastIp() const override;
   bool send(uint32_t ip, uint16_t port, const uint8_t *data, size_t len) override;
-  bool receive(uint32_t &ip, uint16_t &port, uint8_t *out, size_t cap, size_t &len) override;
+  atech::syncproto::Receive receive(uint32_t &ip, uint16_t &port, uint8_t *out, size_t cap, size_t &len) override;
 
 private:
   AtechWifiLan *_lan;

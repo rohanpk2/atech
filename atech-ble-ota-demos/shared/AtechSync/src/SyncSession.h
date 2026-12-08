@@ -62,16 +62,21 @@ private:
   const uint8_t *keyFor(const uint8_t to[6], Type type, uint32_t nowMs) const;
   uint32_t now() const { return _clock ? _clock() : _lastNowMs; }
 
-  // Replay guard: the last accepted IV (boot salt + counter) per sender. A frame whose salt matches
-  // and whose counter did not advance is a replay; a new salt is a reboot and resets the counter.
+  // Replay guard: per sender, a high-water mark (the highest accepted counter) for each of the last
+  // SALT_MARKS boot salts seen. A frame under a known salt is accepted only when its counter advances
+  // that salt's mark; a frame under an unknown salt (a reboot) takes the oldest slot and disturbs no
+  // other mark, so a replayed frame from an old boot can never displace the live salt.
+  static constexpr size_t SALT_MARKS = 5;
+  struct SaltMark {
+    bool used;
+    uint8_t salt[4];
+    uint64_t counter;
+  };
   struct SeenIv {
     bool used;
     uint8_t mac[6];
-    uint8_t salt[4];
-    uint64_t counter;
-    uint8_t oldSalts[4][4];   // salts of the sender's previous boots: a frame under one of them is a replay
-    uint8_t oldCount;
-    uint8_t oldNext;
+    SaltMark marks[SALT_MARKS];
+    uint8_t next;   // the slot an unknown salt takes (round robin: the oldest insertion)
   };
   bool acceptIv(const uint8_t from[6], const uint8_t *iv);
 
