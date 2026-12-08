@@ -69,8 +69,10 @@ function compareVersion(revA, writerA, revB, writerB) {
 // dropEvents: the node acknowledges remote events but never records or forwards them (a receiver whose
 // application is deaf, for the verification tests). project: {id, rev, role} the board reports (a role
 // image); link: 'espnow' | 'wifi'.
+// chatter: {name, payload, everyMs} makes the node's "application" emit that event periodically, like a
+// generated application that publishes a reading.
 function createFakeSync({id, bus, helloMs = 3000, timeoutMs = 8000, retryMs = 150, pairWindowMs = 600000, pairReqMs = 1000, tickMs = 20,
-                         now = Date.now, log = () => {}, dropEvents = false, project = null, link = 'espnow'} = {}) {
+                         now = Date.now, log = () => {}, dropEvents = false, project = null, link = 'espnow', chatter = null} = {}) {
   if (!bus) throw new Error('createFakeSync needs a bus');
   const mac = String(id).replace(/^ATECH-/, '').toUpperCase();
   const toId = m => `ATECH-${m}`;
@@ -78,6 +80,8 @@ function createFakeSync({id, bus, helloMs = 3000, timeoutMs = 8000, retryMs = 15
   let membership = project && project.id ? {id: String(project.id).toUpperCase(), rev: Number(project.rev) || 0, role: String(project.role || '')} : null;
   let linkKind = String(link || 'espnow');
   let lastEvent = null;    // {name, payload, from, atMs} of the last remote event
+  const recentEvents = [];  // newest first, at most 8, like the firmware's status
+  let lastChatterMs = 0;
   const peers = [];            // {mac, key, channel, confirmed, state, lastRxMs, lastAckMs, lastTxMs, nextPairMs, pairAttempts, nonce, dedupe, digestMisses}
   const store = new Map();     // key -> {type, value, revision, writer}
   const queue = [];            // {peer, type, msgId, body, attempts, nextAt, key}
@@ -217,6 +221,8 @@ function createFakeSync({id, bus, helloMs = 3000, timeoutMs = 8000, retryMs = 15
         if (dropEvents) break;   // a deaf application: acknowledged, never seen
         stats.eventsRx++;
         lastEvent = {name: message.name, payload: message.payload || '', from: toId(peer.mac), atMs: now()};
+        recentEvents.unshift(lastEvent);
+        if (recentEvents.length > 8) recentEvents.pop();
         node.events.push({name: message.name, payload: message.payload || '', source: toId(peer.mac), remote: true});
         for (const other of peers) if (other.mac !== peer.mac && other.confirmed) { enqueue(other.mac, 'event', {name: message.name, payload: message.payload}); stats.forwarded++; }
         break;
@@ -361,6 +367,7 @@ function createFakeSync({id, bus, helloMs = 3000, timeoutMs = 8000, retryMs = 15
       peers: peers.map(p => ({id: toId(p.mac), state: p.state, confirmed: Boolean(p.confirmed), channel: p.channel || 0})),
       project: membership ? {...membership} : null,
       lastEvent: lastEvent ? {name: lastEvent.name, payload: lastEvent.payload, from: lastEvent.from, agoMs: t - lastEvent.atMs} : null,
+      lastEvents: recentEvents.map(e => ({name: e.name, payload: e.payload, from: e.from, agoMs: t - e.atMs})),
       heap: 200000, minHeap: 180000, link: {kind: linkKind, channel},
       state, queued: queue.length, stats: {...stats},
     };
@@ -400,7 +407,18 @@ function createFakeSync({id, bus, helloMs = 3000, timeoutMs = 8000, retryMs = 15
     setProject: p => { membership = p && p.id ? {id: String(p.id).toUpperCase(), rev: Number(p.rev) || 0, role: String(p.role || '')} : null; },
     setLink: kind => { linkKind = String(kind || 'espnow'); },
     get lastEvent() { return lastEvent; },
-    start() { if (timer) return; bus.attach(mac, node); timer = setInterval(tick, tickMs); timer.unref(); },
+    start() {
+      if (timer) return;
+      bus.attach(mac, node);
+      timer = setInterval(() => {
+        tick();
+        if (chatter && chatter.name && now() - lastChatterMs >= (chatter.everyMs || 100)) {
+          lastChatterMs = now();
+          command(`op=event&name=${encodeURIComponent(chatter.name)}&payload=${encodeURIComponent(`${chatter.payload || 'tick'}-${lastChatterMs}`)}`, true);
+        }
+      }, tickMs);
+      timer.unref();
+    },
     stop() { if (timer) clearInterval(timer); timer = null; bus.detach(mac); },
   });
   return node;

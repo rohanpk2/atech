@@ -422,7 +422,7 @@ class GroupDeploymentStore {
   // A board's sync report, normalized: from a live probe when it is on the LAN, else its last
   // cloud report. State values are strings whatever form the report used.
   async syncStatus(deviceId) {
-    const none = error => ({paired: false, connected: false, peer: '', peers: null, project: null, link: null, lastEvent: null, state: {}, error});
+    const none = error => ({paired: false, connected: false, peer: '', peers: null, project: null, link: null, lastEvent: null, lastEvents: [], state: {}, error});
     try {
       const record = this.devices.get(deviceId);
       let sync = null;
@@ -439,13 +439,15 @@ class GroupDeploymentStore {
       for (const [key, entry] of Object.entries(sync.state || {})) state[key] = entry && typeof entry === 'object' ? String(entry.v) : String(entry);
       const project = sync.project && typeof sync.project === 'object' && sync.project.id
         ? {id: String(sync.project.id).toUpperCase(), rev: Number(sync.project.rev) || 0, role: String(sync.project.role || '')} : null;
-      const lastEvent = sync.lastEvent && typeof sync.lastEvent === 'object'
-        ? {name: String(sync.lastEvent.name || ''), payload: String(sync.lastEvent.payload || ''), from: String(sync.lastEvent.from || ''), agoMs: Number(sync.lastEvent.agoMs) || 0} : null;
+      const toEvent = e => (e && typeof e === 'object' ? {name: String(e.name || ''), payload: String(e.payload || ''), from: String(e.from || ''), agoMs: Number(e.agoMs) || 0} : null);
+      const lastEvent = toEvent(sync.lastEvent);
+      // The recent events, newest first: older firmware reports only the last one.
+      const lastEvents = Array.isArray(sync.lastEvents) ? sync.lastEvents.map(toEvent).filter(Boolean) : (lastEvent ? [lastEvent] : []);
       const link = sync.link && typeof sync.link === 'object'
         ? {kind: String(sync.link.kind || ''), ip: sync.link.ip ? String(sync.link.ip) : '', channel: Number(sync.link.channel) || 0} : null;
       return {paired: Boolean(sync.paired), connected: Boolean(sync.connected), peer: String(sync.peer || ''),
               peers: Array.isArray(sync.peers) ? sync.peers.map(p => ({id: String(p.id || ''), state: String(p.state || ''), confirmed: Boolean(p.confirmed)})) : null,
-              project, link, lastEvent, state, error: null};
+              project, link, lastEvent, lastEvents, state, error: null};
     } catch (error) { return none(error.message); }
   }
 
@@ -587,7 +589,7 @@ class GroupDeploymentStore {
     while (this.now() - started < this.options.propagationTimeoutMs) {
       if (group.abortRequested) return {...base, payload, error: 'Aborted'};
       const status = await this.syncStatus(receiver);
-      if (status.lastEvent && status.lastEvent.name === pick.event.name && status.lastEvent.payload === payload) return {...base, ok: true, payload, ms: this.now() - started};
+      if (status.lastEvents.some(e => e.name === pick.event.name && e.payload === payload)) return {...base, ok: true, payload, ms: this.now() - started};
       await this.deps.delay(this.options.pollMs);
     }
     return {...base, payload, ms: this.now() - started, error: `${receiver} did not report event ${pick.event.name} from ${pick.from} within ${this.options.propagationTimeoutMs} ms`};

@@ -290,3 +290,15 @@ test('an ESP-NOW project is unchanged: its boards report the espnow link', async
     assert.equal(done.verification.connectivity.boards[A].link.kind, 'espnow');
   } finally { await f.stop(); }
 });
+
+// Review finding: the event check keyed on one lastEvent slot, which an application that emits a
+// contract event every few milliseconds overwrote before the next poll.
+test('a chattering emitter does not hide the verification event', async () => {
+  const f = await bootGroupFixture({contract: EVENTS_ONLY, syncA: {chatter: {name: 'button.pressed', payload: 'reading', everyMs: 5}}});
+  try {
+    const done = await f.groups.run(f.groups.create({projectId: f.project.id, rev: 1, ownerId: 'alice'}).id);
+    assert.equal(done.state, 'succeeded', JSON.stringify(done.verification && done.verification.application));
+    assert.equal(done.verification.application.events.ok, true);
+    assert.ok(f.devB.state.sync.status().lastEvents.length >= 2, 'the board remembers more than the last event');
+  } finally { await f.stop(); }
+});

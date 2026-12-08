@@ -65,10 +65,10 @@
     function renderTransportHint() {
       const select = $('projectTransport');
       const chosen = state.transports.find(t => t.id === select.value) || null;
-      state.transport = select.value || 'esp-now';
+      state.transport = select.value || '';
       $('projectTransportHint').textContent = chosen
         ? `${chosen.name}: ${chosen.summary} Needs ${chosen.requirements.join('; ')}. ${chosen.whenToUse}`
-        : 'ESP-NOW: boards talk directly over the radio; no router needed.';
+        : 'The planner picks the connection from your request (ESP-NOW unless the request asks for the Wi-Fi network). Choose one here to insist on it.';
     }
 
     async function loadTransports() {
@@ -80,12 +80,15 @@
       } catch (_) { state.transports = []; }
       const options = state.transports.length ? state.transports : [{id: 'esp-now', name: 'ESP-NOW'}];
       select.replaceChildren();
+      const any = el('option', '', 'Let the planner choose');
+      any.value = '';
+      select.append(any);
       for (const t of options) {
         const option = el('option', '', t.name);
         option.value = t.id;
         select.append(option);
       }
-      select.value = options.some(t => t.id === 'esp-now') ? 'esp-now' : options[0].id;
+      select.value = '';
       renderTransportHint();
     }
 
@@ -173,7 +176,8 @@
       setBadge('Planning', 'working');
       setStatus('Planning the boards, their roles and what they share.', 'working');
       try {
-        const response = await api('/api/projects/plan', json({prompt, dryRun: true, transport: state.transport || $('projectTransport').value || 'esp-now'}));
+        const chosenTransport = state.transport || $('projectTransport').value || '';
+        const response = await api('/api/projects/plan', json(chosenTransport ? {prompt, dryRun: true, transport: chosenTransport} : {prompt, dryRun: true}));
         const body = await readJson(response);
         if (response.ok && body.manifest) {
           state.manifest = body.manifest;

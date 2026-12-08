@@ -178,15 +178,18 @@ to `AtechSync`, which parses them into a `ProjectMembership` (`shared/AtechSync/
   counts as found only once its role is known, so discovery also runs, and names the roles, when a
   pairing already exists. Manual pairing (`sync code` / `sync pair`) still works on a role image; the
   engine, codec, store, OTA, provisioning, rollback and identity are unchanged.
-- **Replays.** The session keeps the last `(salt, counter)` IV per sender and the salts of that
-  sender's last four boots: a frame whose counter does not advance, or whose salt is a previous
-  boot's, is dropped (`replays` counter), DISCOVER included, so a recorded announcement cannot reopen
-  pairing or unpair a member and a frame recorded before a peer rebooted stays dead after it. A never
-  seen salt is a reboot and is accepted. The receiving board's own reboot empties its tracker; see
-  section 10 for that window.
-- **Status facts for verification.** The status reports `lastEvent` (the last event received from a
-  peer: name, payload, from, age), `stats.eventsRx`, `heap`/`minHeap`, and `link` (the link's own
-  diagnostics: `{"kind":"espnow","channel":…}` or `{"kind":"wifi","ip":…,"port":47365,…}`).
+- **Replays.** The session keeps, per sender, a high-water mark (the highest accepted counter) for
+  each of the last five boot salts it has seen: a frame under a known salt must advance that salt's
+  mark or it is dropped (`replays` counter), DISCOVER included, so a recorded announcement cannot
+  reopen pairing or unpair a member and a frame recorded before a peer rebooted stays dead after it.
+  A never seen salt is a reboot: it takes the oldest slot and disturbs no other mark, so a replayed
+  frame from an old boot can never displace the live salt or silence the peer. The receiving board's
+  own reboot empties its tracker; see section 10 for that window.
+- **Status facts for verification.** The status reports `lastEvent` and `lastEvents` (the last eight
+  events received from peers, newest first: name, payload, from, age; the application check looks for
+  its probe among them, so an application that emits the same event every few milliseconds cannot
+  hide it), `stats.eventsRx`, `heap`/`minHeap`, and `link` (the link's own diagnostics:
+  `{"kind":"espnow","channel":…}` or `{"kind":"wifi","ip":…,"port":47365,…}`).
 
 ## 6. Group deployment
 
@@ -356,7 +359,8 @@ each other). `GET /api/transports` serves it.
   networks are refused naming both addresses); a board whose address is unknown, one that only reports
   to the cloud, passes with an entry in `group.warnings`. Verification requires each board's reported
   `link.kind` to be `wifi`.
-- **Dashboard.** The panel offers the transports with their requirements, names the connection in the
+- **Dashboard.** The panel lets the planner choose the connection from the request unless the user
+  insists on one of the transports (each shown with its requirements), names the connection in the
   plan preview, marks boards that report no Wi-Fi when the project is Wi-Fi LAN, lists each board's link
   facts (kind, address or channel) and the group's warnings in the diagnostics, and shows the hardware
   acceptance status (`GET /api/hardware-acceptance`: the latest two-board harness report per run label

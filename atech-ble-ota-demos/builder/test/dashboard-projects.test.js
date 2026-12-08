@@ -163,9 +163,14 @@ for (const demo of [1, 2]) {
     assert.deepEqual(errors, [], errors.join(' | '));
     assert.equal(doc.getElementById('projectsPanel').hidden, false, 'the backend has project routes, so the panel shows');
     const transport = doc.getElementById('projectTransport');
-    assert.deepEqual([...transport.options].map(o => o.value), ['esp-now', 'wifi-lan'], 'the registry fills the transport choice');
-    assert.equal(transport.value, 'esp-now');
+    assert.deepEqual([...transport.options].map(o => o.value), ['', 'esp-now', 'wifi-lan'], 'the planner chooses unless the user insists');
+    assert.equal(transport.value, '');
+    assert.match(doc.getElementById('projectTransportHint').textContent, /planner/i);
+    transport.value = 'esp-now';
+    transport.dispatchEvent(new window.Event('change'));
     assert.match(doc.getElementById('projectTransportHint').textContent, /radio range/);
+    transport.value = '';
+    transport.dispatchEvent(new window.Event('change'));
     assert.match(doc.getElementById('projectHardwareStatus').textContent, /pending/i);
 
     doc.getElementById('projectPrompt').value = PROMPT;
@@ -176,7 +181,7 @@ for (const demo of [1, 2]) {
     assert.equal(planCalls[0].method, 'POST');
     assert.equal(planCalls[0].body.dryRun, true);
     assert.equal(planCalls[0].body.prompt, PROMPT);
-    assert.equal(planCalls[0].body.transport, 'esp-now', 'the chosen transport travels with the prompt');
+    assert.equal(planCalls[0].body.transport, undefined, 'no insistence: the request decides the transport');
     assert.equal(doc.getElementById('projectPreview').hidden, false);
     assert.match(doc.getElementById('projectPreviewName').textContent, /Doorbell/);
     assert.equal(doc.querySelectorAll('#projectPreviewBoards .project-board').length, 2);
