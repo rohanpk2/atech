@@ -144,12 +144,19 @@ static void fake_sealer_satisfies_the_sealer_contract() {
 
 // ---- two complete stacks -----------------------------------------------------------------------------
 
+// Mirrors what the ESP32 wrapper does with peer transitions: the link learns and forgets addresses as
+// the engine's peer table changes, never from the session's send path.
 struct RecordingListener : public SyncListener {
   struct Change { std::string key, value; bool remote; };
   std::vector<Change> changes;
   std::vector<std::string> events;
+  SyncLink *link = nullptr;
   void onState(const StateChange &change) override { changes.push_back({change.entry->key, change.entry->value, change.remote}); }
   void onEvent(const EventInfo &event) override { events.push_back(event.name); }
+  void onPeer(const SyncPeer &peer, PeerState) override {
+    if (!link) return;
+    if (peer.state == PeerState::None) link->removePeer(peer.mac); else link->addPeer(peer.mac);
+  }
 };
 
 struct Stack {
@@ -160,6 +167,7 @@ struct Stack {
   SyncEngine engine;
 
   Stack(LinkBus &bus, const uint8_t *mac, uint32_t seed) : link(bus, mac), session(engine), engine(session, listener) {
+    listener.link = &link;
     session.attach(sealer, link);
     session.setClock(clockNow);
     engine.begin(mac, g_now, seed);
@@ -211,7 +219,8 @@ static void two_stacks_pair_and_sync_through_sealed_frames() {
   CHECK_EQ(a.session.counters().authFailures, 0u);
   CHECK_EQ(b.session.counters().authFailures, 0u);
   CHECK_EQ(a.session.counters().unknownSenders, 0u);
-  CHECK(a.link.peerCount() >= 1);   // the session made the peer reachable on the link
+  CHECK_EQ(a.link.peerCount(), 1u);   // the peer transition made B reachable on A's link
+  CHECK_EQ(b.link.peerCount(), 1u);
 
   CHECK(a.engine.set("demo.power", ValueType::Bool, "true", g_now));
   run({&a, &b}, 1000);
@@ -258,6 +267,21 @@ static void two_stacks_pair_and_sync_through_sealed_frames() {
   CHECK(a.engine.peerFor(MAC_B)->state == PeerState::Connected);
 }
 
+static void unpair_forgets_the_peer_on_both_links() {
+  LinkBus bus;
+  Stack a(bus, MAC_A, 11), b(bus, MAC_B, 22);
+  run({&a, &b}, 50);
+  pairStacks(a, b);
+  CHECK_EQ(a.link.peerCount(), 1u);
+  CHECK(a.engine.unpairAll(g_now));
+  run({&a, &b}, 500);
+  CHECK_EQ(bus.count(Type::Unpair), 1);                 // the UNPAIR still left A ...
+  CHECK(b.engine.peerFor(MAC_A) == nullptr);           // ... and B forgot A
+  CHECK_EQ(a.link.peerCount(), 0u);                     // no link entry survives the removal on either side
+  CHECK_EQ(b.link.peerCount(), 0u);
+  CHECK_EQ(a.engine.peerCount(), 0u);
+}
+
 static void link_changed_forces_hello() {
   LinkBus bus;
   Stack a(bus, MAC_A, 11), b(bus, MAC_B, 22);
@@ -292,6 +316,7 @@ int main() {
   RUN(loopback_link_satisfies_the_link_contract);
   RUN(fake_sealer_satisfies_the_sealer_contract);
   RUN(two_stacks_pair_and_sync_through_sealed_frames);
+  RUN(unpair_forgets_the_peer_on_both_links);
   RUN(link_changed_forces_hello);
   RUN(send_failure_is_counted_and_reported_to_engine);
   return report("transport_test");

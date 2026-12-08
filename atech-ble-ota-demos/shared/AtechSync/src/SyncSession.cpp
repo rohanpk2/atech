@@ -30,7 +30,8 @@ bool SyncSession::send(const uint8_t to[6], Type type, const uint8_t *body, size
   uint8_t frame[MAX_FRAME];
   size_t frameLen = 0;
   if (!_sealer->seal(key, type, body, len, frame, sizeof frame, frameLen)) return false;
-  _link->addPeer(to);
+  // Link peer entries follow the engine's peer table (the owner adds and removes them on peer
+  // transitions); the link itself makes an address reachable for the frame it is handed.
   if (!_link->send(to, frame, frameLen)) { _counters.sendFailures++; return false; }
   return true;
 }

@@ -168,5 +168,12 @@ for (const fn of ['String statusJson()', 'String compactStatusJson()', 'String b
   assert.match(body.slice(0, 400), /if \(!guard\.held\) return/, `${fn} honours a lock timeout`);
 }
 assert.match(wrapper, /volatile bool cachedPaired/, 'isPaired/isConnected read cached flags, never the engine without the lock');
+// Link peer entries follow the engine's peer table (both local and remote unpair), never the send path:
+// the engine transmits UNPAIR before it reports the removal, so a removal from the send path would be undone.
+const onPeerBody = wrapper.match(/void onPeer\(const SyncPeer &peer, PeerState previous\) override \{[\s\S]*?\n  \}/);
+assert.ok(onPeerBody, 'Impl::onPeer must exist');
+assert.match(onPeerBody[0], /link->removePeer\(peer\.mac\)/, 'a removed peer leaves the link');
+assert.match(onPeerBody[0], /link->addPeer\(peer\.mac\)/, 'a new peer becomes reachable on the link');
+assert.doesNotMatch(session, /addPeer\(/, 'the session never adds link peers (sending an UNPAIR would re-add the peer being removed)');
 
 console.log('AtechSync wiring structure tests passed');

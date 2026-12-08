@@ -340,6 +340,13 @@ struct AtechSync::Impl : public SyncListener {
 
   void onPeer(const SyncPeer &peer, PeerState previous) override {
     Serial.printf("[sync] peer %s: %s -> %s\n", idString(peer.mac).c_str(), peerStateName(previous), peerStateName(peer.state));
+    // The link learns and forgets addresses with the engine's peer table, for a local and a remote
+    // unpair alike. The engine transmits UNPAIR before reporting the removal, so this is the one
+    // place a removal sticks (esp_now_del_peer in the ESP-NOW adapter).
+    if (link) {
+      if (peer.state == PeerState::None) link->removePeer(peer.mac);
+      else link->addPeer(peer.mac);
+    }
     String json;
     json.reserve(80);
     json += F("{\"peer\":\""); json += idString(peer.mac);
@@ -448,12 +455,7 @@ struct AtechSync::Impl : public SyncListener {
     if (op == "unpair") {
       Guard guard(*this);
       if (!guard.held) { result.error = F("Busy"); return result; }
-      for (size_t i = 0; i < MAX_PEERS; ++i) {
-        const SyncPeer *peer = engine.peer(i);
-        if (!peer) break;
-        link->removePeer(peer->mac);
-      }
-      engine.unpairAll(millis());
+      engine.unpairAll(millis());   // onPeer() drops each link entry after its UNPAIR has left
       pairingCode = "";
       result.ok = true;
       Serial.println(F("[sync] unpaired"));
