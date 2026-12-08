@@ -84,8 +84,9 @@ class ProjectStore {
     fs.mkdirSync(dir, {recursive: true});
     const file = path.join(dir, 'project.json');
     const temp = `${file}.${process.pid}.tmp`;
-    fs.writeFileSync(temp, JSON.stringify(project, null, 2));
+    fs.writeFileSync(temp, JSON.stringify(project, null, 2), {mode: 0o600});   // the group key lives here
     fs.renameSync(temp, file);
+    try { fs.chmodSync(file, 0o600); } catch { /* best effort */ }
   }
 
   lookup(id) {

@@ -6,7 +6,7 @@ const os = require('node:os');
 const path = require('node:path');
 const {loadConfig} = require('../lib/config');
 const {rewritePlatformioIni, renderAppBuildHeader, prepareWorkspace, compileWorkspace, workspaceDir, releaseWorkspace, readWorkspaceLock,
-       holdWorkspaceLock, LOCK_STALE_MS} = require('../lib/workspace');
+       holdWorkspaceLock, takeOverStaleLock, LOCK_STALE_MS} = require('../lib/workspace');
 const {execFile} = require('node:child_process');
 const {buildFlagsEnv} = require('../lib/installer');
 
@@ -215,6 +215,55 @@ test('two real processes racing for one workspace lock: exactly one wins', async
   const lock = readWorkspaceLock(config, 1);
   assert.ok(lock && lock.slot.startsWith('racer-'), 'the winner holds the lock');
   fs.rmSync(config.buildsDir, {recursive: true, force: true});
+});
+
+// Review finding: two processes that both read the same stale lock could both "take it over" (unlink,
+// create), the second deleting the first's fresh lock. A takeover renames the stale file away, and a
+// rename of one file succeeds for exactly one caller.
+test('a stale lock is taken over by exactly one caller: the rename succeeds once', () => {
+  const config = tempConfig();
+  const file = path.join(config.buildsDir, 'workspaces', 'demo1.lock');
+  fs.mkdirSync(path.dirname(file), {recursive: true});
+  fs.writeFileSync(file, JSON.stringify({slot: 'ghost', pid: 999999, at: '2026-01-01T00:00:00Z'}));
+  assert.equal(takeOverStaleLock(file), true, 'the first caller takes the stale lock over');
+  assert.equal(fs.existsSync(file), false, 'the stale lock is gone');
+  assert.equal(takeOverStaleLock(file), false, 'a second caller finds nothing to take over');
+  assert.deepEqual(fs.readdirSync(path.dirname(file)), [], 'no renamed leftovers');
+  fs.rmSync(config.buildsDir, {recursive: true, force: true});
+});
+
+test('two real processes racing for a stale workspace lock: exactly one wins', async () => {
+  for (let round = 0; round < 3; round++) {
+    const config = tempConfig();
+    const lockFile = path.join(config.buildsDir, 'workspaces', 'demo1.lock');
+    fs.mkdirSync(path.dirname(lockFile), {recursive: true});
+    fs.writeFileSync(lockFile, JSON.stringify({slot: 'ghost', pid: 999999, at: '2026-01-01T00:00:00Z'}));
+    const old = new Date(Date.now() - LOCK_STALE_MS - 60000);
+    fs.utimesSync(lockFile, old, old);
+    const go = path.join(config.buildsDir, 'go');
+    const script = path.join(config.buildsDir, 'race.js');
+    fs.writeFileSync(script, `
+      const fs = require('node:fs');
+      const {prepareWorkspace} = require(process.argv[2]);
+      const config = JSON.parse(fs.readFileSync(process.argv[3], 'utf8'));
+      const deadline = Date.now() + 5000;
+      while (!fs.existsSync(process.argv[5]) && Date.now() < deadline) {}
+      prepareWorkspace(1, {code: 'x', meta: {buildId: 'race', appName: 'race', appVersion: 3, targetDeviceId: ''}}, {config, slot: process.argv[4]})
+        .then(() => console.log('ok'), error => console.log(/held by job/.test(error.message) ? 'held' : 'error: ' + error.message));
+    `);
+    const configFile = path.join(config.buildsDir, 'config.json');
+    fs.writeFileSync(configFile, JSON.stringify(config));
+    const run = slot => new Promise(resolve => execFile(process.execPath, [script, require.resolve('../lib/workspace'), configFile, slot, go],
+                                                        {timeout: 20000}, (error, stdout, stderr) => resolve({error, out: stdout.trim(), stderr})));
+    const children = [run('racer-aaaaaa'), run('racer-bbbbbb')];
+    await new Promise(resolve => setTimeout(resolve, 400));
+    fs.writeFileSync(go, 'go');
+    const results = await Promise.all(children);
+    assert.deepEqual(results.map(r => r.out).sort(), ['held', 'ok'], `round ${round}: ${JSON.stringify(results.map(r => ({out: r.out, err: r.stderr.slice(0, 200)})))}`);
+    const lock = readWorkspaceLock(config, 1);
+    assert.ok(lock && lock.slot.startsWith('racer-'), 'the winner holds the lock, not the ghost');
+    fs.rmSync(config.buildsDir, {recursive: true, force: true});
+  }
 });
 
 test('renderAppBuildHeader writes the project membership for a role build and empty values otherwise', () => {

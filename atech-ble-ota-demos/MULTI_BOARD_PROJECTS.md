@@ -144,8 +144,12 @@ to `AtechSync`, which parses them into a `ProjectMembership` (`shared/AtechSync/
   dropped and counted (`discoverRejected`): another project's boards, or a stranger, never reach the
   discovery code. A DISCOVER that authenticates and matches id, revision and hash makes both boards
   derive the same pairing key, `HMAC-SHA256(groupKey, "atech-pair" | lowMAC | highMAC)[0..16)`, and
-  the engine's unchanged handshake runs: the higher address opens pairing with that key, the lower
-  one requests it. No code is typed, no key is exchanged over the air.
+  the engine's unchanged handshake runs: the lower address requests with that key; the higher one
+  accepts a request sealed under the key it derives for that sender, without opening a pairing
+  window. The engine's one manual pairing-key slot is therefore never touched by discovery: a
+  `sync code` typed on a role image keeps working, three or more members pair without contending for
+  it, and the orchestrator's assisted pairing never races it. No code is typed, no key is exchanged
+  over the air.
 - **Roles over the air.** The DISCOVER names the sender's role; `PeerDirectory` binds it, so a board
   knows which role each peer is (`atech::sync::role()`, `atech::sync::peerRoleAt(i)`; status JSON
   `project.role` and `peers[].role`).
@@ -156,12 +160,15 @@ to `AtechSync`, which parses them into a `ProjectMembership` (`shared/AtechSync/
   it is partly deployed the project reports `mixed: true`.
 - **Across power cycles and reflashes.** The membership (id, revision, hash) is recorded in NVS next
   to the peers and the state table. At boot the image's membership is compared with the record: the
-  same project keeps its peers and state; a different project, revision or contract (or a stock image
-  after a role image) forgets the previous project's peers and state table before discovery starts.
-  Manual pairing (`sync code` / `sync pair`) still works on a role image; the engine, codec, store,
-  OTA, provisioning, rollback and identity are unchanged.
+  same project keeps its peers and state; a different project, revision or contract, the first boot
+  of a role image (peers paired by hand before it arrived are not this project's), or a stock image
+  after a role image forgets the previous peers and state table before discovery starts. A member
+  counts as found only once its role is known, so discovery also runs, and names the roles, when a
+  pairing already exists. Manual pairing (`sync code` / `sync pair`) still works on a role image; the
+  engine, codec, store, OTA, provisioning, rollback and identity are unchanged.
 - **Replays.** The session keeps the last `(salt, counter)` IV per sender and drops a frame whose
-  counter does not advance (`replays` counter); a rebooted peer starts a new salt and is accepted.
+  counter does not advance (`replays` counter), DISCOVER included, so a recorded announcement cannot
+  reopen pairing or unpair a member; a rebooted peer starts a new salt and is accepted.
 
 ## 6. Group deployment
 
@@ -230,17 +237,23 @@ and the panel stays hidden on a backend without the project routes. No code is s
 
 What is protected, and how it is tested:
 
-- **The group key** lives in `project.json` (mode 0600 like the other stores), in the job's memory
-  during its build and in `app_build.h` of the role image. It is stripped from every project snapshot
-  and API answer, never written to a job record, `meta.json` or a log, and never printed or reported
-  by the firmware (`projects.test.js`, `jobs.test.js`, `wiring.test.js` forbid it line by line).
+- **The group key** lives in `project.json` (written with mode 0600 like the other secret stores,
+  tested), in the job's memory during its build and in `app_build.h` of the role image, inside the
+  compile workspace under `.ai-builds/workspaces/` (ignored by git, so a `git commit -a` after a role
+  build cannot leak it). It is stripped from every project snapshot and API answer, never written to
+  a job record, `meta.json` or a log, and never printed or reported by the firmware
+  (`projects.test.js`, `jobs.test.js`, `wiring.test.js` forbid it line by line).
 - **Discovery is authenticated.** A DISCOVER is sealed under the group key; a frame of another
   project or a stranger fails to unseal and is counted, never parsed. Only a holder of the key can
   make a board derive a pairing key (`transport_test.cpp`: a stranger project cannot pair).
 - **Pairing keys are derived, never sent.** Both members derive the same per-pair key from the group
-  key and their two addresses; the engine's handshake and GCM sealing are unchanged.
+  key and their two addresses; the higher address accepts a request only when it unseals under the
+  key derived for that very sender, so discovery never opens the engine's manual pairing window
+  (`transport_test.cpp`: three members pair with no authentication failure; a manual code survives
+  discovery and still pairs a stock board).
 - **Replay guard.** The session drops a frame whose `(salt, counter)` does not advance for its sender
-  and counts it (`transport_test.cpp`: a replayed frame is dropped, a rebooted peer is accepted).
+  and counts it, DISCOVER included (`transport_test.cpp`: a replayed STATE frame and a replayed
+  DISCOVER are dropped, a rebooted peer is accepted).
 - **Incompatible revisions never operate together**: reported and unpaired on the air (section 5),
   refused as a target state by the orchestrator (section 6).
 - **Authorization is unchanged**: pairing changes stay privileged (serial, owner grant over Bluetooth,
@@ -248,8 +261,9 @@ What is protected, and how it is tested:
   owner's relay with the boards' own tokens. Every project, build, device and group route is scoped
   to the dashboard principal that owns it.
 - **Workspace lock.** Created atomically (`wx`), heartbeated every 30 s, stale only when its process
-  is gone or 5 minutes silent; every writer (jobs, the warm-cache script) takes it. A test races two
-  real processes for one lock.
+  is gone or 5 minutes silent; a stale lock is taken over by renaming it aside, which succeeds for
+  exactly one contender; every writer (jobs, the warm-cache script) takes it. Tests race two real
+  processes for a free lock and for a stale one.
 
 What the prototype does not protect against: a party with the role image (or the backend's
 `project.json`) holds the group key and can join or disrupt that project; the group key never

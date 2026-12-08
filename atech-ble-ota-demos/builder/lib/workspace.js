@@ -138,7 +138,10 @@ function acquireWorkspaceLock(config, demo, slot) {
   const file = lockPath(config, demo);
   fs.mkdirSync(path.dirname(file), {recursive: true});
   const record = JSON.stringify({slot: String(slot), pid: process.pid, at: new Date().toISOString()});
-  for (let attempt = 0; attempt < 3; attempt++) {
+  // A contender may see the file missing (released, or moved aside by a takeover) or still empty (another
+  // process between its create and its write): both mean "look again in a moment", not "give up".
+  const pause = new Int32Array(new SharedArrayBuffer(4));
+  for (let attempt = 0; attempt < 20; attempt++) {
     try {
       const fd = fs.openSync(file, 'wx');
       try { fs.writeSync(fd, record); } finally { fs.closeSync(fd); }
@@ -147,15 +150,25 @@ function acquireWorkspaceLock(config, demo, slot) {
       if (error.code !== 'EEXIST') throw error;
     }
     const current = readWorkspaceLock(config, demo);
-    if (!current) continue;   // released between the open and the read: try again
+    if (!current) { Atomics.wait(pause, 0, 0, 5); continue; }
     if (current.slot === String(slot)) { fs.writeFileSync(file, record); return file; }
     if (!lockIsStale(file, current)) {
       throw new Error(`Workspace demo${demo} is held by job ${current.slot} (pid ${current.pid} since ${current.at}); ` +
                       'one build of a demo at a time');
     }
-    try { fs.unlinkSync(file); } catch (error) { if (error.code !== 'ENOENT') throw error; }   // stale: take it over
+    takeOverStaleLock(file);   // stale: exactly one caller moves it aside, then the loop retries the atomic create
   }
   throw new Error(`Workspace demo${demo} lock could not be acquired`);
+}
+
+// Moves a stale lock out of the way. A rename of one file succeeds for exactly one caller, so two
+// processes that both read the same stale lock cannot both "take it over" (an unlink-then-create
+// takeover let the second delete the first's fresh lock). True when this caller moved it.
+function takeOverStaleLock(file) {
+  const aside = `${file}.stale.${process.pid}.${Date.now()}`;
+  try { fs.renameSync(file, aside); } catch (error) { if (error.code === 'ENOENT') return false; throw error; }
+  try { fs.unlinkSync(aside); } catch { /* best effort */ }
+  return true;
 }
 
 // Keeps a held lock fresh while a long compile runs; stop() ends the heartbeat.
@@ -212,4 +225,4 @@ async function compileWorkspace(demo, dir, {config = loadConfig(), onLine, timeo
 }
 
 module.exports = {rewritePlatformioIni, renderAppBuildHeader, prepareWorkspace, compileWorkspace, releaseWorkspace, readWorkspaceLock,
-                  holdWorkspaceLock, workspaceDir, LOCK_STALE_MS, LOCK_HEARTBEAT_MS, cloudUrlFlag, signingKeyFlag};
+                  holdWorkspaceLock, takeOverStaleLock, workspaceDir, LOCK_STALE_MS, LOCK_HEARTBEAT_MS, cloudUrlFlag, signingKeyFlag};

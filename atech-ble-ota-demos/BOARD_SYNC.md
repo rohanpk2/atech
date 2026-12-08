@@ -162,8 +162,9 @@ rest of the project (README): a per-board secret, integrity-checked traffic, uns
 ([MULTI_BOARD_PROJECTS.md](MULTI_BOARD_PROJECTS.md) section 5) carries the project's group key and
 needs no pairing code: while members are missing it broadcasts a `DISCOVER` frame (type 11) every 3 s,
 sealed under the group key, and a member that hears one derives the per-pair key
-`HMAC-SHA256(groupKey, "atech-pair" | lowMAC | highMAC)` and runs the handshake above with it (the
-higher address opens pairing, the lower one requests). A frame of another project fails to unseal
+`HMAC-SHA256(groupKey, "atech-pair" | lowMAC | highMAC)` and runs the handshake above with it: the
+lower address requests, the higher accepts a PAIR_REQ sealed under the key it derives for that sender,
+so no pairing window opens and a manual `sync code` on a role image keeps working. A frame of another project fails to unseal
 and is only counted (`discoverRejected`); a member of the same project at another revision or
 contract hash is reported as `project.incompatible` and unpaired. The session also drops replayed
 frames (a `(salt, counter)` that does not advance for a sender; `replays`). Manual pairing keeps

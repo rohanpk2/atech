@@ -229,3 +229,13 @@ test('createFromManifest turns a planner manifest into a project, its first revi
   assert.equal(projects.revision(project.id, 1).validation.ok, true);
   assert.throws(() => projects.createFromManifest({...DOORBELL_MANIFEST, connection: 'wifi'}, {ownerId: 'alice', prompt: 'x'}), /connection/);
 });
+
+// Review finding: project.json holds the group key but was written with the default mode.
+test('project.json, which holds the group key, is private to the backend user', () => {
+  const {projects} = makeStores();
+  const project = projects.create({name: 'Private', ownerId: 'alice', roles: [{role: 'left', demo: 1}, {role: 'right', demo: 1}]});
+  const file = path.join(projects.dir, project.id, 'project.json');
+  assert.equal(fs.statSync(file).mode & 0o777, 0o600);
+  projects.assign(project.id, 'left', 'ATECH-A1B2C3D4E5F6');   // rewritten through the temp file: still private
+  assert.equal(fs.statSync(file).mode & 0o777, 0o600);
+});
