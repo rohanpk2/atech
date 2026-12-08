@@ -180,6 +180,9 @@ assert.doesNotMatch(session, /addPeer\(/, 'the session never adds link peers (se
 // A role image carries its project as build constants; the wrapper turns them into a ProjectMembership,
 // runs discovery under the engine lock, forgets the peers of a previous project at boot, and reports
 // the project in its status. The group key never reaches a JSON line or a Serial line.
+// V5 Phase 0: replay marks survive the board's reboot (NVS key "ivmarks", staged under the lock, written outside it).
+assert.ok(read('src/SyncPersistence.h').includes('MARKS_KEY = "ivmarks"'), 'the persistence blob of replay marks is keyed ivmarks');
+assert.ok(wrapper.includes('persistence.stageMarks(session, now)') && wrapper.includes('persistence.loadMarks('), 'the wrapper stages and loads the replay marks');
 for (const needle of ['ProjectDiscovery discovery', 'ProjectMembership membership', 'discovery.tick(', 'session.setDiscovery(',
                       'discovery.begin(', 'const bool forget = membership.valid ? !same : stored;', 'parseRoster(', 'projectRoster', '\\"lastEvent\\":', '\\"lastEvents\\":', '\\"eventsRx\\":', '\\"heap\\":', '\\"minHeap\\":', '\\"link\\":', '\\"rosterRejected\\":', 'persistence.loadProject(', 'persistence.saveProject(', 'ProjectDiscovery::forgetProject(',
                       '\\"project\\":', '\\"role\\":', '\\"incompatible\\":']) {

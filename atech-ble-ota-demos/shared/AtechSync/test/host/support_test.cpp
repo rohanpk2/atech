@@ -4,7 +4,9 @@
 #include "check.h"
 #include "fake_bus.h"
 #include "fake_sealer.h"
+#include "loopback_link.h"
 #include "memory_storage.h"
+#include "SyncSession.h"
 #include "PeerDirectory.h"
 #include "ProjectDiscovery.h"
 #include "SyncHmac.h"
@@ -413,6 +415,84 @@ static void directory_binds_roles_beside_ids() {
   CHECK_EQ(dir.boundCount(), 0u);
 }
 
+// ---- replay marks (V5 Phase 0) ---------------------------------------------------------------------
+
+// A session rig: engine, session, sealer and a loopback link, like the ESP32 wrapper composes them.
+struct QuietListener : public SyncListener {};
+struct SessionRig {
+  LinkBus bus;
+  LoopbackLink link;
+  FakeSealer sealer;
+  QuietListener listener;
+  SyncSession session;
+  SyncEngine engine;
+  SessionRig(const uint8_t *mac) : link(bus, mac), session(engine), engine(session, listener) {
+    session.attach(sealer, link);
+    engine.begin(mac, 1000, 7);
+    engine.addStoredPeer(MAC_A, KEY1, 1, true);
+    link.begin(session, 1000);
+    link.service(1000, LinkPeerHint{});
+  }
+};
+
+static std::vector<uint8_t> helloFrom(FakeSealer &sealer) {
+  uint8_t body[4] = {1, 2, 3, 4};
+  uint8_t frame[MAX_FRAME];
+  size_t n = 0;
+  sealer.seal(KEY1, Type::Hello, body, sizeof body, frame, sizeof frame, n);
+  return std::vector<uint8_t>(frame, frame + n);
+}
+
+static void marks_blob_round_trips_and_a_corrupt_blob_is_ignored() {
+  FakeSealer peerSealer;
+  SessionRig b(MAC_B);
+  const std::vector<uint8_t> first = helloFrom(peerSealer), second = helloFrom(peerSealer);
+  b.session.onFrame(MAC_A, first.data(), first.size(), 1000);
+  b.session.onFrame(MAC_A, second.data(), second.size(), 1000);
+  CHECK_EQ(b.session.counters().replays, 0u);
+  uint8_t blob[MARKS_BLOB];
+  const size_t n = b.session.exportMarks(blob, sizeof blob);
+  CHECK(n > 1);
+  CHECK_EQ(blob[0], 1);   // one sender
+  SessionRig b2(MAC_B);
+  CHECK(b2.session.importMarks(blob, n));
+  b2.session.onFrame(MAC_A, second.data(), second.size(), 1000);   // recorded before the "reboot"
+  CHECK_EQ(b2.session.counters().replays, 1u);
+  const std::vector<uint8_t> third = helloFrom(peerSealer);
+  b2.session.onFrame(MAC_A, third.data(), third.size(), 1000);     // the live sender goes on
+  CHECK_EQ(b2.session.counters().replays, 1u);
+  SessionRig b3(MAC_B);
+  CHECK(!b3.session.importMarks(blob, n - 1));                      // truncated: ignored
+  uint8_t bogus[MARKS_BLOB];
+  std::memcpy(bogus, blob, n);
+  bogus[0] = 200;                                                    // more senders than fit
+  CHECK(!b3.session.importMarks(bogus, n));
+  b3.session.onFrame(MAC_A, second.data(), second.size(), 1000);
+  CHECK_EQ(b3.session.counters().replays, 0u);                      // nothing was imported
+}
+
+static void persistence_stages_and_loads_marks() {
+  FakeSealer peerSealer;
+  SessionRig b(MAC_B);
+  SyncPersistence pb(b.engine);
+  MemoryStorage mem;
+  b.session.marksStaged(1000);
+  const std::vector<uint8_t> first = helloFrom(peerSealer);
+  b.session.onFrame(MAC_A, first.data(), first.size(), 1000);
+  pb.stageMarks(b.session, 1500);
+  CHECK(!pb.pending());                                              // not due yet
+  pb.stageMarks(b.session, 1000 + MARKS_INTERVAL_MS);
+  CHECK(pb.pending());
+  CHECK(pb.flush(mem));
+  CHECK(mem.has("ivmarks"));
+  CHECK(!b.session.marksDue(1000 + MARKS_INTERVAL_MS + 100));      // staged: nothing due
+  SessionRig b2(MAC_B);
+  SyncPersistence pb2(b2.engine);
+  pb2.loadMarks(mem, b2.session);
+  b2.session.onFrame(MAC_A, first.data(), first.size(), 2000);
+  CHECK_EQ(b2.session.counters().replays, 1u);
+}
+
 static void persistence_project_record_round_trip() {
   MemoryStorage mem;
   World w;
@@ -447,5 +527,7 @@ int main() {
   RUN(discover_body_round_trips_and_keeps_its_limits);
   RUN(directory_binds_roles_beside_ids);
   RUN(persistence_project_record_round_trip);
+  RUN(marks_blob_round_trips_and_a_corrupt_blob_is_ignored);
+  RUN(persistence_stages_and_loads_marks);
   return report("support_test");
 }

@@ -113,9 +113,12 @@ bool UdpLink::send(const uint8_t to[6], const uint8_t *frame, size_t len) {
   uint32_t ip = _socket.broadcastIp();
   uint16_t port = _port;
   bool broadcast = true;
-  if (memcmp(to, BROADCAST, 6) != 0) {
-    const Endpoint *e = find(to);
-    if (e && e->confirmed && (_lastNowMs - e->lastSeenMs) < ENDPOINT_FRESH_MS) { ip = e->ip; port = e->port; broadcast = false; }
+  const Endpoint *e = memcmp(to, BROADCAST, 6) != 0 ? find(to) : nullptr;
+  if (e && e->confirmed && (_lastNowMs - e->lastSeenMs) < ENDPOINT_FRESH_MS) {
+    ip = e->ip;
+    port = e->port;
+    broadcast = false;
+    if (e->hasChallenger && _socket.send(e->challengerIp, e->challengerPort, out, n)) _counters.dualSends++;   // served at both until one falls silent
   }
   if (broadcast) _counters.broadcasts++;
   if (!_socket.send(ip, port, out, n)) { _counters.sendFailures++; return false; }
@@ -126,19 +129,44 @@ bool UdpLink::send(const uint8_t to[6], const uint8_t *frame, size_t len) {
 // Every confirmed endpoint becomes unconfirmed (the address stays as a hint for nothing): frames go to
 // the broadcast until the sync layer authenticates a frame from each peer again.
 void UdpLink::forgetEndpoints() {
-  for (size_t i = 0; i < ENDPOINTS; ++i) { _endpoints[i].confirmed = false; _endpoints[i].hasCandidate = false; }
+  for (size_t i = 0; i < ENDPOINTS; ++i) { _endpoints[i].confirmed = false; _endpoints[i].hasCandidate = false; _endpoints[i].hasChallenger = false; }
 }
 
 void UdpLink::noteAuthenticated(const uint8_t from[6]) {
   Endpoint *e = findOrAllocate(from);
   if (!e) return;
-  if (e->hasCandidate) {
-    if (!e->confirmed || e->ip != e->candidateIp || e->port != e->candidatePort) _counters.endpointChanges++;
+  const uint32_t now = _lastNowMs;
+  e->lastSeenMs = now;
+  if (!e->hasCandidate) return;
+  if (!e->confirmed) {   // the first authenticated frame confirms the address it came from
     e->ip = e->candidateIp;
     e->port = e->candidatePort;
     e->confirmed = true;
+    e->hasChallenger = false;
+    e->lastConfirmedRxMs = now;
+    _counters.endpointChanges++;
+    return;
   }
-  e->lastSeenMs = _lastNowMs;
+  if (e->candidateIp == e->ip && e->candidatePort == e->port) {   // the confirmed endpoint itself spoke
+    e->lastConfirmedRxMs = now;
+    e->hasChallenger = false;
+    return;
+  }
+  if (now - e->lastConfirmedRxMs >= ENDPOINT_SILENCE_MS) {   // the old address is silent: the challenger takes over
+    e->ip = e->candidateIp;
+    e->port = e->candidatePort;
+    e->hasChallenger = false;
+    e->lastConfirmedRxMs = now;
+    _counters.endpointChanges++;
+    return;
+  }
+  if (!e->hasChallenger || e->challengerIp != e->candidateIp || e->challengerPort != e->candidatePort) {
+    e->hasChallenger = true;
+    e->challengerIp = e->candidateIp;
+    e->challengerPort = e->candidatePort;
+    e->challengerSinceMs = now;
+    _counters.challengers++;
+  }
 }
 
 void UdpLink::addPeer(const uint8_t address[6]) { findOrAllocate(address); }
@@ -174,10 +202,12 @@ size_t UdpLink::diagnostics(char *out, size_t cap) const {
   for (size_t i = 0; i < ENDPOINTS; ++i) { if (_endpoints[i].used) ++used; if (_endpoints[i].confirmed) ++confirmed; }
   const uint32_t ip = _lastIp;
   const int n = snprintf(out, cap, "{\"kind\":\"wifi\",\"ip\":\"%u.%u.%u.%u\",\"port\":%u,\"endpoints\":%u,\"confirmed\":%u,\"sent\":%u,"
-                                   "\"received\":%u,\"broadcasts\":%u,\"badEnvelope\":%u,\"notForUs\":%u,\"endpointChanges\":%u,\"sendFailures\":%u}",
+                                   "\"received\":%u,\"broadcasts\":%u,\"badEnvelope\":%u,\"notForUs\":%u,\"endpointChanges\":%u,\"sendFailures\":%u,"
+                                   "\"challengers\":%u,\"dualSends\":%u}",
                          unsigned(ip >> 24), unsigned((ip >> 16) & 0xFF), unsigned((ip >> 8) & 0xFF), unsigned(ip & 0xFF), unsigned(_port),
                          unsigned(used), unsigned(confirmed), unsigned(_counters.sent), unsigned(_counters.received), unsigned(_counters.broadcasts),
-                         unsigned(_counters.badEnvelope), unsigned(_counters.notForUs), unsigned(_counters.endpointChanges), unsigned(_counters.sendFailures));
+                         unsigned(_counters.badEnvelope), unsigned(_counters.notForUs), unsigned(_counters.endpointChanges), unsigned(_counters.sendFailures),
+                         unsigned(_counters.challengers), unsigned(_counters.dualSends));
   if (n < 0 || size_t(n) >= cap) { if (cap) out[0] = 0; return 0; }
   return size_t(n);
 }

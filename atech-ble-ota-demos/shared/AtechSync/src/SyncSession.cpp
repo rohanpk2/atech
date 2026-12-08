@@ -7,7 +7,8 @@ namespace atech {
 namespace syncproto {
 
 SyncSession::SyncSession(SyncEngine &engine)
-    : _engine(engine), _sealer(nullptr), _link(nullptr), _clock(nullptr), _lastNowMs(0), _hasDiscovery(false), _discovery(nullptr), _seenNext(0) {
+    : _engine(engine), _sealer(nullptr), _link(nullptr), _clock(nullptr), _lastNowMs(0), _hasDiscovery(false), _discovery(nullptr), _seenNext(0),
+      _marksDirty(false), _eventAcceptedMs(0), _lastStageMs(0) {
   memset(&_counters, 0, sizeof _counters);
   memset(_groupKey, 0, sizeof _groupKey);
   memset(_seen, 0, sizeof _seen);
@@ -38,6 +39,7 @@ bool SyncSession::acceptIv(const uint8_t from[6], const uint8_t *iv) {
     if (!m.used || memcmp(m.salt, iv, 4) != 0) continue;
     if (counter <= m.counter) return false;   // replayed, or older than one already accepted under this boot
     m.counter = counter;
+    _marksDirty = true;
     return true;
   }
   // A salt never seen from this sender: a reboot. It takes the oldest slot; the other marks stay.
@@ -46,7 +48,78 @@ bool SyncSession::acceptIv(const uint8_t from[6], const uint8_t *iv) {
   m.used = true;
   memcpy(m.salt, iv, 4);
   m.counter = counter;
+  _marksDirty = true;
   return true;
+}
+
+size_t SyncSession::exportMarks(uint8_t *out, size_t cap) const {
+  if (!out || cap < 1) return 0;
+  size_t at = 1;
+  uint8_t count = 0;
+  for (size_t i = 0; i < MAX_PEERS + 2; ++i) {
+    const SeenIv &s = _seen[i];
+    if (!s.used) continue;
+    uint8_t markCount = 0;
+    for (size_t k = 0; k < SALT_MARKS; ++k) if (s.marks[k].used) ++markCount;
+    if (at + 8 + size_t(markCount) * 12 > cap) return 0;
+    memcpy(out + at, s.mac, 6);
+    out[at + 6] = markCount;
+    out[at + 7] = s.next;
+    at += 8;
+    for (size_t k = 0; k < SALT_MARKS; ++k) {
+      const SaltMark &m = s.marks[k];
+      if (!m.used) continue;
+      memcpy(out + at, m.salt, 4);
+      for (int b = 0; b < 8; ++b) out[at + 4 + b] = uint8_t(m.counter >> (8 * b));
+      at += 12;
+    }
+    ++count;
+  }
+  out[0] = count;
+  return at;
+}
+
+bool SyncSession::importMarks(const uint8_t *blob, size_t len) {
+  if (!blob || len < 1 || blob[0] > MAX_PEERS + 2) return false;
+  SeenIv restored[MAX_PEERS + 2];
+  memset(restored, 0, sizeof restored);
+  size_t at = 1;
+  for (size_t i = 0; i < blob[0]; ++i) {
+    if (at + 8 > len) return false;
+    SeenIv &s = restored[i];
+    s.used = true;
+    memcpy(s.mac, blob + at, 6);
+    const uint8_t markCount = blob[at + 6];
+    s.next = blob[at + 7];
+    if (markCount > SALT_MARKS || s.next >= SALT_MARKS) return false;
+    at += 8;
+    if (at + size_t(markCount) * 12 > len) return false;
+    for (uint8_t k = 0; k < markCount; ++k) {
+      SaltMark &m = s.marks[k];
+      m.used = true;
+      memcpy(m.salt, blob + at, 4);
+      m.counter = 0;
+      for (int b = 0; b < 8; ++b) m.counter |= uint64_t(blob[at + 4 + b]) << (8 * b);
+      at += 12;
+    }
+  }
+  if (at != len) return false;
+  memcpy(_seen, restored, sizeof _seen);
+  _seenNext = blob[0] % (MAX_PEERS + 2);
+  _marksDirty = false;
+  return true;
+}
+
+bool SyncSession::marksDue(uint32_t nowMs) const {
+  if (!_marksDirty) return false;
+  if (_eventAcceptedMs && nowMs - _eventAcceptedMs >= MARKS_EVENT_DELAY_MS) return true;
+  return nowMs - _lastStageMs >= MARKS_INTERVAL_MS;
+}
+
+void SyncSession::marksStaged(uint32_t nowMs) {
+  _marksDirty = false;
+  _eventAcceptedMs = 0;
+  _lastStageMs = nowMs;
 }
 
 void SyncSession::attach(FrameSealer &sealer, SyncLink &link) {
@@ -117,6 +190,7 @@ void SyncSession::onFrame(const uint8_t from[6], const uint8_t *frame, size_t le
     if (!rePairing) { _counters.authFailures++; return; }
   }
   if (!acceptIv(from, frame + 5)) { _counters.replays++; return; }
+  if (type == Type::Event && !_eventAcceptedMs) _eventAcceptedMs = nowMs ? nowMs : 1;   // events carry no version: stage the marks soon
   _link->noteAuthenticated(from);   // the link may now trust where this address spoke from
   _engine.receive(from, type, body, decoded, nowMs);
 }

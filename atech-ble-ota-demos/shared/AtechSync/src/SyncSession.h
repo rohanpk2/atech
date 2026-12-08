@@ -17,6 +17,12 @@
 namespace atech {
 namespace syncproto {
 
+// Replay marks per sender: the last SALT_MARKS boot salts seen and the highest counter accepted under
+// each. Exported as a blob (count:u8, then per sender mac[6] markCount:u8 next:u8 and per mark salt[4]
+// counter:u64 little-endian) so persistence can carry them across the board's own reboot.
+constexpr size_t SALT_MARKS = 5;
+constexpr size_t MARKS_BLOB = 1 + (MAX_PEERS + 2) * (8 + SALT_MARKS * 12);
+
 struct SessionCounters {
   uint32_t authFailures;
   uint32_t unknownSenders;
@@ -58,6 +64,15 @@ public:
 
   const SessionCounters &counters() const { return _counters; }
 
+  // Replay marks across the board's own reboot (persisted by the owner): export the marks (bytes
+  // written, 0 when cap is too small), import a blob (false and no change when malformed), ask whether
+  // a stage is due (marks changed and: an Event frame was accepted MARKS_EVENT_DELAY_MS ago, or
+  // MARKS_INTERVAL_MS passed since the last stage), and record a stage.
+  size_t exportMarks(uint8_t *out, size_t cap) const;
+  bool importMarks(const uint8_t *blob, size_t len);
+  bool marksDue(uint32_t nowMs) const;
+  void marksStaged(uint32_t nowMs);
+
 private:
   const uint8_t *keyFor(const uint8_t to[6], Type type, uint32_t nowMs) const;
   uint32_t now() const { return _clock ? _clock() : _lastNowMs; }
@@ -66,7 +81,6 @@ private:
   // SALT_MARKS boot salts seen. A frame under a known salt is accepted only when its counter advances
   // that salt's mark; a frame under an unknown salt (a reboot) takes the oldest slot and disturbs no
   // other mark, so a replayed frame from an old boot can never displace the live salt.
-  static constexpr size_t SALT_MARKS = 5;
   struct SaltMark {
     bool used;
     uint8_t salt[4];
@@ -91,6 +105,9 @@ private:
   DiscoverySink *_discovery;
   SeenIv _seen[MAX_PEERS + 2];
   size_t _seenNext;
+  bool _marksDirty;
+  uint32_t _eventAcceptedMs;   // when the first Event frame since the last stage was accepted (0 none)
+  uint32_t _lastStageMs;
 };
 
 }  // namespace syncproto

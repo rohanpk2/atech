@@ -657,7 +657,7 @@ struct AtechSync::Impl : public SyncListener {
     json += ']';
     json += F(",\"heap\":"); json += String(ESP.getFreeHeap());
     json += F(",\"minHeap\":"); json += String(ESP.getMinFreeHeap());
-    char diag[256];
+    char diag[320];   // the link's own facts (the Wi-Fi link reports fourteen counters)
     if (!link || !link->diagnostics(diag, sizeof diag)) strcpy(diag, "{}");
     json += F(",\"link\":"); json += diag;
     json += F(",\"state\":{");
@@ -867,6 +867,7 @@ struct AtechSync::Impl : public SyncListener {
         engine.tick(now);
         discovery.tick(now, radio.channel);   // a role image looks for the other members of its project
         persistence.stage(now);
+        persistence.stageMarks(session, now);   // replay marks, two seconds after an event or every thirty seconds
         refreshPeerCache();
       }
     }
@@ -967,6 +968,9 @@ bool AtechSync::begin(const AtechSyncConfig &config) {
   esp_fill_random(&seed, sizeof(seed));
   impl.engine.begin(impl.mac, millis(), seed);
   impl.loadPersisted();
+  // The replay marks of the previous boot: a frame recorded before this reboot stays a replay after it.
+  impl.persistence.loadMarks(*impl.storage, impl.session);
+  impl.session.marksStaged(millis());
   ProjectMembership::parse(config.projectId ? config.projectId : "", config.projectRev, config.projectRole ? config.projectRole : "",
                            config.projectKey ? config.projectKey : "", config.contractHash ? config.contractHash : "",
                            config.projectMembers, impl.membership);

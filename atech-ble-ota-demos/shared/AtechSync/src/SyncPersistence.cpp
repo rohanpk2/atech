@@ -7,10 +7,23 @@ namespace atech {
 namespace syncproto {
 
 SyncPersistence::SyncPersistence(SyncEngine &engine)
-    : _engine(engine), _peersDirty(false), _storeDirtySinceMs(0), _flushPeers(false), _flushState(false),
-      _peersBlobLen(0), _stateBlobLen(0) {
+    : _engine(engine), _peersDirty(false), _storeDirtySinceMs(0), _flushPeers(false), _flushState(false), _flushMarks(false),
+      _peersBlobLen(0), _stateBlobLen(0), _marksBlobLen(0) {
   memset(_peersBlob, 0, sizeof _peersBlob);
   memset(_stateBlob, 0, sizeof _stateBlob);
+  memset(_marksBlob, 0, sizeof _marksBlob);
+}
+
+void SyncPersistence::loadMarks(SyncStorage &storage, SyncSession &session) {
+  const size_t n = storage.load(MARKS_KEY, _marksBlob, sizeof _marksBlob);
+  if (n > 0) session.importMarks(_marksBlob, n);   // malformed: the session keeps its empty tracker
+}
+
+void SyncPersistence::stageMarks(SyncSession &session, uint32_t nowMs) {
+  if (!session.marksDue(nowMs)) return;
+  _marksBlobLen = session.exportMarks(_marksBlob, sizeof _marksBlob);
+  session.marksStaged(nowMs);
+  _flushMarks = _marksBlobLen > 0;
 }
 
 SyncPersistence::Loaded SyncPersistence::load(SyncStorage &storage) {
@@ -95,6 +108,12 @@ bool SyncPersistence::flush(SyncStorage &storage) {
     _flushState = false;
     if (_stateBlobLen == 0) storage.remove(STATE_KEY);
     else storage.save(STATE_KEY, _stateBlob, _stateBlobLen);
+    wrote = true;
+  }
+  if (_flushMarks) {
+    _flushMarks = false;
+    if (_marksBlobLen <= 1) storage.remove(MARKS_KEY);
+    else storage.save(MARKS_KEY, _marksBlob, _marksBlobLen);
     wrote = true;
   }
   return wrote;
