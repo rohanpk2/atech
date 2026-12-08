@@ -869,7 +869,7 @@ struct AtechSync::Impl : public SyncListener {
         engine.tick(now);
         discovery.tick(now, radio.channel);   // a role image looks for the other members of its project
         persistence.stage(now);
-        persistence.stageMarks(session, now);   // replay marks, two seconds after an event or every thirty seconds
+        persistence.stageMarks(session, now);   // replay marks, ten seconds after an event or every thirty seconds
         refreshPeerCache();
       }
     }

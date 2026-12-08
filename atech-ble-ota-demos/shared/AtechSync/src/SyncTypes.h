@@ -40,8 +40,10 @@ constexpr uint32_t HOP_AFTER_MS = 15000;
 constexpr uint32_t HOP_DWELL_MS = 2000;
 constexpr uint32_t PERSIST_DEBOUNCE_MS = 2000;
 // The session's replay marks are persisted so a board's own reboot does not reopen a replay window:
-// two seconds after an event frame was accepted (events carry no version), else every thirty seconds.
-constexpr uint32_t MARKS_EVENT_DELAY_MS = 2000;
+// ten seconds after an event frame was accepted (events carry no version), else every thirty seconds.
+// Ten, not two: an application that emits an event every second would otherwise write NVS every two
+// seconds for the life of the board, which wears the partition that also holds the Wi-Fi credentials.
+constexpr uint32_t MARKS_EVENT_DELAY_MS = 10000;
 constexpr uint32_t MARKS_INTERVAL_MS = 30000;
 
 enum class Type : uint8_t {

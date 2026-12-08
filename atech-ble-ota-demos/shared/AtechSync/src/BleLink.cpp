@@ -321,7 +321,8 @@ void BleLink::initiate(uint32_t nowMs) {
   const bool projectWants = _hasTag && _members > 1 && identifiedPeers() < size_t(_members - 1);
   for (size_t i = 0; i < BLE_CANDIDATES; ++i) {
     Candidate &c = _cands[i];
-    if (!c.used || c.stranger || nowMs < c.nextAttemptMs || nowMs - c.lastSeenMs > BLE_ADVERT_FRESH_MS) continue;
+    if (!c.used || nowMs < c.nextAttemptMs || nowMs - c.lastSeenMs > BLE_ADVERT_FRESH_MS) continue;
+    if (c.stranger) c.stranger = false;   // its backoff has expired: a board re-flashed into this project gets a new chance
     if (connByBle(c.bleAddr) || connectedTo(c.syncAddr)) continue;
     const bool wantedNow = wanted(c.syncAddr) && (lower(c.syncAddr) || (c.wantedSinceMs && nowMs - c.wantedSinceMs >= BLE_HIGHER_WAITS_MS));
     const bool projectNow = projectWants && lower(c.syncAddr);

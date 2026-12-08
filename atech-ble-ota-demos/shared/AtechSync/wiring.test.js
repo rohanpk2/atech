@@ -202,6 +202,21 @@ for (const fn of bleLink.match(/(?:static int|void) \w+::(?:on\w+|gap\w+|\w+Cb)\
 }
 assert.ok((bleLink.match(/\bpost\(/g) || []).length >= 8 && (bleLink.match(/xQueueSend\(/g) || []).length >= 1,
           'advert, connect, chunk, disconnect and the discovery steps are queued through one post()');
+// Review fixes (V5): a central that ends before its setup completes frees the connect slot (otherwise the
+// board never initiates or scans again); a setup that gets no event ends on a deadline; the medium owns
+// re-advertising while the link runs (a peer connection held by this board must not make it invisible to
+// the dashboard phone); control events (setup steps, subscribe, disconnect) have their own queue so a burst
+// of chunks or adverts cannot drop them; adverts are rate-limited per address at the callback.
+for (const needle of ['CONNECT_SETUP_DEADLINE_MS', 'CONTROL_QUEUE_DEPTH', 'ADVERT_MIN_GAP_MS', 'isAdvertising()', 'BLEDevice::startAdvertising()']) {
+  assert.ok(bleLink.includes(needle), `EspBleLink.cpp must contain ${needle}`);
+}
+const disconnectedBranch = bleLink.match(/if \(item\.ev\.kind == BleEvent::Disconnected\) \{[\s\S]*?\n      \}/);
+assert.ok(disconnectedBranch && /stage != Ready[\s\S]*failCentral\(/.test(disconnectedBranch[0]), 'a central that disconnects before it is Ready is reported as a failed connect, not a lost peer');
+const tick = bleLink.match(/bool EspBleMedium::tick\([\s\S]*?\n\}/);
+assert.ok(tick && /startAdvertising\(\)/.test(tick[0]) && /CONNECT_SETUP_DEADLINE_MS/.test(tick[0]) && /checkLiveness\(/.test(tick[0]), 'the once-a-second tick restores advertising, ends a stuck setup and notices dead connections');
+assert.ok(/if \(now - _lastLivenessMs >= LIVENESS_MS\) \{\s*\n\s*_lastLivenessMs = now;\s*\n\s*if \(tick\(now, out\)\) return true;/.test(bleLink), 'poll() runs the tick once a second');
+assert.match(types, /MARKS_EVENT_DELAY_MS\s*=\s*10000\b/, 'marks are staged ten seconds after an event: a chattering application must not wear the NVS partition out');
+assert.match(read('src/SyncLink.h'), /BleLink|Bluetooth/, 'SyncLink.h names the third link');
 assert.ok(wrapper.includes('new EspBleLink('), 'the wrapper can construct the Bluetooth link');
 assert.ok(/strcmp\(config\.transport, "ble"\) == 0/.test(wrapper), 'the image transport constant selects the Bluetooth link');
 assert.ok(wrapper.includes('"atech-ble-tag"') || wrapper.includes('BleLink::projectTag('), 'the wrapper derives the project tag from the group key');

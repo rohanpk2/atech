@@ -77,6 +77,7 @@ private:
   };
 
   bool handleInternal(const Item &item, atech::syncproto::BleEvent &out);
+  bool tick(uint32_t nowMs, atech::syncproto::BleEvent &out);
   bool addPeripheral(uint16_t conn, atech::syncproto::BleEvent &out);
   bool checkLiveness(atech::syncproto::BleEvent &out);
   void failCentral(Central &c, atech::syncproto::BleEvent &out);
@@ -94,13 +95,18 @@ private:
   BLEService *_service;
   BLECharacteristic *_rx;
   BLECharacteristic *_tx;
-  QueueHandle_t _events;
+  QueueHandle_t _events;    // chunks, adverts, MTU changes: a burst may drop one (the engine retries)
+  QueueHandle_t _control;   // setup steps, subscribe, disconnect, lost: never behind a burst
+  struct AdvertSeen { uint8_t addr[6]; uint32_t atMs; };
+  AdvertSeen _advertSeen[atech::syncproto::BLE_CANDIDATES];   // host task only: the last advert posted per address
+  uint8_t _advertNext;
   uint8_t _syncAddr[6];
   bool _began;
   bool _scanWanted;
   bool _scanning;
   bool _connecting;
   uint8_t _connectingAddr[6];
+  uint32_t _connectingSinceMs;
   bool _hasPending;
   atech::syncproto::BleEvent _pending;
   uint32_t _lastLivenessMs;

@@ -11,7 +11,8 @@
 // the lower of the two; the higher address waits three seconds before initiating to a wanted peer, and
 // when two connections to one peer exist the one where the lower address is the central stays.
 // Connections that never identify, or identify but never authenticate, are dropped and backed off;
-// a connection whose IDENT names another project (its tag differs) is dropped at once. Queues are
+// a connection whose IDENT names another project (its tag differs) is dropped at once and that
+// advertiser is left alone for five minutes, then tried again (it may have been re-flashed into ours). Queues are
 // bounded and static: BLE_CONNECTIONS connections, BLE_CANDIDATES advertisers, BLE_TX_DEPTH frames per
 // connection; a full ring refuses the frame and the engine retries. Scanning runs only while a peer is
 // missing. Portable C++: the host tests run it over test/host/fake_ble.h; the board over EspBleLink.

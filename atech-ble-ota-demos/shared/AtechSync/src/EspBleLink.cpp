@@ -20,7 +20,10 @@ namespace {
 constexpr char SYNC_LINK_UUID[] = "a7ec0400-2e47-4dd2-82a4-9c2cf6eaa001";
 constexpr char RX_UUID[] = "a7ec0401-2e47-4dd2-82a4-9c2cf6eaa001";
 constexpr char TX_UUID[] = "a7ec0402-2e47-4dd2-82a4-9c2cf6eaa001";
-constexpr size_t EVENT_QUEUE_DEPTH = 16;   // host-task events waiting for the sync task
+constexpr size_t EVENT_QUEUE_DEPTH = 16;   // chunks, adverts and MTU changes waiting for the sync task
+constexpr size_t CONTROL_QUEUE_DEPTH = 8;  // setup steps, subscribe, disconnect, lost: drained first, never behind a burst
+constexpr uint32_t ADVERT_MIN_GAP_MS = 200;   // one advert per address per gap reaches the queue (a peer advertises every 30 to 60 ms)
+constexpr uint32_t CONNECT_SETUP_DEADLINE_MS = 13000;   // CONNECT_DURATION_MS plus the setup steps: a connect attempt with no outcome by then has failed
 constexpr int32_t CONNECT_DURATION_MS = 8000;
 constexpr uint16_t SCAN_ITVL = 320;        // 200 ms in 0.625 ms units: a 15 percent duty cycle leaves the radio to Wi-Fi
 constexpr uint16_t SCAN_WINDOW = 48;       // 30 ms
@@ -137,7 +140,9 @@ private:
 
 EspBleMedium::EspBleMedium(BLEServer *server, bool (*otaBusy)(), const char *advertisedService)
     : _server(server), _otaBusy(otaBusy), _advertisedService(advertisedService), _service(nullptr), _rx(nullptr), _tx(nullptr), _events(nullptr),
-      _began(false), _scanWanted(false), _scanning(false), _connecting(false), _hasPending(false), _lastLivenessMs(0) {
+      _control(nullptr), _advertNext(0), _began(false), _scanWanted(false), _scanning(false), _connecting(false), _connectingSinceMs(0), _hasPending(false),
+      _lastLivenessMs(0) {
+  memset(_advertSeen, 0, sizeof _advertSeen);
   memset(_syncAddr, 0, sizeof _syncAddr);
   memset(_connectingAddr, 0, sizeof _connectingAddr);
   memset(&_pending, 0, sizeof _pending);
@@ -148,6 +153,7 @@ EspBleMedium::EspBleMedium(BLEServer *server, bool (*otaBusy)(), const char *adv
 EspBleMedium::~EspBleMedium() {
   end();
   if (_events) vQueueDelete(_events);
+  if (_control) vQueueDelete(_control);
 }
 
 bool EspBleMedium::begin(const uint8_t syncAddr[6]) {
@@ -155,7 +161,8 @@ bool EspBleMedium::begin(const uint8_t syncAddr[6]) {
   if (!_server || !BLEDevice::getInitialized()) return false;
   memcpy(_syncAddr, syncAddr, 6);
   if (!_events) _events = xQueueCreate(EVENT_QUEUE_DEPTH, sizeof(Item));
-  if (!_events) return false;
+  if (!_control) _control = xQueueCreate(CONTROL_QUEUE_DEPTH, sizeof(Item));
+  if (!_events || !_control) return false;
   BLEDevice::setMTU(247);   // the chunk size follows the negotiated MTU; 247 gives 242-byte chunks
   if (!_service) {
     _service = _server->createService(SYNC_LINK_UUID);
@@ -255,6 +262,7 @@ bool EspBleMedium::connect(const uint8_t bleAddr[6], uint8_t type) {
   const int rc = ble_gap_connect(BLE_OWN_ADDR_PUBLIC, &peer, CONNECT_DURATION_MS, &params, gapEventCb, this);
   if (rc != 0) { applyScanning(); return false; }
   _connecting = true;
+  _connectingSinceMs = millis();
   memcpy(_connectingAddr, bleAddr, 6);
   return true;
 }
@@ -286,8 +294,13 @@ bool EspBleMedium::sendChunk(uint16_t conn, const uint8_t *data, size_t len) {
 
 // ---- events (sync task) ---------------------------------------------------------------------------
 
+// Chunks, adverts and MTU changes go to the event queue, where a burst may drop one (the engine
+// retries a lost chunk, an advert comes again); everything that steers a connection (the setup steps,
+// subscribe, disconnect, lost) goes to the control queue, which is drained first and cannot be starved.
 void EspBleMedium::post(const Item &item) {
-  if (_events) xQueueSend(_events, &item, 0);   // a full queue drops the event; the link's timers and retries recover
+  const bool data = item.kind == Item::External && (item.ev.kind == BleEvent::Chunk || item.ev.kind == BleEvent::Advert || item.ev.kind == BleEvent::Mtu);
+  QueueHandle_t queue = data ? _events : _control;
+  if (queue) xQueueSend(queue, &item, 0);
 }
 
 bool EspBleMedium::poll(BleEvent &out) {
@@ -296,11 +309,10 @@ bool EspBleMedium::poll(BleEvent &out) {
   const uint32_t now = millis();
   if (now - _lastLivenessMs >= LIVENESS_MS) {
     _lastLivenessMs = now;
-    applyScanning();   // an OTA transfer may have ended, or a scan may have stopped on its own
-    if (checkLiveness(out)) return true;
+    if (tick(now, out)) return true;
   }
   Item item;
-  while (xQueueReceive(_events, &item, 0) == pdTRUE) {
+  while (xQueueReceive(_control, &item, 0) == pdTRUE || xQueueReceive(_events, &item, 0) == pdTRUE) {
     if (item.kind == Item::External) {
       if (item.ev.kind == BleEvent::Chunk && !central(item.ev.conn) && !peripheral(item.ev.conn)) {
         // The first write of a central that never subscribed: a peer board. It is announced first.
@@ -310,7 +322,9 @@ bool EspBleMedium::poll(BleEvent &out) {
         return true;
       }
       if (item.ev.kind == BleEvent::Disconnected) {
-        if (!central(item.ev.conn) && !peripheral(item.ev.conn)) continue;   // the phone, or already forgotten
+        Central *c = central(item.ev.conn);
+        if (c && c->stage != Ready) { failCentral(*c, out); return true; }   // the setup ended early: a failed connect, not a lost peer
+        if (!c && !peripheral(item.ev.conn)) continue;   // the phone, or already forgotten
         forget(item.ev.conn);
       }
       out = item.ev;
@@ -321,12 +335,40 @@ bool EspBleMedium::poll(BleEvent &out) {
   return false;
 }
 
+// Once a second: scanning follows the OTA state, advertising is restored whenever the host allows it (a
+// peer connection held by this board, or a phone that came and went, must never leave the board
+// invisible to the dashboard), a connect attempt with no outcome ends, and dead connections are noticed.
+bool EspBleMedium::tick(uint32_t nowMs, BleEvent &out) {
+  applyScanning();   // an OTA transfer may have ended, or a scan may have stopped on its own
+  BLEAdvertising *advertising = BLEDevice::getAdvertising();
+  if (advertising && !advertising->isAdvertising() && !(_otaBusy && _otaBusy()) && _server->getConnectedCount() < CONFIG_BT_NIMBLE_MAX_CONNECTIONS) {
+    BLEDevice::startAdvertising();
+  }
+  if (_connecting && nowMs - _connectingSinceMs >= CONNECT_SETUP_DEADLINE_MS) {   // no event ever came for this attempt
+    for (size_t i = 0; i < BLE_CONNECTIONS; ++i) {
+      if (_centrals[i].used && _centrals[i].stage != Ready) { failCentral(_centrals[i], out); return true; }
+    }
+    _connecting = false;
+    out = externalOf(BleEvent::ConnectFailed).ev;
+    memcpy(out.bleAddr, _connectingAddr, 6);
+    applyScanning();
+    return true;
+  }
+  return checkLiveness(out);
+}
+
 bool EspBleMedium::checkLiveness(BleEvent &out) {
   struct ble_gap_conn_desc desc;
   for (size_t i = 0; i < BLE_CONNECTIONS; ++i) {
-    const uint16_t conns[2] = {_centrals[i].used ? _centrals[i].conn : BLE_NO_CONN, _peripherals[i].used ? _peripherals[i].conn : BLE_NO_CONN};
-    for (uint16_t conn : conns) {
-      if (conn == BLE_NO_CONN || ble_gap_conn_find(conn, &desc) == 0) continue;
+    if (_centrals[i].used && ble_gap_conn_find(_centrals[i].conn, &desc) != 0) {
+      if (_centrals[i].stage != Ready) { failCentral(_centrals[i], out); return true; }   // gone before its setup completed
+      const uint16_t conn = _centrals[i].conn;
+      forget(conn);
+      out = externalOf(BleEvent::Disconnected, conn).ev;
+      return true;
+    }
+    if (_peripherals[i].used && ble_gap_conn_find(_peripherals[i].conn, &desc) != 0) {
+      const uint16_t conn = _peripherals[i].conn;
       forget(conn);
       out = externalOf(BleEvent::Disconnected, conn).ev;
       return true;
@@ -453,7 +495,9 @@ bool EspBleMedium::handleInternal(const Item &item, BleEvent &out) {
       return true;
     }
     case Item::Lost: {
-      if (!central(item.conn) && !peripheral(item.conn)) return false;
+      Central *c = central(item.conn);
+      if (c && c->stage != Ready) { failCentral(*c, out); return true; }
+      if (!c && !peripheral(item.conn)) return false;
       forget(item.conn);
       out = externalOf(BleEvent::Disconnected, item.conn).ev;
       return true;
@@ -485,6 +529,13 @@ void EspBleMedium::onGapEvent(struct ble_gap_event *event) {
       struct ble_hs_adv_fields fields;
       if (ble_hs_adv_parse_fields(&fields, event->disc.data, event->disc.length_data) != 0) return;
       if (fields.mfg_data_len != MFG_LEN || fields.mfg_data[0] != 0xFF || fields.mfg_data[1] != 0xFF) return;   // not an Atech board
+      // One advert per address per ADVERT_MIN_GAP_MS reaches the queue (this table is the host task's alone).
+      const uint32_t now = millis();
+      AdvertSeen *seen = nullptr;
+      for (size_t i = 0; i < BLE_CANDIDATES; ++i) if (memcmp(_advertSeen[i].addr, event->disc.addr.val, 6) == 0) { seen = &_advertSeen[i]; break; }
+      if (seen && seen->atMs && now - seen->atMs < ADVERT_MIN_GAP_MS) return;
+      if (!seen) { seen = &_advertSeen[_advertNext]; _advertNext = uint8_t((_advertNext + 1) % BLE_CANDIDATES); memcpy(seen->addr, event->disc.addr.val, 6); }
+      seen->atMs = now ? now : 1;
       Item item = externalOf(BleEvent::Advert);
       memcpy(item.ev.bleAddr, event->disc.addr.val, 6);
       item.ev.bleType = event->disc.addr.type;

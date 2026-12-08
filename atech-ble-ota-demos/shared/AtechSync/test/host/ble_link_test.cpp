@@ -275,6 +275,17 @@ static void a_stranger_tag_is_dropped_and_backed_off() {
   tick(world, {&a, &c}, 60000);
   CHECK_EQ(world.connectAttempts, attempts);   // backed off for minutes, not retried every second
   CHECK_EQ(a.recorder.frames.size(), 0u);
+  // Review finding: a board re-flashed into this project must get a new chance once the backoff expires.
+  tick(world, {&a, &c}, BLE_STRANGER_BACKOFF_MS);
+  CHECK_EQ(world.connectAttempts, attempts + 1);   // exactly one more attempt after the backoff, not none
+  c.link.setProject(TAG1, 2);                      // the stranger was re-flashed into our project
+  tick(world, {&a, &c}, BLE_STRANGER_BACKOFF_MS + 2000);
+  CHECK_EQ(world.connectAttempts, attempts + 2);   // one more attempt after the second backoff
+  CHECK_EQ(a.link.counters().identified, 1u);       // and this time the tags matched: identified on both sides
+  CHECK_EQ(c.link.counters().identified, 1u);
+  CHECK_EQ(a.link.counters().strangers, 2u);
+  // Without a session nothing authenticates the connection, so the link evicts it after 15 s, as it must.
+  CHECK(a.link.counters().evicted >= 1u);
 }
 
 static void an_unidentified_connection_is_dropped_after_five_seconds() {
