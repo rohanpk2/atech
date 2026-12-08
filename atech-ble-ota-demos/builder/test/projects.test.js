@@ -239,3 +239,22 @@ test('project.json, which holds the group key, is private to the backend user', 
   projects.assign(project.id, 'left', 'ATECH-A1B2C3D4E5F6');   // rewritten through the temp file: still private
   assert.equal(fs.statSync(file).mode & 0o777, 0o600);
 });
+
+// Review item: project keys never reach generated-code prompts. The fake provider records every
+// system prompt and message a role build sends.
+test('the group key never appears in any prompt a role build sends to the model', async () => {
+  const {projects, jobs, provider} = makeStores({responses: [{name: 'Left', summary: 'l', code: DOORBELL_LEFT_CODE}, {name: 'Right', summary: 'r', code: DOORBELL_RIGHT_CODE}]});
+  const {project, done} = projects.createFromManifest(DOORBELL_MANIFEST, {ownerId: 'alice', prompt: 'Connect two boards', model: 'fake-model'});
+  await done;
+  const key = projects.lookup(project.id).groupKey;
+  assert.match(key, /^[0-9a-f]{32}$/);
+  assert.ok(provider.calls.length >= 2, 'both roles were generated');
+  for (const call of provider.calls) {
+    const text = call.system + JSON.stringify(call.messages);
+    assert.ok(!text.includes(key), 'a prompt carried the group key');
+    assert.ok(!/ATECH_PROJECT_KEY/.test(text), 'a prompt named the key constant');
+  }
+  for (const id of Object.values(jobs.list().reduce((m, j) => ({...m, [j.id]: j.id}), {}))) {
+    assert.ok(!JSON.stringify(jobs.get(id)).includes(key));
+  }
+});

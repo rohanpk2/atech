@@ -146,11 +146,13 @@
     async function create() {
       const prompt = state.prompt || $('projectPrompt').value.trim();
       if (!prompt) { setStatus('Plan the project first.', 'error'); return; }
+      if (!state.manifest) { setStatus('Plan the project first, then create what the plan shows.', 'error'); return; }
       setBusy(true);
       setBadge('Building', 'working');
       setStatus('Creating the project and generating each board\'s application.', 'working');
       try {
-        const response = await api('/api/projects/plan', json({prompt}));
+        // The manifest the user reviewed is what gets built: no second plan.
+        const response = await api('/api/projects/plan', json({manifest: state.manifest, prompt}));
         const body = await readJson(response);
         if (response.status === 202 && body.project) {
           adopt(body.project, body.rev, body.manifest || state.manifest);

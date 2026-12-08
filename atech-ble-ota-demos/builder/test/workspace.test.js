@@ -7,7 +7,7 @@ const path = require('node:path');
 const {loadConfig} = require('../lib/config');
 const {rewritePlatformioIni, renderAppBuildHeader, prepareWorkspace, compileWorkspace, workspaceDir, releaseWorkspace, readWorkspaceLock,
        holdWorkspaceLock, takeOverStaleLock, LOCK_STALE_MS} = require('../lib/workspace');
-const {execFile} = require('node:child_process');
+const {execFile, spawn} = require('node:child_process');
 const {buildFlagsEnv} = require('../lib/installer');
 
 const baseConfig = loadConfig({});
@@ -286,4 +286,49 @@ test('renderAppBuildHeader writes the project membership for a role build and em
   assert.match(odd, /#define ATECH_PROJECT_ID ""/, 'a malformed id is written empty, not as garbage');
   assert.match(odd, /#define ATECH_PROJECT_REV 0$/m);
   assert.match(odd, /#define ATECH_PROJECT_KEY ""/);
+});
+
+// Review item: a lock whose backend process died while its compiler still runs must not be reclaimed.
+test('a lock is held while its compiler process is alive, even after the backend that took it died', async () => {
+  const config = tempConfig();
+  const file = path.join(config.buildsDir, 'workspaces', 'demo1.lock');
+  fs.mkdirSync(path.dirname(file), {recursive: true});
+  const compiler = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 5000)'], {stdio: 'ignore'});
+  try {
+    fs.writeFileSync(file, JSON.stringify({slot: 'ghost', pid: 999999, compilerPid: compiler.pid, at: '2026-01-01T00:00:00Z'}));
+    const old = new Date(Date.now() - LOCK_STALE_MS - 60000);
+    fs.utimesSync(file, old, old);   // no heartbeat for a long time: the backend is gone, the compiler is not
+    await assert.rejects(prepareWorkspace(1, {code: 'x', meta: {buildId: 'b', appName: 'a', appVersion: 3, targetDeviceId: ''}}, {config, slot: 'newcomer'}), /held by job ghost/);
+    compiler.kill('SIGKILL');
+    await new Promise(resolve => compiler.on('exit', resolve));
+    await prepareWorkspace(1, {code: 'x', meta: {buildId: 'b', appName: 'a', appVersion: 3, targetDeviceId: ''}}, {config, slot: 'newcomer'});
+    assert.equal(readWorkspaceLock(config, 1).slot, 'newcomer', 'once the compiler is gone the stale lock is taken over');
+  } finally {
+    if (compiler.exitCode === null) compiler.kill('SIGKILL');
+    fs.rmSync(config.buildsDir, {recursive: true, force: true});
+  }
+});
+
+test('the heartbeat records the compiler pid while a compile runs and clears it after', async () => {
+  const config = tempConfig();
+  const {lock} = await prepareWorkspace(1, {code: 'x', meta: {buildId: 'b', appName: 'a', appVersion: 3, targetDeviceId: ''}}, {config, slot: 'job-1'});
+  const hold = holdWorkspaceLock(lock, {intervalMs: 10});
+  try {
+    hold.setCompilerPid(4242);
+    assert.equal(readWorkspaceLock(config, 1).compilerPid, 4242);
+    assert.equal(readWorkspaceLock(config, 1).slot, 'job-1');
+    await new Promise(resolve => setTimeout(resolve, 30));
+    assert.equal(readWorkspaceLock(config, 1).compilerPid, 4242, 'heartbeats keep the compiler pid');
+    hold.setCompilerPid(null);
+    assert.equal(readWorkspaceLock(config, 1).compilerPid, undefined);
+    const started = [];
+    const result = await compileWorkspace(1, path.dirname(lock), {config, onStart: pid => started.push(pid),
+                                                                   run: async (args, options) => { options.onStart(4343); return {code: 1, log: 'no compiler here', timedOut: false}; }});
+    assert.deepEqual(started, [4343], 'compileWorkspace reports the compiler pid it was given');
+    assert.equal(result.ok, false);
+  } finally {
+    hold.stop();
+    await releaseWorkspace(1, {config, slot: 'job-1'});
+    fs.rmSync(config.buildsDir, {recursive: true, force: true});
+  }
 });

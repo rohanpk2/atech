@@ -528,3 +528,33 @@ test('group deployment routes: deploy a revision, follow it, read the project st
     await f.stop();
   }
 });
+
+test('creating from an approved manifest uses it verbatim and makes no model call', async () => {
+  const config = tempConfig();
+  const workspace = fakeWorkspace([]);
+  const provider = fakeProvider([{name: 'Left', summary: 'l', code: DOORBELL_LEFT_CODE}, {name: 'Right', summary: 'r', code: DOORBELL_RIGHT_CODE}], {plans: []});
+  const jobs = new JobStore({config, provider, deps: {prepareWorkspace: workspace.prepareWorkspace, compileWorkspace: workspace.compileWorkspace,
+                                                    releaseWorkspace: workspace.releaseWorkspace, holdWorkspaceLock: workspace.holdWorkspaceLock, readApiHeader: () => '// header'}});
+  const server = createServer({config, jobs, installer: {manifest: () => ({builds: []}), partFile: () => null, ensureBaseBuild: async () => ({dir: '/nowhere'})}});
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  const base = `http://127.0.0.1:${server.address().port}`;
+  const post = (p, body) => fetch(base + p, {method: 'POST', headers: {'content-type': 'application/json'}, body: JSON.stringify(body)});
+  try {
+    const approved = JSON.parse(JSON.stringify(DOORBELL_MANIFEST));
+    approved.boards[1].prompt = 'Show demo.power on the LED, reviewed by the user.';   // what the user saw and approved
+    const created = await post('/api/projects/plan', {manifest: approved, prompt: 'Connect two boards'});
+    assert.equal(created.status, 202);
+    const body = await created.json();
+    assert.deepEqual(body.manifest, approved, 'the approved manifest is what gets built');
+    assert.deepEqual(body.project.plan.manifest, approved);
+    assert.equal(provider.planCalls.length, 0, 'no second plan: the approved manifest is used as it is');
+    const view = await (await fetch(`${base}/api/projects/${body.project.id}/revisions/1`)).json();
+    assert.equal(view.roles.find(r => r.role === 'right').prompt, approved.boards[1].prompt);
+    const refused = await post('/api/projects/plan', {manifest: {...approved, connection: 'wifi'}, prompt: 'x'});
+    assert.equal(refused.status, 400);
+    assert.ok((await refused.json()).errors.some(e => e.rule === 'connection'), 'a tampered manifest is validated like a planned one');
+  } finally {
+    server.closeAllConnections();
+    server.close();
+  }
+});

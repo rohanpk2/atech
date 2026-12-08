@@ -46,6 +46,10 @@ test('a two-board project deploys role by role over the LAN, pairs the boards an
     assert.equal(f.groups.list({projectId: f.project.id, ownerId: 'bob'}).length, 0, 'scoped to the owner');
     const reloaded = new GroupDeploymentStore({config: f.config, projects: f.projects, jobs: f.jobs, devices: f.devices, deployments: f.deployments, deps: {delay: fastDelay}});
     assert.equal(reloaded.get(group.id).state, 'succeeded', 'group deployments persist');
+    const key = f.projects.lookup(f.project.id).groupKey;
+    assert.ok(f.logs.length > 0, 'the orchestrator logged its run');
+    assert.ok(f.logs.every(line => !line.includes(key)), 'no log line carries the group key');
+    assert.ok(!JSON.stringify(done).includes(key), 'no group snapshot carries the group key');
   } finally { await f.stop(); }
 });
 

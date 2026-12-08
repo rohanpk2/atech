@@ -165,6 +165,8 @@ for (const demo of [1, 2]) {
     const createCall = calls.filter(c => c.url === '/api/projects/plan')[1];
     assert.ok(createCall, 'Create posts the plan route again');
     assert.equal(createCall.body.dryRun, undefined);
+    assert.deepEqual(createCall.body.manifest, manifest(demo), 'Create sends the manifest the user previewed, not a second plan');
+    assert.equal(calls.filter(c => c.url === '/api/projects/plan').length, 2);
     assert.equal(doc.querySelectorAll('#projectRoles .project-role').length, 2);
     assert.equal(doc.getElementById('projectBadge').textContent, 'Building');
     await wait(250);

@@ -12,7 +12,7 @@ const {loadConfig, loadDotEnv} = require('./lib/config');
 const gpio = require('./lib/gpio-policy');
 const {JobStore} = require('./lib/jobs');
 const {ProjectStore} = require('./lib/projects');
-const {planProject} = require('./lib/planner');
+const {planProject, validateManifest} = require('./lib/planner');
 const {GroupDeploymentStore, groupFinished} = require('./lib/group-deploy');
 const {DeviceRegistry} = require('./lib/devices');
 const {DeploymentStore} = require('./lib/lan-ota');
@@ -408,6 +408,19 @@ function createServer({config, jobs, devices = null, deployments = null, cloud =
   route('POST', /^\/api\/projects\/plan$/, async (req, res) => {
     const body = await readJson(req);
     const prompt = String(body.prompt || '').trim();
+    // An approved manifest (the one the user previewed) is built as it is: validated, never re-planned.
+    if (body.manifest && typeof body.manifest === 'object') {
+      const check = validateManifest(body.manifest, {config});
+      if (!check.ok) {
+        sendJson(res, 400, {error: `The plan cannot be built: ${check.errors.map(e => e.message).join('; ')}`, errors: check.errors, manifest: body.manifest});
+        return;
+      }
+      try {
+        const {project, revision, builds} = projects.createFromManifest(body.manifest, {ownerId: principalOf(req, config), prompt: prompt || body.manifest.summary, model: 'approved'});
+        sendJson(res, 202, {project, rev: revision.rev, builds, manifest: body.manifest});
+      } catch (error) { sendJson(res, 400, {error: redactSecrets(error.message)}); }
+      return;
+    }
     if (!prompt) { sendJson(res, 400, {error: 'A prompt is required'}); return; }
     let planned;
     try { planned = await planProject({prompt, provider: jobs.provider, config}); }

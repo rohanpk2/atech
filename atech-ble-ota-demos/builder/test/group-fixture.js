@@ -62,9 +62,10 @@ async function bootGroupFixture({faultsA = {}, faultsB = {}, groupOptions = {}, 
   projects.recordBuild(project.id, 1, 'left', jobA.id);
   projects.recordBuild(project.id, 1, 'right', jobB.id);
   const deployments = new DeploymentStore({config, jobs, devices, deps: {delay: fastDelay}});
-  const groups = new GroupDeploymentStore({config, projects, jobs, devices, deployments, deps: {delay: groupDelay}});
+  const logs = [];
+  const groups = new GroupDeploymentStore({config, projects, jobs, devices, deployments, log: line => logs.push(String(line)), deps: {delay: groupDelay}});
   const stop = async () => { syncA.stop(); syncB.stop(); await devA.stop(); await devB.stop(); };
-  return {config, devices, jobs, projects, project, jobA, jobB, deployments, groups, devA, devB, syncA, syncB, stop, A, B};
+  return {config, devices, jobs, projects, project, jobA, jobB, deployments, groups, devA, devB, syncA, syncB, stop, A, B, logs};
 }
 
 module.exports = {bootGroupFixture, readyJob, A, B, SECRET_A, SECRET_B, ROLES, fastDelay};

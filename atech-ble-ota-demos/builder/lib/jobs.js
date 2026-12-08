@@ -286,7 +286,7 @@ class JobStore {
         if (lock && !heartbeat) heartbeat = deps.holdWorkspaceLock(lock);
         const tail = [];
         let lastPush = 0;
-        const compiled = await deps.compileWorkspace(job.demo, dir, {config, onLine: line => {
+        const compiled = await deps.compileWorkspace(job.demo, dir, {config, onStart: pid => { if (heartbeat && heartbeat.setCompilerPid) heartbeat.setCompilerPid(pid); }, onLine: line => {
           tail.push(line);
           if (tail.length > LOG_TAIL_LINES) tail.shift();
           const now = Date.now();

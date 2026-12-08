@@ -124,7 +124,10 @@ function processAlive(pid) {
   catch (error) { return error.code === 'EPERM'; }
 }
 
+// A lock is live while the backend that took it heartbeats, and while the compiler it started is still
+// running: a backend that died mid-compile leaves a pio process that owns the directory until it exits.
 function lockIsStale(file, lock) {
+  if (processAlive(lock.compilerPid)) return false;
   if (!processAlive(lock.pid)) return true;
   try { return Date.now() - fs.statSync(file).mtimeMs > LOCK_STALE_MS; }
   catch { return true; }
@@ -171,7 +174,8 @@ function takeOverStaleLock(file) {
   return true;
 }
 
-// Keeps a held lock fresh while a long compile runs; stop() ends the heartbeat.
+// Keeps a held lock fresh while a long compile runs; stop() ends the heartbeat. setCompilerPid(pid)
+// records the running compiler in the lock (null clears it) so the lock outlives a dying backend.
 function holdWorkspaceLock(file, {intervalMs = LOCK_HEARTBEAT_MS} = {}) {
   const touch = () => {
     const now = new Date();
@@ -179,7 +183,16 @@ function holdWorkspaceLock(file, {intervalMs = LOCK_HEARTBEAT_MS} = {}) {
   };
   const timer = setInterval(touch, intervalMs);
   if (timer.unref) timer.unref();
-  return {stop() { clearInterval(timer); }};
+  return {
+    stop() { clearInterval(timer); },
+    setCompilerPid(pid) {
+      try {
+        const current = JSON.parse(fs.readFileSync(file, 'utf8'));
+        if (pid) current.compilerPid = pid; else delete current.compilerPid;
+        fs.writeFileSync(file, JSON.stringify(current));
+      } catch { /* released or taken over */ }
+    },
+  };
 }
 
 // Releases the demo's workspace when `slot` holds it; a release by anyone else is a no-op.
@@ -213,11 +226,12 @@ async function prepareWorkspace(demo, {code, meta}, {config = loadConfig(), slot
   return {dir, lock};
 }
 
-async function compileWorkspace(demo, dir, {config = loadConfig(), onLine, timeoutMs = 900000} = {}) {
+// onStart(pid) reports the compiler process; run replaces runPio in tests.
+async function compileWorkspace(demo, dir, {config = loadConfig(), onLine, onStart, timeoutMs = 900000, run = runPio} = {}) {
   const firmwarePath = path.join(dir, '.pio', 'build', 'ai', 'firmware.bin');
   // Never let a previous job's artifact survive a failed link.
   await fsp.rm(firmwarePath, {force: true});
-  const result = await runPio(['run', '-e', 'ai'], {cwd: dir, onLine, timeoutMs, pioBin: config.pio, jobs: config.pioJobs ?? null});
+  const result = await run(['run', '-e', 'ai'], {cwd: dir, onLine, onStart, timeoutMs, pioBin: config.pio, jobs: config.pioJobs ?? null});
   const diagnostics = parseDiagnostics(result.log);
   const ok = result.code === 0 && fs.existsSync(firmwarePath);
   return {ok, code: result.code, timedOut: result.timedOut, log: result.log, diagnostics,
