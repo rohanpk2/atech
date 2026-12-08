@@ -115,11 +115,11 @@ test('a board running another revision of the project is named by the connectivi
   } finally { await f.stop(); }
 });
 
-test('reassigning the other role after the build is refused with the rebuild message too', async () => {
+test('reassigning the other role after the build is refused, and the message says what helps: a new revision', async () => {
   const f = await bootGroupFixture();
   try {
     f.projects.assign(f.project.id, 'right', 'ATECH-000000000009');
-    assert.throws(() => f.groups.create({projectId: f.project.id, rev: 1, ownerId: 'alice'}), /built for ATECH-A1B2C3D4E5F7[^;]*; rebuild/);
+    assert.throws(() => f.groups.create({projectId: f.project.id, rev: 1, ownerId: 'alice'}), /built for ATECH-A1B2C3D4E5F7[^;]*; create a new revision/);
   } finally { await f.stop(); }
 });
 
@@ -127,7 +127,7 @@ test('create refuses a reassigned role, an unassigned role, an unready build, a 
   const f = await bootGroupFixture();
   try {
     f.projects.assign(f.project.id, 'left', 'ATECH-000000000009');
-    assert.throws(() => f.groups.create({projectId: f.project.id, rev: 1, ownerId: 'alice'}), /built for ATECH-A1B2C3D4E5F6[^;]*; rebuild/);
+    assert.throws(() => f.groups.create({projectId: f.project.id, rev: 1, ownerId: 'alice'}), /built for ATECH-A1B2C3D4E5F6[^;]*; create a new revision/);
     f.projects.assign(f.project.id, 'left', null);
     assert.throws(() => f.groups.create({projectId: f.project.id, rev: 1, ownerId: 'alice'}), /"left" has no board assigned/);
     f.projects.assign(f.project.id, 'left', A);
@@ -256,6 +256,15 @@ test('a Wi-Fi LAN project refuses a board that is not on a Wi-Fi network before 
     await f.devices.refresh();
     assert.throws(() => f.groups.create({projectId: f.project.id, rev: 1, ownerId: 'alice'}), new RegExp(`${B}.*not on a Wi-Fi network`));
     assert.equal(f.devB.state.build, 'stock', 'nothing was flashed');
+  } finally { await f.stop(); }
+});
+
+// V5 Phase 0: a paired board that was never probed has no identity at all; that is not "off Wi-Fi".
+test('a Wi-Fi LAN project tells the user to find a board that has not reported its network yet', async () => {
+  const f = await bootGroupFixture({transport: 'wifi-lan'});
+  try {
+    f.devices.live.delete(f.B);   // paired, never probed since the backend started
+    assert.throws(() => f.groups.create({projectId: f.project.id, rev: 1, ownerId: 'alice'}), /ATECH-A1B2C3D4E5F7 \(role "right"\) has not reported its network yet; find it in step 1/);
   } finally { await f.stop(); }
 });
 

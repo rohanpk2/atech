@@ -364,7 +364,8 @@ class BenchmarkTest(unittest.TestCase):
         self.assertEqual(report["failed"], 0, [s for s in report["steps"] if not s["ok"]])
         bench = report["bench"]
         self.assertEqual(bench["delivery"]["sent"], 20)
-        self.assertEqual(bench["delivery"]["received"], 20)
+        self.assertEqual(bench["delivery"]["finalSeq"], 20)
+        self.assertNotIn("received", bench["delivery"])
         self.assertEqual(bench["delivery"]["dropped"], 0)
         self.assertEqual(bench["delivery"]["rate"], 1.0)
         self.assertEqual(bench["latency"]["samples"], 5)
@@ -376,6 +377,7 @@ class BenchmarkTest(unittest.TestCase):
         for key in ("minMs", "medianMs", "maxMs"):
             self.assertIsInstance(bench["reconnect"][key], int)
         self.assertIn("p95", h.render_markdown(report))
+        self.assertIn("finalSeq 20 of 20", h.render_markdown(report))
         self.assertIn("reconnect", h.render_markdown(report))
 
     def test_bench_measures_loss_without_judging_it(self):
@@ -386,7 +388,7 @@ class BenchmarkTest(unittest.TestCase):
         bench = report["bench"]["delivery"]
         self.assertLess(bench["rate"], 1.0)
         self.assertEqual(bench["dropped"], 4)
-        self.assertEqual(bench["received"], int(pair.state[pair.b]["bench.seq"]))
+        self.assertEqual(bench["finalSeq"], int(pair.state[pair.b]["bench.seq"]))
 
     def test_bench_reconnect_is_recorded_as_skipped_without_the_reset(self):
         pair = ScriptedPair()

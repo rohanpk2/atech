@@ -553,6 +553,9 @@ test('creating from an approved manifest uses it verbatim and makes no model cal
     const refused = await post('/api/projects/plan', {manifest: {...approved, connection: 'wifi'}, prompt: 'x'});
     assert.equal(refused.status, 400);
     assert.ok((await refused.json()).errors.some(e => e.rule === 'connection'), 'a tampered manifest is validated like a planned one');
+    const contradicted = await post('/api/projects/plan', {manifest: {...approved, connection: 'wifi-lan'}, prompt: 'x', transport: 'esp-now'});
+    assert.equal(contradicted.status, 400, 'an approved manifest still honours the transport the caller chose');
+    assert.ok((await contradicted.json()).errors.some(e => e.rule === 'connection' && /esp-now/.test(e.message)));
   } finally {
     server.closeAllConnections();
     server.close();

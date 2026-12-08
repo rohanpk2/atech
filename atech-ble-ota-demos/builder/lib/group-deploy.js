@@ -143,7 +143,7 @@ class GroupDeploymentStore {
       throw new Error(`Role "${role.role}" has no ready build in revision ${revision.rev}${job ? ` (build ${job.buildId} is ${job.state})` : ''}`);
     }
     if (job.deviceId !== deviceId) {   // the image's ATECH-TARGET names another board: the board would refuse it
-      throw new Error(`The build of role "${role.role}" was built for ${job.deviceId || 'no board'}, not ${deviceId}; rebuild the revision after reassigning`);
+      throw new Error(`The build of role "${role.role}" was built for ${job.deviceId || 'no board'}, not ${deviceId}; create a new revision after reassigning`);
     }
     const expectedTransport = revision.transport || project.transport || 'esp-now';
     const builtTransport = job.project && job.project.transport ? job.project.transport : 'esp-now';
@@ -197,7 +197,10 @@ class GroupDeploymentStore {
     const known = [];
     for (const step of steps) {
       const described = this.devices.describe(step.deviceId);
-      const wifi = described && described.identity && described.identity.wifi ? described.identity.wifi : null;
+      if (!described || !described.identity) {   // paired, never probed and never reported: nothing is known about its network
+        throw new Error(`${step.deviceId} (role "${step.role}") has not reported its network yet; find it in step 1 before a ${spec.name} deployment`);
+      }
+      const wifi = described.identity.wifi || null;
       if (!wifi || !wifi.connected) {
         throw new Error(`${step.deviceId} (role "${step.role}") is not on a Wi-Fi network; join it in step 1 before a ${spec.name} deployment`);
       }

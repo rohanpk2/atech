@@ -174,7 +174,7 @@ function acquireWorkspaceLock(config, demo, slot) {
   // process between its create and its write): both mean "look again in a moment", not "give up". On a
   // loaded machine the writer can be preempted for a while, so the patience is a deadline, not a count.
   const pause = new Int32Array(new SharedArrayBuffer(4));
-  const deadline = Date.now() + LOCK_SETTLE_MS;
+  let deadline = Date.now() + LOCK_SETTLE_MS;
   for (;;) {
     try {
       const fd = fs.openSync(file, 'wx');
@@ -183,6 +183,10 @@ function acquireWorkspaceLock(config, demo, slot) {
     } catch (error) {
       if (error.code !== 'EEXIST') throw error;
     }
+    // A takeover guard younger than LOCK_TAKEOVER_GUARD_MS belongs to a taker that may have crashed: the
+    // guard expires on its own, so the patience stretches to that moment instead of failing the job now.
+    const guardAge = takeoverGuardAgeMs(file);
+    if (guardAge !== null && guardAge < LOCK_TAKEOVER_GUARD_MS) deadline = Math.max(deadline, Date.now() + (LOCK_TAKEOVER_GUARD_MS - guardAge) + 500);
     if (Date.now() > deadline) break;
     // Content and inode come from the same open file: what is judged stale is exactly what may be removed.
     const seen = readLockWithIno(file);
@@ -193,9 +197,15 @@ function acquireWorkspaceLock(config, demo, slot) {
       throw new Error(`Workspace demo${demo} is held by job ${current.slot} (pid ${current.pid} since ${current.at}); ` +
                       'one build of a demo at a time');
     }
-    takeOverStaleLock(file, ino);   // stale: one taker removes that very file, then the loop retries the atomic create
+    if (!takeOverStaleLock(file, ino)) Atomics.wait(pause, 0, 0, 5);   // stale: one taker removes that very file, then the loop retries the atomic create
   }
   throw new Error(`Workspace demo${demo} lock could not be acquired`);
+}
+
+// Age in ms of the takeover guard beside a lock file, or null when there is none.
+function takeoverGuardAgeMs(file) {
+  try { return Date.now() - fs.statSync(`${file}.takeover`).mtimeMs; }
+  catch { return null; }
 }
 
 // Removes a stale lock so the caller can create its own. Two guards make this safe against a second
@@ -287,5 +297,5 @@ async function compileWorkspace(demo, dir, {config = loadConfig(), onLine, onSta
           firmwarePath: ok ? firmwarePath : null};
 }
 
-module.exports = {rewritePlatformioIni, renderAppBuildHeader, prepareWorkspace, compileWorkspace, releaseWorkspace, readWorkspaceLock,
+module.exports = {rewritePlatformioIni, renderAppBuildHeader, prepareWorkspace, compileWorkspace, releaseWorkspace, readWorkspaceLock, acquireWorkspaceLock, LOCK_TAKEOVER_GUARD_MS,
                   holdWorkspaceLock, takeOverStaleLock, workspaceDir, FIRMWARE_TRANSPORTS, LOCK_STALE_MS, LOCK_HEARTBEAT_MS, cloudUrlFlag, signingKeyFlag};

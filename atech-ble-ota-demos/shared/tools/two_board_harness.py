@@ -438,7 +438,8 @@ def bench_record(ctx, name, value):
 
 
 def step_bench_delivery(a, b, ctx, opt):
-    """A sets bench.seq 1..N with a small gap; B's final value and A's dropped/retries deltas say how many arrived."""
+    """A sets bench.seq 1..N with a small gap; B's final bench.seq (finalSeq, the last value that landed, not a
+    count) and A's dropped/retries deltas say how the burst went."""
     n = int(opt["bench_sets"])
     base = counters_of(status_of(a, opt))
     retries_base = int((status_of(a, opt).get("stats") or {}).get("retries") or 0)
@@ -455,7 +456,7 @@ def step_bench_delivery(a, b, ctx, opt):
     dropped = counters_of(after)["dropped"] - base.get("dropped", 0)
     retries = int((after.get("stats") or {}).get("retries") or 0) - retries_base
     rate = round(max(0.0, 1.0 - float(dropped) / n), 4) if n else 1.0
-    bench_record(ctx, "delivery", {"sent": n, "received": received, "dropped": dropped, "retries": retries, "rate": rate})
+    bench_record(ctx, "delivery", {"sent": n, "finalSeq": received, "dropped": dropped, "retries": retries, "rate": rate})
     return "%d sets: B holds %d, A dropped %d and retried %d (delivery rate %.1f %%)" % (n, received, dropped, retries, rate * 100)
 
 
@@ -707,7 +708,7 @@ def render_markdown(report):
         parts = []
         if bench.get("delivery"):
             d = bench["delivery"]
-            parts.append("delivery %s/%s (rate %.1f %%, %s dropped, %s retries)" % (d.get("received"), d.get("sent"), float(d.get("rate", 0)) * 100, d.get("dropped"), d.get("retries")))
+            parts.append("delivery finalSeq %s of %s (rate %.1f %%, %s dropped, %s retries)" % (d.get("finalSeq"), d.get("sent"), float(d.get("rate", 0)) * 100, d.get("dropped"), d.get("retries")))
         if bench.get("latency"):
             l = bench["latency"]
             parts.append("latency over %s round trips p50 %s ms, p95 %s ms, max %s ms (polled every %s ms)" % (l.get("samples"), l.get("p50Ms"), l.get("p95Ms"), l.get("maxMs"), l.get("pollMs")))

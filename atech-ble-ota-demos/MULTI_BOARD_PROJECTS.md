@@ -199,7 +199,8 @@ one project revision and has one step per role.
 - **Preconditions**, checked at creation and again right before each flash, with errors that name the
   role: the caller owns the project and every assigned board; every role has a board; every role's
   build is `ready`; the revision's cross-board validation is ok; each build is bound to the board now
-  assigned to its role (otherwise "was built for ATECH-…; rebuild the revision after reassigning");
+  assigned to its role (otherwise "was built for ATECH-…; create a new revision after reassigning", since a revision
+  keeps the boards it was created with and only a new revision builds for the new assignment);
   the board's demo matches the role's; no other group deployment of the project is running.
 - **Steps** run one after the other. Each step probes the board and verifies its identity
   (`identityVerified`: the board answers as the assigned id and runs the role's demo), then runs the
