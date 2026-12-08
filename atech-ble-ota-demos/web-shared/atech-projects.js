@@ -232,9 +232,20 @@
       if (!state.registryOk) state.transports = FALLBACK_TRANSPORTS.map(t => ({...t}));
       renderTransportCards();
       chooseTransport('');
+      renderSdkTransports();
     }
 
-    // Hardware acceptance is the physical two-board runs' record, never a simulated result.
+    // The Developer SDK card's list of connections this backend offers, from the registry.
+    function renderSdkTransports() {
+      const list = $('sdkTransports');
+      list.replaceChildren();
+      if (!state.registryOk) { list.hidden = true; return; }
+      for (const t of state.transports) list.append(el('li', '', `${t.name}, up to ${t.maxBoards} boards`));
+      list.hidden = false;
+    }
+
+    // "Validated on hardware" in the Developer SDK card: the physical two-board runs' record, never a
+    // simulated result.
     async function loadHardwareStatus() {
       const node = $('projectHardwareStatus');
       try {
@@ -243,13 +254,11 @@
         const status = await readJson(response);
         node.hidden = false;
         if (status.pending || !Array.isArray(status.runs) || !status.runs.length) {
-          node.textContent = 'Hardware acceptance: pending. No two-board run has been recorded yet; every result above comes from this backend and its simulated boards until one is.';
-          node.className = 'hint';
+          node.textContent = 'No physical two-board run has been recorded yet.';
           return;
         }
         const parts = status.runs.map(r => `${r.run}: ${r.skipped ? 'skipped' : r.ok ? 'pass' : 'fail'}${r.startedAt ? ` (${String(r.startedAt).slice(0, 10)})` : ''}`);
-        node.textContent = `Hardware acceptance on two boards: ${parts.join('; ')}.`;
-        node.className = 'hint';
+        node.textContent = `Runs on two boards: ${parts.join('; ')}.`;
       } catch (_) { node.hidden = true; }
     }
 

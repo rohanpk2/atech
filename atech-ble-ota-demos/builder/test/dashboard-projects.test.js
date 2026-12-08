@@ -185,7 +185,7 @@ for (const demo of [1, 2]) {
     assert.match(doc.getElementById('projectTransportHint').textContent, /Bluetooth range[\s\S]*three boards/);
     cards()[0].click();
     assert.equal(cards()[0].getAttribute('aria-pressed'), 'true');
-    assert.match(doc.getElementById('projectHardwareStatus').textContent, /pending/i);
+    assert.match(doc.getElementById('projectHardwareStatus').textContent, /No physical two-board run has been recorded yet/);
 
     doc.getElementById('projectPrompt').value = PROMPT;
     doc.getElementById('projectPlan').click();
@@ -421,6 +421,9 @@ test('modes: a backend without project routes hides the switch, keeps the single
   assert.equal(doc.body.dataset.mode, 'single');
   assert.ok(calls.some(c => c.url === '/api/projects'), 'the module asked once');
   assert.doesNotMatch(doc.getElementById('log').textContent, /project/i, 'a missing feature is not an error to show');
+  assert.equal(doc.getElementById('sdkPanel').hidden, false, 'the SDK links do not depend on the backend');
+  assert.equal(doc.getElementById('sdkTransports').hidden, true, 'no registry, no list of connections');
+  assert.equal(doc.getElementById('projectHardwareStatus').hidden, true);
   assert.deepEqual(errors, [], errors.join(' | '));
 });
 
@@ -505,7 +508,7 @@ test('a Wi-Fi LAN project: the choice reaches the planner, the preview names the
     '/api/group-deployments': [],
   };
   const {doc, errors, window} = await bootDashboard(1, {routes, calls, hash: '#multi-board'});
-  assert.match(doc.getElementById('projectHardwareStatus').textContent, /stock: pass[\s\S]*wifi-lan: fail/i);
+  assert.match(doc.getElementById('projectHardwareStatus').textContent, /Runs on two boards: stock: pass \(2026-12-10\); wifi-lan: fail \(2026-12-11\)/);
   doc.querySelector('#projectTransports .method[data-transport="wifi-lan"]').click();
   assert.match(doc.getElementById('projectTransportHint').textContent, /Wi-Fi LAN needs every board joined to the same Wi-Fi network/);
   doc.getElementById('projectPrompt').value = PROMPT;
@@ -688,5 +691,20 @@ test('status: switching modes during a deployment keeps it polling and the state
   assert.equal(doc.getElementById('projectBadge').textContent, 'Verified', 'the deployment finished while the flow was off screen');
   assert.deepEqual([...doc.querySelectorAll('#projectRoles .cell-deploy .cell-state')].map(c => c.textContent), ['Done', 'Done']);
   assert.deepEqual([...doc.querySelectorAll('#projectRoles .cell-link .cell-state')].map(c => c.textContent), ['Connected', 'Connected']);
+  assert.deepEqual(errors, [], errors.join(' | '));
+});
+
+test('the Developer SDK card lists the links, the connections this backend offers and the two kinds of verification', async () => {
+  const {doc, errors} = await bootDashboard(1, {routes: MODE_ROUTES});
+  assert.equal(doc.body.dataset.mode, 'single');
+  assert.equal(doc.getElementById('sdkPanel').hidden, false, 'visible in single mode too');
+  assert.equal(doc.getElementById('sdkTransports').hidden, false);
+  assert.deepEqual([...doc.querySelectorAll('#sdkTransports li')].map(li => li.textContent), ['ESP-NOW, up to 4 boards', 'Wi-Fi LAN, up to 4 boards', 'Bluetooth LE, up to 3 boards']);
+  assert.match(doc.getElementById('sdkSoftware').textContent, /compiled[\s\S]*verified by asking the boards whether they talk/);
+  assert.equal(doc.getElementById('projectHardwareStatus').hidden, false);
+  assert.match(doc.getElementById('projectHardwareStatus').textContent, /No physical two-board run has been recorded yet/);
+  for (const id of ['sdkReadme', 'sdkApi', 'sdkHeaders', 'sdkExampleEspNow', 'sdkExampleWifi', 'sdkExampleBle']) {
+    assert.ok(doc.getElementById(id).href.startsWith('https://github.com/rohanpk2/atech/'), `${id} links into the repository`);
+  }
   assert.deepEqual(errors, [], errors.join(' | '));
 });

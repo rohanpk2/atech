@@ -15,7 +15,7 @@ Bluetooth (desktop Chrome) is how a new board is put on Wi-Fi in the first place
 | Part | What it is |
 | --- | --- |
 | `builder/` | Node backend. Talks to the model, compiles, validates, deploys, and serves the dashboards. |
-| `web-shared/` | The dashboard card shared by both demos. |
+| `web-shared/` | The dashboard modules shared by both demos: the builder steps, the multi-board flow, the Developer SDK card. |
 | `shared/` | Protected firmware core: device identity, sandboxed app task, Wi-Fi setup over Bluetooth, signed Wi-Fi OTA (cloud, LAN and the board's hotspot through one install engine), firmware signature verification (`AtechFwSign`), rollback, safe mode, and board-to-board sync over ESP-NOW (`AtechSync`). Generated code never touches it; it reaches the shared state through `atech::sync::*`. |
 | `demo1-custom-gatt/` | Demo 1: Atech's own Bluetooth protocol. |
 | `demo2-bleota-library/` | Demo 2: the same system on the open-source `gb88/BLEOTA` library (AGPL-3.0). |
@@ -55,7 +55,7 @@ Compiles, passes the automated tests (including host-compiled tests of the board
 - [UNIVERSAL_WIFI_OTA.md](UNIVERSAL_WIFI_OTA.md): firmware signing, the signed update package and the board's hotspot (local Wi-Fi update), enterprise Wi-Fi, captive-portal detection, the transport controller, the eleven test scenarios with expected results, and the limits.
 - [WIFI_BLE_ONBOARDING.md](WIFI_BLE_ONBOARDING.md): one-time Wi-Fi setup over Bluetooth, the end-to-end cloud OTA flow, exact flash, redeploy and validation commands.
 - [BOARD_SYNC.md](BOARD_SYNC.md): board-to-board sync over ESP-NOW, Wi-Fi LAN or Bluetooth LE: pairing, the shared state, the two-board test procedure, channel modes, security notes; [shared/AtechSync/README.md](shared/AtechSync/README.md) is the SDK overview with one example application per link.
-- [MULTI_BOARD_PROJECTS.md](MULTI_BOARD_PROJECTS.md): one prompt to a multi-board project: the planner, board roles and typed contracts, role firmware that finds its project over ESP-NOW, the boards' Wi-Fi network or Bluetooth LE (the transport registry, section 13), group deployment with connectivity and application verification, the dashboard panel, the security audit.
+- [MULTI_BOARD_PROJECTS.md](MULTI_BOARD_PROJECTS.md): one prompt to a multi-board project: the planner, board roles and typed contracts, role firmware that finds its project over ESP-NOW, the boards' Wi-Fi network or Bluetooth LE (the transport registry, section 13), group deployment with connectivity and application verification, the dashboard's multi-board mode, the security audit.
 - [HARDWARE_ACCEPTANCE.md](HARDWARE_ACCEPTANCE.md): the two-board acceptance runs (stock, generated application, offline, OTA coexistence) and their status; all pending until boards are attached.
 - [AI_FIRMWARE_BUILDER.md](AI_FIRMWARE_BUILDER.md): what generated code may do, validation, identity and recovery.
 - [WIFI_LAN_OTA.md](WIFI_LAN_OTA.md): Wi-Fi provisioning, deployment protocol, security review, browser support.
