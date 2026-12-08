@@ -70,7 +70,7 @@ Read before anything was designed; file references are to `atech-ble-ota-demos/`
 - **Notifications are per subscriber under NimBLE** (`BLECharacteristic::notify` iterates
   `m_subscribedVec`): the status and provisioning notifications reach only clients that subscribed, so a
   peer board connected as a central never receives them. Per-connection delivery of the link's own
-  frames needs the host call `ble_gattc_notify_custom(conn, handle, mbuf)`; the Arduino `notify()` has no
+  frames needs the host call `ble_gatts_notify_custom(conn, handle, mbuf)`; the Arduino `notify()` has no
   connection argument.
 - **Threading.** NimBLE callbacks (`onWrite`, `onSubscribe`, scan `onResult`, notify callbacks) run on
   the NimBLE host task; `BLEClient::connect` (`BLEClient.cpp:922`, waits up to `m_connectTimeout`, 30 s by
@@ -192,22 +192,29 @@ over NimBLE. Transport id `ble`, firmware id `ble`, `ATECH-TRANSPORT:ble`, `link
 
 ### 4.2 The ESP32 medium on NimBLE (decision)
 
-- **Reuses the demo's server.** `EspBleLink(BLEServer *server, bool (*otaBusy)())`: the medium creates
-  the sync-link service `a7ec0400-2e47-4dd2-82a4-9c2cf6eaa001` on that server with `a7ec0401` (write
-  without response, the central's chunks in) and `a7ec0402` (notify, the chunks out), adds the
-  manufacturer data `FF FF` + sync address to the advertisement (and restarts advertising when it was
-  already running), and sets the local preferred MTU to 247. It never calls `BLEDevice::init`, never
-  replaces the server callbacks, never changes the name or the services the dashboards use.
+- **Reuses the demo's server.** `EspBleLink(BLEServer *server, bool (*otaBusy)(), const char
+  *advertisedService)`: the medium creates the sync-link service `a7ec0400-2e47-4dd2-82a4-9c2cf6eaa001`
+  on that server with `a7ec0401` (write without response, the central's chunks in) and `a7ec0402`
+  (notify, the chunks out), and sets the local preferred MTU to 247. The NimBLE port of
+  `BLEAdvertising` has no manufacturer-data setter; `setAdvertisementData` replaces the whole payload
+  and, once used, the library builds neither the advertisement nor the scan response. The medium
+  therefore composes both: the advertisement (flags, the demo's advertised 128-bit service UUID handed
+  in by the main, the manufacturer data `FF FF` + sync address: 3 + 18 + 10 = 31 bytes) and the scan
+  response (the complete device name), set before advertising starts or around a stop/start when it
+  already runs. It never calls `BLEDevice::init`, never replaces the server callbacks, never changes
+  the name or the services the dashboards use; the main passes its advertised service through
+  `AtechSyncConfig.bleAdvertisedService`.
 - **Event-driven, no task, nothing blocks.** The Arduino `BLEClient::connect` waits up to a fixed 30 s
   in this port and `getService`/`subscribe` block too, so the central side does not use them: it calls
   the NimBLE host directly, and every call is asynchronous. Scanning is `ble_gap_disc` with the
   medium's own callback (results parsed with `ble_hs_adv_parse_fields`, those whose manufacturer data is
   `FF FF` + 6 bytes become `Advert` events); connecting is `ble_gap_connect` with an 8 s duration and a
-  7.5 to 15 ms interval, its events routed to the medium's callback for that connection; then
+  15 to 30 ms interval (the peripheral's own update request, 7.5 to 22.5 ms from the mains, is accepted
+  as it is for the phone), its events routed to the medium's callback for that connection; then
   `ble_gattc_disc_svc_by_uuid`, `ble_gattc_disc_all_chrs`, `ble_gattc_disc_all_dscs` (the CCCD) and a
   `ble_gattc_write_flat` of `01 00` to it, each step continued from its completion callback through the
   event queue; `ble_gattc_exchange_mtu` reports the MTU. Chunks go out with `ble_gattc_write_no_rsp_flat`
-  (central) or `ble_gattc_notify_custom` on the sync service's notify characteristic (peripheral), both
+  (central) or `ble_gatts_notify_custom` on the sync service's notify characteristic (peripheral), both
   non-blocking, both called from the sync task inside `service()`; a `BLE_HS_ENOMEM` (the twelve mbufs
   in use) is "busy" and the chunk is retried on the next `service()`; `BLE_HS_ENOTCONN` is a
   `Disconnected`. Every host-task callback (`onWrite`, `onSubscribe`, the GAP and GATT procedure
@@ -216,15 +223,22 @@ over NimBLE. Transport id `ble`, firmware id `ble`, `ATECH-TRANSPORT:ble`, `link
 - **Peripheral-side peers are the connections that touch the sync service.** A central that subscribes
   to `a7ec0402` or writes `a7ec0401` becomes a `Connected{central:false}` event; the dashboard phone,
   which never touches the service, stays invisible to the link, so it is never identified, timed out or
-  disconnected by it. A subscription ending (`onSubscribe` with value 0, which NimBLE raises on
-  termination), the chained custom GAP handler's `BLE_GAP_EVENT_DISCONNECT` (chained after whatever the
-  application installed), or a notify returning `BLE_HS_ENOTCONN` is the `Disconnected` event. After a
-  peer board attaches as a central, the medium restarts advertising unless an OTA transfer is running,
-  so the phone can still connect.
-- **Central side bounds.** One connect attempt at a time; scanning is stopped (`ble_gap_disc_cancel`)
-  before `ble_gap_connect` and resumed afterwards while the link still asks for it; a scan runs only
-  while the link asks (`setScanning`) and never while an OTA transfer is running; the own address type
-  is public, as the demos advertise.
+  disconnected by it. The NimBLE port stores `BLEDevice::setCustomGapHandler` but never invokes it, so
+  disconnects are learned three ways, each sufficient: a subscription ending (`onSubscribe` with value
+  0, which NimBLE raises on termination), a notify returning `BLE_HS_ENOTCONN`, and a liveness check of
+  every known connection handle with `ble_gap_conn_find` once a second from `service()`. After a peer
+  board attaches as a central, the medium restarts advertising unless an OTA transfer is running or the
+  host's three connections are in use, so the phone can still connect.
+- **Central side bounds and the radio trade-off (decision).** One connect attempt at a time, and only
+  towards an advertiser heard in the last 3 s; scanning is stopped (`ble_gap_disc_cancel`) before
+  `ble_gap_connect` and resumed afterwards while the link still asks for it; a scan runs only while the
+  link asks (`setScanning`), at a 15 percent duty (200 ms interval, 30 ms window, active), and never
+  while an OTA transfer is running; the own address type is public, as the demos advertise. Wi-Fi
+  health wins the trade-off: the backend must keep reaching the boards (deployment, cloud poll, LAN)
+  while the link runs, so the link never scans continuously and keeps the connection interval at or
+  above 15 ms on its side; the engine's `RETRY_BASE_MS` of 150 ms stays, since a frame and its
+  acknowledgment cross within two connection intervals. The intervals are the first thing run 9 tunes
+  on hardware.
 - **OTA and provisioning coexistence.** While `otaBusy()` the medium neither scans nor initiates and
   the engine is paused (acknowledgments only), connections stay up; a Bluetooth OTA in a lab build shares
   the host with the peer connection. The provisioning service and the identity service are not touched;
@@ -244,8 +258,11 @@ unchanged; a stock image stays on ESP-NOW. The image prints `[sync] link ble ATE
 ## 5. Orchestration
 
 - **Registry.** `builder/lib/transports.js` gains `ble` (`Bluetooth LE`, firmware id `ble`,
-  `requiresWifi: false`, `maxBoards: 3` because the NimBLE host keeps three connections and one is the
-  dashboard phone, `pairing: 'discovery'`; requirements: boards within Bluetooth range, at most three
+  `requiresWifi: false`, `maxBoards: 3` (decision: with three boards every board holds two peer
+  connections and the NimBLE host's third slot stays free for the dashboard phone; the link never
+  initiates beyond `members - 1` peers, and a duplicate connection that finds no free slot fails and
+  backs off; the brief's acceptance target is two boards, three are host-tested only),
+  `pairing: 'discovery'`; requirements: boards within Bluetooth range, at most three
   boards, no router; when to use: the request says Bluetooth, or the Wi-Fi radio must stay free).
   `workspace.js FIRMWARE_TRANSPORTS` adds `'ble': 'ble'` (pinned to the registry by the existing test).
 - **Planner.** The prompt's "no Bluetooth link between boards" goes; `{{TRANSPORTS}}` lists the three; a
@@ -285,7 +302,7 @@ unchanged; a stock image stays on ESP-NOW. The image prints `[sync] link ble ATE
   `support_test`, the unprobed-board message, the approved-manifest preference, the lock guard wait.
 - **Structure.** `wiring.test.js` pins `EspBleLink.cpp`: the service UUID `a7ec0400`, the NimBLE guard
   (`#if !defined(CONFIG_NIMBLE_ENABLED) #error`), callbacks that only `xQueueSend`, the task creation,
-  `ble_gattc_notify_custom`, `writeValue(` with `false`, no `BLEDevice::init`, no `setCallbacks(` on the
+  `ble_gatts_notify_custom`, `ble_gattc_write_no_rsp_flat`, no `BLEDevice::init`, no `setCallbacks(` on the
   server; library version 1.4.0.
 - **Compilation.** Both demos (`demo1 base+ai`, `demo2 ai`) and the three example applications.
 
@@ -302,6 +319,12 @@ harness gains `--link espnow|wifi|ble|any`, asserted from `sync status` `link.ki
 recorded in the report; the results table lists runs 8 and 9 as pending.
 
 ## 8. SDK documentation and examples
+
+"Reusable SDK" (decision, the brief does not say): reusable across the Atech demos, generated
+applications and new sketches built on the `shared/` tree, that is `AtechCore` (identity, app task,
+idle hook), `AtechWifiLan` (the station the ESP-NOW and Wi-Fi links read) and `AtechSync` together; not
+a core-free library for third-party firmware. The examples therefore start the core. Decoupling the
+idle hook and the station owner is listed as the next step, not built.
 
 - `shared/AtechSync/README.md`: what the library is, the layers (engine, session, discovery, links), the
   `SyncLink` contract and how to add a link, the three links with their requirements and limits, the
