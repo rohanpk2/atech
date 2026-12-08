@@ -43,10 +43,15 @@ class ProjectStore {
     }
   }
 
+  // Atomic: a crash mid-write leaves the previous project.json, never a torn one.
   persist(project) {
     project.updatedAt = new Date().toISOString();
-    fs.mkdirSync(path.join(this.dir, project.id), {recursive: true});
-    fs.writeFileSync(path.join(this.dir, project.id, 'project.json'), JSON.stringify(project, null, 2));
+    const dir = path.join(this.dir, project.id);
+    fs.mkdirSync(dir, {recursive: true});
+    const file = path.join(dir, 'project.json');
+    const temp = `${file}.${process.pid}.tmp`;
+    fs.writeFileSync(temp, JSON.stringify(project, null, 2));
+    fs.renameSync(temp, file);
   }
 
   lookup(id) {
@@ -128,11 +133,10 @@ class ProjectStore {
     return clone(project);
   }
 
-  // A revision carries the brief, one prompt per role (the role's own prompt when given, else the
+  // The revision record for a brief: one prompt per role (the role's own prompt when given, else the
   // brief), the board assigned to each role at that moment, and the contract (the project's unless
-  // overridden). Nothing is built until buildRevision().
-  addRevision(id, {prompt, roles = [], contract = null}) {
-    const project = this.lookup(id);
+  // overridden). Not yet part of the project.
+  draftRevision(project, {prompt, roles = [], contract = null}) {
     const text = String(prompt ?? '').trim();
     if (!text) throw new Error('A prompt is required');
     if (text.length > MAX_PROMPT) throw new Error(`The prompt must be at most ${MAX_PROMPT} characters`);
@@ -147,11 +151,51 @@ class ProjectStore {
       return {role: r.role, demo: r.demo, prompt: rolePrompt, deviceId: project.assignments[r.role] || ''};
     });
     const revisionContract = contract == null ? project.contract : this.validateContractFor(contract, project.roles);
-    const revision = {rev: project.revisions.length + 1, prompt: text, roles: revisionRoles, contract: revisionContract,
-                      builds: {}, createdAt: new Date().toISOString()};
+    return {rev: project.revisions.length + 1, prompt: text, roles: revisionRoles, contract: revisionContract,
+            builds: {}, createdAt: new Date().toISOString()};
+  }
+
+  // Appends a revision without building it (buildRevision() builds it later).
+  addRevision(id, options) {
+    const project = this.lookup(id);
+    const revision = this.draftRevision(project, options);
     project.revisions.push(revision);
     this.persist(project);
     return clone(revision);
+  }
+
+  // One job per role, created before the revision is appended, so the project never records a
+  // revision without its builds: a failure while creating the jobs leaves the project untouched.
+  // Returns the revision (with builds), the builds map and a promise that settles when every job ran.
+  createRevision(id, {prompt, roles = [], contract = null, build = true}) {
+    const project = this.lookup(id);
+    const revision = this.draftRevision(project, {prompt, roles, contract});
+    const runs = [];
+    if (build) {
+      if (!this.jobs) throw new Error('This project store has no job store to build with');
+      const jobIds = this.createJobs(project, revision);
+      for (const [role, jobId] of Object.entries(jobIds)) {
+        revision.builds[role] = jobId;
+        runs.push(this.jobs.run(jobId).catch(() => null));
+      }
+    }
+    project.revisions.push(revision);
+    this.persist(project);
+    return {revision: clone(revision), builds: {...revision.builds}, done: Promise.all(runs)};
+  }
+
+  // Creates the jobs of a revision (none runs yet); throws before any job runs when one cannot be created.
+  createJobs(project, revision) {
+    const roles = project.roles.map(r => ({role: r.role, demo: r.demo}));
+    const jobIds = {};
+    for (const role of revision.roles) {
+      const job = this.jobs.create({
+        demo: role.demo, prompt: role.prompt, deviceId: role.deviceId, ownerId: project.ownerId,
+        project: {id: project.id, name: project.name, rev: revision.rev, role: role.role, roles, contract: revision.contract},
+      });
+      jobIds[role.role] = job.id;
+    }
+    return jobIds;
   }
 
   findRevision(project, rev) {
@@ -166,15 +210,11 @@ class ProjectStore {
     if (!this.jobs) throw new Error('This project store has no job store to build with');
     const project = this.lookup(id);
     const revision = this.findRevision(project, rev);
-    const roles = project.roles.map(r => ({role: r.role, demo: r.demo}));
+    const jobIds = this.createJobs(project, revision);
     const runs = [];
-    for (const role of revision.roles) {
-      const job = this.jobs.create({
-        demo: role.demo, prompt: role.prompt, deviceId: role.deviceId, ownerId: project.ownerId,
-        project: {id: project.id, name: project.name, rev: revision.rev, role: role.role, roles, contract: revision.contract},
-      });
-      revision.builds[role.role] = job.id;
-      runs.push(this.jobs.run(job.id).catch(() => null));
+    for (const [role, jobId] of Object.entries(jobIds)) {
+      revision.builds[role] = jobId;
+      runs.push(this.jobs.run(jobId).catch(() => null));
     }
     this.persist(project);
     return {rev: revision.rev, builds: {...revision.builds}, done: Promise.all(runs)};

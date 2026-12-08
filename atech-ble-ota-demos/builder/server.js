@@ -415,9 +415,8 @@ function createServer({config, jobs, devices = null, deployments = null, cloud =
     const body = await readJson(req);
     if (!projectFor(req, res, id)) return;
     try {
-      const revision = projects.addRevision(id, {prompt: body.prompt, roles: body.roles, contract: body.contract ?? null});
-      const {rev, builds} = projects.buildRevision(id, revision.rev);
-      sendJson(res, 202, {rev, builds});
+      const {revision, builds} = projects.createRevision(id, {prompt: body.prompt, roles: body.roles, contract: body.contract ?? null});
+      sendJson(res, 202, {rev: revision.rev, builds});
     } catch (error) { sendJson(res, 400, {error: error.message}); }
   });
 

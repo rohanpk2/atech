@@ -150,3 +150,30 @@ test('a malformed contract is refused instead of being accepted as empty', () =>
   const project = projects.create({name: 'x', roles: ROLES, contract: CONTRACT});
   assert.throws(() => projects.addRevision(project.id, {prompt: 'p', contract: [1, 2]}), /shape/);
 });
+
+test('createRevision persists the revision together with its builds, or nothing at all', async () => {
+  const config = tempConfig();
+  const created = [];
+  let calls = 0;
+  const jobs = {
+    create(job) { calls += 1; if (calls === 2) throw new Error('boom: no second job'); created.push(job); return {id: `job${calls}`}; },
+    run: async () => ({}), get: () => null,
+  };
+  const projects = new ProjectStore({config, jobs});
+  const project = projects.create({name: 'Doorbell', roles: ROLES, contract: CONTRACT});
+  await assert.rejects(Promise.resolve().then(() => projects.createRevision(project.id, {prompt: 'first try'})), /boom/);
+  assert.deepEqual(projects.get(project.id).revisions, [], 'a revision whose jobs could not all be created is not kept');
+  const onDisk = JSON.parse(fs.readFileSync(path.join(config.buildsDir, 'projects', project.id, 'project.json'), 'utf8'));
+  assert.deepEqual(onDisk.revisions, [], 'nothing partial reaches the disk');
+  const {revision, builds, done} = projects.createRevision(project.id, {prompt: 'second try'});
+  await done;
+  assert.equal(revision.rev, 1);
+  assert.deepEqual(builds, {left: 'job3', right: 'job4'});
+  assert.deepEqual(revision.builds, builds, 'the returned revision already carries its builds');
+  const persisted = JSON.parse(fs.readFileSync(path.join(config.buildsDir, 'projects', project.id, 'project.json'), 'utf8'));
+  assert.deepEqual(persisted.revisions[0].builds, builds, 'one write carries the revision and its builds');
+  assert.ok(!fs.readdirSync(path.join(config.buildsDir, 'projects', project.id)).some(name => name.endsWith('.tmp')), 'the temporary file is renamed away');
+  assert.equal(created.length, 3);
+  assert.equal(created[1].project.role, 'left');
+  assert.equal(created[2].project.role, 'right');
+});
