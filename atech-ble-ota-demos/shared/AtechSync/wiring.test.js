@@ -27,7 +27,7 @@ const lanHeader = readRoot('shared', 'AtechWifiLan', 'src', 'AtechWifiLan.h');
 const lan = readRoot('shared', 'AtechWifiLan', 'src', 'AtechWifiLan.cpp');
 
 assert.equal(library.name, 'AtechSync');
-assert.equal(library.version, '1.3.0');
+assert.equal(library.version, '1.4.0');
 
 // GATT status service shared with web-shared/atech-sync.js.
 for (const suffix of ['0300', '0301', '0302']) {
@@ -176,10 +176,84 @@ assert.match(onPeerBody[0], /link->removePeer\(peer\.mac\)/, 'a removed peer lea
 assert.match(onPeerBody[0], /link->addPeer\(peer\.mac\)/, 'a new peer becomes reachable on the link');
 assert.doesNotMatch(session, /addPeer\(/, 'the session never adds link peers (sending an UNPAIR would re-add the peer being removed)');
 
+// ---- the Bluetooth LE link (V5) ----
+// EspBleLink binds the portable BleLink to the NimBLE host the demos already run: the demo's server
+// carries the sync service, the medium composes the advertisement and the scan response itself, the
+// central side is asynchronous NimBLE (no Arduino client, nothing blocks), host-task callbacks only
+// enqueue, and the wrapper selects it from the image's transport constant.
+const bleLink = read('src/EspBleLink.cpp');
+const bleLinkHeader = read('src/EspBleLink.h');
+for (const needle of ['a7ec0400-2e47-4dd2-82a4-9c2cf6eaa001', 'a7ec0401-2e47-4dd2-82a4-9c2cf6eaa001', 'a7ec0402-2e47-4dd2-82a4-9c2cf6eaa001',
+                      'ble_gatts_notify_custom(', 'ble_gattc_write_no_rsp_flat(', 'ble_gap_connect(', 'ble_gap_disc(', 'ble_gap_disc_cancel(',
+                      'ble_gattc_disc_svc_by_uuid(', 'ble_gattc_disc_all_chrs(', 'ble_gattc_disc_all_dscs(', 'ble_gattc_write_flat(', 'ble_gattc_exchange_mtu(',
+                      'ble_gap_conn_find(', 'ble_gap_terminate(', 'xQueueSend(', 'addData(', 'setAdvertisementData(', 'setScanResponseData(',   // the manufacturer field is added binary-safe (the address may hold a zero byte)
+                      'BLEDevice::setMTU(247)', 'BLE_HS_ENOMEM', 'BLE_HS_ENOTCONN']) {
+  assert.ok(bleLink.includes(needle), `EspBleLink.cpp must contain ${needle}`);
+}
+for (const forbidden of ['BLEDevice::init(', '_server->setCallbacks(', 'server->setCallbacks(', 'createClient(', 'setCustomGapHandler(', 'vTaskDelay', 'taskWait', 'xTaskCreate', 'delay(']) {
+  assert.ok(!bleLink.includes(forbidden), `EspBleLink.cpp must not use ${forbidden}`);
+}
+assert.match(bleLinkHeader, /class EspBleLink : public atech::syncproto::BleLink/, 'EspBleLink is the portable link over the NimBLE medium');
+assert.match(bleLinkHeader, /EspBleLink\(BLEServer \*server, bool \(\*otaBusy\)\(\), const char \*advertisedService\)/);
+assert.match(bleLinkHeader, /#if !defined\(CONFIG_NIMBLE_ENABLED\)\s*\n#error/, 'the link refuses a non-NimBLE host with a clear message');
+// Host-task callbacks (GAP, GATT procedures, characteristic callbacks) only enqueue.
+for (const fn of bleLink.match(/(?:static int|void) \w+::(?:on\w+|gap\w+|\w+Cb)\([^)]*\)\s*(?:override\s*)?\{[\s\S]*?\n\}/g) || []) {
+  assert.doesNotMatch(fn, /mbedtls|engine\.|Serial\.|_link->|onFrame\(/, `a host-task callback does no crypto, engine work or printing: ${fn.slice(0, 60)}`);
+}
+assert.ok((bleLink.match(/\bpost\(/g) || []).length >= 8 && (bleLink.match(/xQueueSend\(/g) || []).length >= 1,
+          'advert, connect, chunk, disconnect and the discovery steps are queued through one post()');
+// Review fixes (V5): a central that ends before its setup completes frees the connect slot (otherwise the
+// board never initiates or scans again); a setup that gets no event ends on a deadline; the medium owns
+// re-advertising while the link runs (a peer connection held by this board must not make it invisible to
+// the dashboard phone); control events (setup steps, subscribe, disconnect) have their own queue so a burst
+// of chunks or adverts cannot drop them; adverts are rate-limited per address at the callback.
+for (const needle of ['CONNECT_SETUP_DEADLINE_MS', 'CONTROL_QUEUE_DEPTH', 'ADVERT_MIN_GAP_MS', 'isAdvertising()', 'BLEDevice::startAdvertising()']) {
+  assert.ok(bleLink.includes(needle), `EspBleLink.cpp must contain ${needle}`);
+}
+const disconnectedBranch = bleLink.match(/if \(item\.ev\.kind == BleEvent::Disconnected\) \{[\s\S]*?\n      \}/);
+assert.ok(disconnectedBranch && /stage != Ready[\s\S]*failCentral\(/.test(disconnectedBranch[0]), 'a central that disconnects before it is Ready is reported as a failed connect, not a lost peer');
+const tick = bleLink.match(/bool EspBleMedium::tick\([\s\S]*?\n\}/);
+assert.ok(tick && /startAdvertising\(\)/.test(tick[0]) && /CONNECT_SETUP_DEADLINE_MS/.test(tick[0]) && /checkLiveness\(/.test(tick[0]), 'the once-a-second tick restores advertising, ends a stuck setup and notices dead connections');
+assert.ok(/if \(now - _lastLivenessMs >= LIVENESS_MS\) \{\s*\n\s*_lastLivenessMs = now;\s*\n\s*if \(tick\(now, out\)\) return true;/.test(bleLink), 'poll() runs the tick once a second');
+assert.match(types, /MARKS_EVENT_DELAY_MS\s*=\s*10000\b/, 'marks are staged ten seconds after an event: a chattering application must not wear the NVS partition out');
+assert.match(read('src/SyncLink.h'), /BleLink|Bluetooth/, 'SyncLink.h names the third link');
+assert.ok(wrapper.includes('new EspBleLink('), 'the wrapper can construct the Bluetooth link');
+assert.ok(/strcmp\(config\.transport, "ble"\) == 0/.test(wrapper), 'the image transport constant selects the Bluetooth link');
+assert.ok(wrapper.includes('"atech-ble-tag"') || wrapper.includes('BleLink::projectTag('), 'the wrapper derives the project tag from the group key');
+assert.ok(wrapper.includes('the Bluetooth link needs the demo'), 'a Bluetooth image without a server is refused with a message');
+assert.ok(header.includes('const char *bleAdvertisedService;'), 'the config carries the main\'s advertised service for the Bluetooth advertisement');
+for (const [name, main] of Object.entries(mains)) {
+  assert.ok(main.includes('getConnectedCount()'), `${name} main.cpp counts connections instead of flipping a flag per connect`);
+  assert.ok(main.includes('BLEDevice::setMTU(247)'), `${name} main.cpp prefers the 247-byte MTU`);
+  assert.ok(main.includes('syncConfig.bleAdvertisedService ='), `${name} main.cpp hands its advertised service to the sync module`);
+}
+
+// ---- the SDK: README and the three example applications (V5) ----
+const readme = read('README.md');
+for (const needle of ['SyncLink', 'EspNowLink', 'WifiLink', 'EspBleLink', 'ESP-NOW', 'Wi-Fi LAN', 'Bluetooth LE', 'examples/EspNowPair', 'examples/WifiLanPair', 'examples/BlePair', 'HARDWARE_ACCEPTANCE.md']) {
+  assert.ok(readme.includes(needle), `shared/AtechSync/README.md must mention ${needle}`);
+}
+for (const [name, transport, extra] of [['EspNowPair', 'espnow', 'EspNowLink'], ['WifiLanPair', 'wifi', 'AtechWifiLan'], ['BlePair', 'ble', 'syncConfig.server = server']]) {
+  const main = read(`examples/${name}/src/main.cpp`);
+  const app = read(`examples/${name}/src/app.cpp`);
+  const ini = read(`examples/${name}/platformio.ini`);
+  assert.ok(main.includes('#include <AtechSync.h>'), `${name} includes AtechSync`);
+  assert.ok(main.includes(`syncConfig.transport = "${transport}";`), `${name} selects the ${transport} link`);
+  assert.ok(main.includes(extra), `${name} mentions ${extra}`);
+  assert.ok(main.includes('"op=toggle&key=example.power"'), `${name} toggles the shared value from BOOT`);
+  assert.ok(app.includes('atech::sync::onChange(') && app.includes('"example.power"') && app.includes('atech::sync::wait('), `${name} app.cpp drives the LED through the application API`);
+  assert.doesNotMatch(app, /#include\s+["<](?!AtechApp\.h)/, `${name} app.cpp includes only AtechApp.h, like a generated application`);
+  assert.doesNotMatch(main + app, /ATECH_PROJECT_KEY|groupKey/, `${name} carries no project key`);
+  assert.ok(ini.includes('lib_extra_dirs = ../../..') && ini.includes('esp32-s3-devkitc-1'), `${name} builds against the shared tree on the S3 board`);
+}
+
 // ---- project membership and discovery (2026-12-08) ----
 // A role image carries its project as build constants; the wrapper turns them into a ProjectMembership,
 // runs discovery under the engine lock, forgets the peers of a previous project at boot, and reports
 // the project in its status. The group key never reaches a JSON line or a Serial line.
+// V5 Phase 0: replay marks survive the board's reboot (NVS key "ivmarks", staged under the lock, written outside it).
+assert.ok(read('src/SyncPersistence.h').includes('MARKS_KEY = "ivmarks"'), 'the persistence blob of replay marks is keyed ivmarks');
+assert.ok(wrapper.includes('persistence.stageMarks(session, now)') && wrapper.includes('persistence.loadMarks('), 'the wrapper stages and loads the replay marks');
 for (const needle of ['ProjectDiscovery discovery', 'ProjectMembership membership', 'discovery.tick(', 'session.setDiscovery(',
                       'discovery.begin(', 'const bool forget = membership.valid ? !same : stored;', 'parseRoster(', 'projectRoster', '\\"lastEvent\\":', '\\"lastEvents\\":', '\\"eventsRx\\":', '\\"heap\\":', '\\"minHeap\\":', '\\"link\\":', '\\"rosterRejected\\":', 'persistence.loadProject(', 'persistence.saveProject(', 'ProjectDiscovery::forgetProject(',
                       '\\"project\\":', '\\"role\\":', '\\"incompatible\\":']) {

@@ -5,8 +5,11 @@
 // through the subnet broadcast with its address in the envelope, and so is the discovery address
 // FF:FF:FF:FF:FF:FF. The envelope is not authenticated, so an endpoint is learned or changed only
 // when the sync layer reports that it authenticated a frame from that address (noteAuthenticated):
-// a forged envelope can never redirect a member's traffic. Nothing here touches Wi-Fi mode or
-// credentials; the socket's owner decides when the network is up.
+// a forged envelope can never redirect a member's traffic, and an authentic frame relayed from another
+// address only makes that address a challenger: the confirmed endpoint moves to it when the old
+// address has been silent for ENDPOINT_SILENCE_MS, and until then every unicast is served at both, so
+// a member whose lease changed loses nothing and a relay attacker who cannot silence the member never
+// wins. Nothing here touches Wi-Fi mode or credentials; the socket's owner decides when the network is up.
 #pragma once
 
 #include "DatagramSocket.h"
@@ -21,6 +24,7 @@ public:
   static constexpr uint16_t DEFAULT_PORT = 47365;
   static constexpr size_t ENVELOPE = 16;             // magic(2) version(1) flags(1) src(6) dst(6)
   static constexpr uint32_t ENDPOINT_FRESH_MS = 60000;
+  static constexpr uint32_t ENDPOINT_SILENCE_MS = 6000;   // the confirmed address must be silent this long before a challenger takes over
   static constexpr size_t MAX_RX_PER_SERVICE = 8;
   static constexpr size_t ENDPOINTS = MAX_PEERS + 2;
 
@@ -33,6 +37,8 @@ public:
     uint32_t endpointChanges;
     uint32_t sendFailures;
     uint32_t dropped;        // frames from more addresses than the endpoint table holds
+    uint32_t challengers;    // authenticated frames from an address other than the confirmed endpoint
+    uint32_t dualSends;      // unicasts served at the confirmed endpoint and its challenger
   };
 
   UdpLink(DatagramSocket &socket, const uint8_t mac[6], uint16_t port = DEFAULT_PORT);
@@ -69,6 +75,11 @@ private:
     bool hasCandidate;       // the source of the last datagram from this address, pending authentication
     uint32_t candidateIp;
     uint16_t candidatePort;
+    bool hasChallenger;      // an authenticated source other than the confirmed endpoint, served alongside it
+    uint32_t challengerIp;
+    uint16_t challengerPort;
+    uint32_t challengerSinceMs;
+    uint32_t lastConfirmedRxMs;   // last authenticated frame from the confirmed endpoint itself
   };
   Endpoint *find(const uint8_t mac[6]);
   const Endpoint *find(const uint8_t mac[6]) const;

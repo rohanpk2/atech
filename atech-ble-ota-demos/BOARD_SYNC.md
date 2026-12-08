@@ -61,6 +61,9 @@ it has to confirm.
 | `shared/AtechSync/src/ProjectDiscovery.h/.cpp`, `SyncHmac.h/.cpp` | project membership (the `app_build.h` constants of a role image), DISCOVER broadcasts sealed under the group key, the derived per-pair key (HMAC-SHA256), incompatible-revision handling |
 | `shared/AtechSync/src/SyncAppBridge.h/.cpp` | the `atech::sync::onChange/onEvent` registry, alive before `begin()` |
 | `shared/AtechSync/src/EspNowLink.h/.cpp` | the ESP-NOW adapter: driver init with retry, enqueue-only callbacks, peer entries, channel policy, radio hold |
+| `shared/AtechSync/src/DatagramSocket.h`, `UdpLink.h/.cpp`, `WifiLink.h/.cpp` | the Wi-Fi LAN link: the portable UDP core (envelope, endpoints learned from authenticated frames, challengers) and its WiFiUDP socket |
+| `shared/AtechSync/src/BleMedium.h`, `BleLink.h/.cpp`, `EspBleLink.h/.cpp` | the Bluetooth LE link: the portable core (chunking, IDENT, roles, bounded rings, reconnection) and its NimBLE medium |
+| `shared/AtechSync/README.md`, `examples/` | the SDK overview and one example application per link |
 | `shared/AtechSync/src/GcmSealer.h/.cpp`, `PreferencesStorage.h/.cpp` | AES-128-GCM sealing (mbedtls) and NVS storage, the ESP32 implementations |
 | `shared/AtechSync/src/AtechSync.h/.cpp` | ESP32 composition: the engine lock, the notification queue to the app task, status JSON, GATT, serial, `command()`; selects the built-in link, sealer and storage unless the config injects others |
 | `shared/AtechSync/src/AtechSyncApp.h` | the application API (included by `AtechApp.h`) |
@@ -87,7 +90,12 @@ reached by unicast; a peer without one, one silent for a minute, and the discove
 drop datagrams not addressed to them. The envelope is not authenticated, so an endpoint is learned or
 changed only when the session reports an authenticated frame from that address
 (`SyncLink::noteAuthenticated`, called after unseal and the replay guard): a forged envelope can never
-redirect a member's traffic. When the socket (re)opens or the board's own address changes, every
+redirect a member's traffic, and an authentic frame relayed from another address (an attacker
+re-sending a member's own datagram) only makes that address a *challenger*: unicasts are served at the
+confirmed endpoint and at the challenger, and the challenger takes over only once the confirmed address
+has been silent for six seconds (`challengers`, `dualSends` in the diagnostics), so a member whose
+lease changed loses no frame and a relay that cannot silence the member never wins. When the socket
+(re)opens or the board's own address changes, every
 confirmed endpoint is forgotten and the hellos go to the broadcast until each peer is authenticated
 again, so a router reboot that gives every board a new lease heals within a hello interval. An
 oversized datagram is consumed, counted under `badEnvelope` and never stalls the drain. `WifiLink`
@@ -102,6 +110,45 @@ are in the status as `link` (`{"kind":"wifi","ip":"…","port":47365,"endpoints"
 "sendFailures":n}`; ESP-NOW reports `{"kind":"espnow","channel":n,"channelMismatch":b,
 "stationJoined":b,"sendFailures":n,"rxOverflows":n}`). Host-tested on a fake datagram network
 (`udp_link_test.cpp`, `conformance_udp_test.cpp`); nothing has run on hardware.
+
+### 2b. The Bluetooth LE link (V5)
+
+A role image whose project uses the `ble` transport runs `EspBleLink`: the portable `BleLink` over a
+medium on the NimBLE host both demos already run for the dashboard. Peers are still the station MACs.
+The medium adds a sync-link GATT service (`a7ec0400`: `a7ec0401` write without response in, `a7ec0402`
+notify out) to the demo's own `BLEServer`, composes the advertisement itself (flags, demo1's OTA
+service, and the manufacturer data `FF FF` + the board's address: 31 bytes) with the name in the scan
+response, and prefers a 247-byte MTU. Both boards advertise and scan at a 15 percent duty while a
+member is missing; the board whose address is the lower connects as the central (`ble_gap_connect`
+straight on the host API: no Arduino client, nothing blocks, every discovery step completes through a
+callback that only queues an event). Each connection first sends an IDENT chunk (its address and a
+four-byte project tag derived from the group key); the claim is confirmed when the session
+authenticates a frame over the connection. Frames travel as chunks of the negotiated MTU with a
+two-byte header (a sequence, first/last/control flags and the index) and are reassembled per
+connection; a lost, stray or stalled chunk drops that frame and the engine retries. Connections that
+never identify (5 s) or never authenticate (15 s) are dropped and backed off; one whose IDENT names
+another project is dropped at once (`strangers`); a wanted peer reconnects with a 1 to 30 s backoff;
+two connections to one peer resolve to the one where the lower address is the central. The dashboard
+phone never touches the sync service, so the link never sees its connection. While the link runs the
+medium owns advertising: once a second it restarts it whenever the host allows (not during an OTA
+transfer, not with three connections up), so neither a held peer connection nor a phone that came and
+went leaves the board invisible to the dashboard; the mains' own restart on the last disconnect still
+works. The host's three connections hold two peers and the phone. A connect attempt that ends before
+its setup completes (the peer walked away, a dropped event) is reported as a failed connect and backed
+off, and one with no outcome at all ends after 13 s, so the central side never wedges; setup steps,
+subscribe and disconnect events travel on their own queue ahead of chunks and adverts, and adverts are
+rate-limited per address at the callback. While an OTA transfer runs the link neither scans nor
+initiates and the engine is paused; connections stay up. Two knowledge claims hold until run 8 proves
+them: NimBLE raises `onSubscribe` with value 0 when a subscribed connection terminates (the once-a-second
+liveness check covers the gap if not), and `ble_gatts_notify_custom` consumes its mbuf on every path.
+A developer's explorer (nRF Connect) that subscribes to `a7ec0402` becomes link-visible and is dropped
+after five seconds without an IDENT; the dashboards never touch the service. The initiator scans at
+full duty for the few seconds of a connect attempt, the heaviest Wi-Fi coexistence cost of the link; it
+is on run 9's tuning list with the connection interval. Link facts: `{"kind":"ble","connections":n,
+"central":n,"peripheral":n,"scanning":b,"mtu":n,"reconnects":n,"connectFailures":n,"chunksTx":n,
+"chunksRx":n,"badChunk":n,"incomplete":n,"busy":n,"strangers":n,"evicted":n}`. Host-tested over a
+fake Bluetooth world (`ble_link_test.cpp`, `conformance_ble_test.cpp` at MTU 247 and 23); the NimBLE
+medium is compiled and pinned by the wiring test; nothing has run between two physical boards.
 
 ## 3. Wire format
 
@@ -453,7 +500,7 @@ is never part of any status.
 ### Tests
 
 ```sh
-node shared/AtechSync/sync.test.js        # host-compiled engine, support, transport, UDP link and conformance tests (clang++)
+node shared/AtechSync/sync.test.js        # host-compiled engine, support, transport, UDP link, Bluetooth link and conformance tests (clang++)
 node shared/AtechSync/wiring.test.js      # structure: wrapper, adapters, hooks, both demos
 node shared/AtechSync/startup.test.js     # structure: deferred app start, callback registry before begin()
 python3 -I shared/tools/two_board_harness_test.py   # the hardware harness against scripted boards

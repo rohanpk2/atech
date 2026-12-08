@@ -690,6 +690,66 @@ static void a_frame_from_an_evicted_boot_salt_never_silences_the_live_peer() {
   CHECK(e && std::strcmp(e->value, "true") == 0);
 }
 
+// V5 Phase 0: the receiving board's own reboot used to empty its replay tracker, so a recorded frame
+// could be accepted once after it booted. The session exports its marks, persistence keeps them, and a
+// rebooted receiver imports them before the link speaks.
+static void a_receiver_that_rebooted_still_rejects_a_recorded_event() {
+  LinkBus bus;
+  Stack a(bus, MAC_A, 11), b(bus, MAC_B, 22);
+  run({&a, &b}, 50);
+  pairStacks(a, b);
+  const size_t postedBefore = bus.posted.size();
+  CHECK(a.engine.emit("doorbell.ring", "once", g_now));
+  run({&a, &b}, 500);
+  std::vector<uint8_t> eventFrame;
+  for (size_t i = postedBefore; i < bus.posted.size(); ++i) {
+    if (bus.posted[i].size() > 3 && bus.posted[i][3] == static_cast<uint8_t>(Type::Event)) { eventFrame = bus.posted[i]; break; }
+  }
+  CHECK(!eventFrame.empty());
+  CHECK_EQ(b.listener.events.size(), 1u);
+  uint8_t blob[MARKS_BLOB];
+  const size_t n = b.session.exportMarks(blob, sizeof blob);
+  CHECK(n > 0);
+  // B reboots: a fresh stack with B's address restores its stored peer and its marks.
+  const SyncPeer *stored = b.engine.peerFor(MAC_A);
+  CHECK(stored != nullptr);
+  b.link.end();
+  Stack b2(bus, MAC_B, 33);
+  b2.engine.addStoredPeer(MAC_A, stored->key, stored->channel, true);
+  b2.link.addPeer(MAC_A);
+  CHECK(b2.session.importMarks(blob, n));
+  run({&a, &b2}, 50);
+  b2.link.deliver(MAC_A, eventFrame);   // an attacker replays the recorded event right after the reboot
+  run({&a, &b2}, 100);
+  CHECK_EQ(b2.session.counters().replays, 1u);
+  CHECK_EQ(b2.listener.events.size(), 0u);
+  run({&a, &b2}, 4000);                 // the live sender is heard as before
+  CHECK(connectedTo(b2, MAC_A));
+  CHECK(a.engine.emit("doorbell.ring", "twice", g_now));
+  run({&a, &b2}, 1000);
+  CHECK_EQ(b2.listener.events.size(), 1u);
+  CHECK_EQ(b2.session.counters().replays, 1u);
+}
+
+static void marks_are_due_two_seconds_after_an_event_and_every_thirty_seconds_otherwise() {
+  LinkBus bus;
+  Stack a(bus, MAC_A, 11), b(bus, MAC_B, 22);
+  run({&a, &b}, 50);
+  pairStacks(a, b);
+  b.session.marksStaged(g_now);                            // the boot stage
+  CHECK(!b.session.marksDue(g_now));
+  CHECK(a.engine.set("k", ValueType::Int, "1", g_now));
+  run({&a, &b}, 500);                                      // state frames advanced the marks
+  CHECK(!b.session.marksDue(g_now));                       // no event and under thirty seconds: not yet
+  CHECK(b.session.marksDue(g_now + MARKS_INTERVAL_MS));   // thirty seconds after the last stage
+  CHECK(a.engine.emit("ping", "", g_now));
+  run({&a, &b}, 100);
+  CHECK(!b.session.marksDue(g_now));                       // an event: due two seconds after it arrived
+  CHECK(b.session.marksDue(g_now + MARKS_EVENT_DELAY_MS));
+  b.session.marksStaged(g_now + MARKS_EVENT_DELAY_MS);
+  CHECK(!b.session.marksDue(g_now + MARKS_EVENT_DELAY_MS + 100));
+}
+
 int main() {
   RUN(loopback_link_satisfies_the_link_contract);
   RUN(fake_sealer_satisfies_the_sealer_contract);
@@ -711,5 +771,7 @@ int main() {
   RUN(a_member_claiming_another_members_role_is_rejected);
   RUN(a_complete_roster_refuses_an_unlisted_address);
   RUN(a_frame_from_an_evicted_boot_salt_never_silences_the_live_peer);
+  RUN(a_receiver_that_rebooted_still_rejects_a_recorded_event);
+  RUN(marks_are_due_two_seconds_after_an_event_and_every_thirty_seconds_otherwise);
   return report("transport_test");
 }

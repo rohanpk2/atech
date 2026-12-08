@@ -599,6 +599,8 @@
         const facts = [`${board.link.kind} link`];
         if (board.link.ip) facts.push(`address ${board.link.ip}`);
         if (board.link.channel) facts.push(`channel ${board.link.channel}`);
+        if (board.link.connections) facts.push(`${board.link.connections} connection${board.link.connections === 1 ? '' : 's'}`);
+        if (board.link.mtu) facts.push(`MTU ${board.link.mtu}`);
         linkLines.push(`${step.role} (${step.deviceId}): ${facts.join(', ')}`);
       }
       for (const warning of Array.isArray(group.warnings) ? group.warnings : []) linkLines.push(`Note: ${warning}`);

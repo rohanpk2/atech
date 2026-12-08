@@ -2,9 +2,10 @@
 // frames (see SyncFrame.h) between 6-byte link addresses; it knows nothing about keys, peers or the
 // protocol. The sync layer drives it from one task: begin() once, service() every loop pass (the
 // link drains whatever its driver callbacks queued into the sink there, never from a driver task),
-// send() whenever the engine has a frame. The ESP-NOW adapter (EspNowLink) is the first
-// implementation; a Wi-Fi or relay link would implement the same six verbs and nothing else in the
-// sync layer would change. Portable C++: the host tests run a loopback link through the same
+// send() whenever the engine has a frame. Three adapters implement it: EspNowLink (ESP-NOW), UdpLink
+// with WifiLink (UDP on the joined network) and BleLink with EspBleLink (Bluetooth LE on the NimBLE
+// host, frames carried as chunks); a further link implements the same verbs and nothing else in the
+// sync layer changes. Portable C++: the host tests run a loopback link through the same
 // contract (test/host/transport_test.cpp).
 #pragma once
 

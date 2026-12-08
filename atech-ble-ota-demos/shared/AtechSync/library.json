@@ -1,11 +1,14 @@
 {
   "name": "AtechSync",
-  "version": "1.3.0",
-  "description": "Board-to-board state and event synchronization for the Atech ESP32-S3 demos: portable engine (versioned key-value store, acknowledgments, retries, pairing, reconciliation), a transport-neutral SyncLink lifecycle with the ESP-NOW adapter, AES-GCM sealing, NVS persistence, logical peer ids, a BLE status service and a serial console",
+  "version": "1.4.0",
+  "description": "Board-to-board state and event synchronization for the Atech ESP32-S3 demos: portable engine (versioned key-value store, acknowledgments, retries, pairing, reconciliation), a transport-neutral SyncLink lifecycle with ESP-NOW, Wi-Fi LAN (UDP) and Bluetooth LE (NimBLE) adapters, AES-GCM sealing, NVS persistence, logical peer ids, a BLE status service and a serial console",
   "frameworks": "arduino",
   "platforms": "espressif32",
   "build": {
     "includeDir": "src",
-    "srcFilter": ["+<*.cpp>", "-<../test/>"]
+    "srcFilter": [
+      "+<*.cpp>",
+      "-<../test/>"
+    ]
   }
 }

@@ -51,6 +51,8 @@ struct UdpFixture {
   // B's lease changed: its datagrams come from a new address, which A must relearn.
   void changeAddressOfB() { net.setIp(sb.socket, IP_B2); }
   void failSends(bool fail) { sa.socket->refuseSends = fail; }
+  uint32_t strangersRefused() const { return 0; }    // datagrams carry no project claim; the session refuses
+  uint32_t duplicatesAbsorbed() const { return 0; }  // datagrams travel whole; the session's guard drops the copies
 };
 
 int main() {

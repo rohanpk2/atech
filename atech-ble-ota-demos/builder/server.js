@@ -423,7 +423,7 @@ function createServer({config, jobs, devices = null, deployments = null, cloud =
     try { transport = checkTransportPreference(body.transport); } catch (error) { sendJson(res, 400, {error: error.message}); return; }
     // An approved manifest (the one the user previewed) is built as it is: validated, never re-planned.
     if (body.manifest && typeof body.manifest === 'object') {
-      const check = validateManifest(body.manifest, {config});
+      const check = validateManifest(body.manifest, {config, transport});   // the caller's transport choice binds an approved manifest too
       if (!check.ok) {
         sendJson(res, 400, {error: `The plan cannot be built: ${check.errors.map(e => e.message).join('; ')}`, errors: check.errors, manifest: body.manifest});
         return;

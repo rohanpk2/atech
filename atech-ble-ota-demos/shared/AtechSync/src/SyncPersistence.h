@@ -8,6 +8,7 @@
 #pragma once
 
 #include "SyncEngine.h"
+#include "SyncSession.h"
 #include "SyncStorage.h"
 
 namespace atech {
@@ -23,6 +24,7 @@ public:
   static constexpr const char *PEERS_KEY = "peers";
   static constexpr const char *STATE_KEY = "state";
   static constexpr const char *PROJECT_KEY = "project";   // id[6] rev:u16 contractHash:u32, the image's project last seen
+  static constexpr const char *MARKS_KEY = "ivmarks";     // the session's replay marks (SyncSession::exportMarks)
 
   explicit SyncPersistence(SyncEngine &engine);
 
@@ -38,7 +40,12 @@ public:
   // Outside the lock: writes (or removes, for an empty table) every staged blob. True when anything
   // was written.
   bool flush(SyncStorage &storage);
-  bool pending() const { return _flushPeers || _flushState; }
+  bool pending() const { return _flushPeers || _flushState || _flushMarks; }
+
+  // The session's replay marks: restored at boot (a malformed blob is ignored), staged under the
+  // owner's lock when the session says they are due, written by flush() outside it.
+  void loadMarks(SyncStorage &storage, SyncSession &session);
+  void stageMarks(SyncSession &session, uint32_t nowMs);
 
   // The project record of the previous boot (so a board whose project or revision changed can forget
   // the old peers and state). False when absent or malformed.
@@ -51,10 +58,13 @@ private:
   uint32_t _storeDirtySinceMs;
   bool _flushPeers;
   bool _flushState;
+  bool _flushMarks;
   size_t _peersBlobLen;
   size_t _stateBlobLen;
+  size_t _marksBlobLen;
   uint8_t _peersBlob[PEERS_BLOB];
   uint8_t _stateBlob[STATE_BLOB];
+  uint8_t _marksBlob[MARKS_BLOB];
 };
 
 }  // namespace syncproto

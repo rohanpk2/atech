@@ -288,7 +288,7 @@ test('a project and its revisions carry the transport, which every role build re
   await classic.done;
   assert.equal(classic.project.transport, 'esp-now');
   assert.equal(projects.create({name: 'Manual', ownerId: 'alice', roles: [{role: 'left', demo: 1}, {role: 'right', demo: 1}]}).transport, 'esp-now', 'the default is ESP-NOW');
-  assert.throws(() => projects.create({name: 'Nope', ownerId: 'alice', roles: [{role: 'left', demo: 1}], transport: 'ble'}), /transport/i);
+  assert.throws(() => projects.create({name: 'Nope', ownerId: 'alice', roles: [{role: 'left', demo: 1}], transport: 'matter'}), /transport/i);
 });
 
 test('a project stored before transports existed loads as an ESP-NOW project', () => {

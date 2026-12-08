@@ -14,6 +14,7 @@
 // makes the pairing handshake fragile.
 #include "AtechSync.h"
 #include "AtechSyncApp.h"
+#include "EspBleLink.h"
 #include "EspNowLink.h"
 #include "GcmSealer.h"
 #include "PeerDirectory.h"
@@ -200,7 +201,8 @@ struct AtechSync::Impl : public SyncListener {
   ProjectDiscovery discovery;
   ProjectMembership membership = {};
   GcmSealer gcm;
-  SyncLink *ownedLink = nullptr;   // EspNowLink or WifiLink, chosen by the image's transport
+  SyncLink *ownedLink = nullptr;   // EspNowLink, WifiLink or EspBleLink, chosen by the image's transport
+  BleLink *bleLink = nullptr;      // the Bluetooth link, when that is the choice (it learns the project tag)
   PreferencesStorage *ownedStorage = nullptr;
   SyncLink *link = nullptr;
   FrameSealer *sealer = nullptr;
@@ -657,7 +659,7 @@ struct AtechSync::Impl : public SyncListener {
     json += ']';
     json += F(",\"heap\":"); json += String(ESP.getFreeHeap());
     json += F(",\"minHeap\":"); json += String(ESP.getMinFreeHeap());
-    char diag[256];
+    char diag[320];   // the link's own facts (the Wi-Fi link reports fourteen counters)
     if (!link || !link->diagnostics(diag, sizeof diag)) strcpy(diag, "{}");
     json += F(",\"link\":"); json += diag;
     json += F(",\"state\":{");
@@ -867,6 +869,7 @@ struct AtechSync::Impl : public SyncListener {
         engine.tick(now);
         discovery.tick(now, radio.channel);   // a role image looks for the other members of its project
         persistence.stage(now);
+        persistence.stageMarks(session, now);   // replay marks, ten seconds after an event or every thirty seconds
         refreshPeerCache();
       }
     }
@@ -953,8 +956,16 @@ bool AtechSync::begin(const AtechSyncConfig &config) {
   }
   impl.link = config.link;
   if (!impl.link) {
-    if (config.transport && strcmp(config.transport, "wifi") == 0) impl.ownedLink = new WifiLink(config.lan, config.otaBusy);
-    else impl.ownedLink = new EspNowLink(config.lan);
+    if (config.transport && strcmp(config.transport, "ble") == 0) {
+      if (!config.server) { impl.error = F("the Bluetooth link needs the demo's GATT server (AtechSyncConfig.server)"); return false; }
+      EspBleLink *ble = new EspBleLink(config.server, config.otaBusy, config.bleAdvertisedService);
+      impl.bleLink = ble;
+      impl.ownedLink = ble;
+    } else if (config.transport && strcmp(config.transport, "wifi") == 0) {
+      impl.ownedLink = new WifiLink(config.lan, config.otaBusy);
+    } else {
+      impl.ownedLink = new EspNowLink(config.lan);
+    }
     impl.link = impl.ownedLink;
   }
   Serial.printf("[sync] link %s%s%s\n", impl.link->name(), config.transportMarker ? " " : "", config.transportMarker ? config.transportMarker : "");
@@ -967,6 +978,9 @@ bool AtechSync::begin(const AtechSyncConfig &config) {
   esp_fill_random(&seed, sizeof(seed));
   impl.engine.begin(impl.mac, millis(), seed);
   impl.loadPersisted();
+  // The replay marks of the previous boot: a frame recorded before this reboot stays a replay after it.
+  impl.persistence.loadMarks(*impl.storage, impl.session);
+  impl.session.marksStaged(millis());
   ProjectMembership::parse(config.projectId ? config.projectId : "", config.projectRev, config.projectRole ? config.projectRole : "",
                            config.projectKey ? config.projectKey : "", config.contractHash ? config.contractHash : "",
                            config.projectMembers, impl.membership);
@@ -975,6 +989,11 @@ bool AtechSync::begin(const AtechSyncConfig &config) {
     impl.membership.valid = false;
   }
   if (impl.membership.valid && config.projectMarker) Serial.printf("[sync] image %s\n", config.projectMarker);
+  if (impl.membership.valid && impl.bleLink) {   // the Bluetooth link tells project members from strangers by a tag derived from the group key
+    uint8_t tag[4];
+    BleLink::projectTag(impl.membership.key, tag);
+    impl.bleLink->setProject(tag, impl.membership.members);
+  }
   impl.adoptProject(millis());
   for (size_t i = 0; i < MAX_PEERS; ++i) {   // stored peers are reachable as soon as the link is
     const SyncPeer *peer = impl.engine.peer(i);

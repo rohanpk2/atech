@@ -19,7 +19,7 @@ static const uint8_t MAC_A[6] = {0xA1, 0xB2, 0xC3, 0xD4, 0xE5, 0xF6};
 static const uint8_t MAC_B[6] = {0xA1, 0xB2, 0xC3, 0xD4, 0xE5, 0xF7};
 static const uint8_t MAC_C[6] = {0x00, 0x11, 0x22, 0x33, 0x44, 0x55};
 static const uint8_t KEY1[16] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};
-static const uint32_t IP_A = 0x0A000005u, IP_B = 0x0A000006u, IP_C = 0x0A000007u, IP_A2 = 0x0A000009u, BCAST = 0x0A0000FFu;
+static const uint32_t IP_A = 0x0A000005u, IP_B = 0x0A000006u, IP_C = 0x0A000007u, IP_A2 = 0x0A000009u, IP_X = 0x0A000066u, BCAST = 0x0A0000FFu;
 static uint32_t g_now = 1000;
 static uint32_t clockNow() { return g_now; }
 
@@ -148,9 +148,78 @@ static void a_changed_ip_is_relearned_after_the_next_authenticated_frame() {
   a.link.send(MAC_B, frame.data(), frame.size());
   tick(net, {&a, &b}, 20);
   CHECK(b.link.endpointFor(MAC_A, ip, port));
+  CHECK_EQ(ip, IP_A);                      // the new address challenges; the old one is still served
+  g_now += UdpLink::ENDPOINT_SILENCE_MS;   // the old address stays silent
+  a.link.send(MAC_B, frame.data(), frame.size());
+  tick(net, {&a, &b}, 20);
+  CHECK(b.link.endpointFor(MAC_A, ip, port));
   CHECK_EQ(ip, IP_A2);
   CHECK_EQ(b.link.counters().endpointChanges, 2u);
   CHECK(a.recorder.linkChanged >= 2);   // A noticed its own address change
+}
+
+// V5 Phase 0: an attacker on the LAN re-sends a member's fresh, authentic datagrams from its own address.
+// That address becomes a challenger at most; the confirmed endpoint moves only once the member's own
+// address has fallen silent, so the member keeps receiving everything.
+static void a_relayed_authentic_frame_never_moves_a_members_endpoint() {
+  FakeDatagramNetwork net;
+  Node a(net, IP_A, MAC_A), b(net, IP_B, MAC_B);
+  FakeSocket *x = net.socket(IP_X);
+  x->open(UdpLink::DEFAULT_PORT);
+  b.recorder.confirmOn = &b.link;   // every frame from "A" authenticates (the relay carries authentic frames)
+  tick(net, {&a, &b}, 20);
+  std::vector<uint8_t> frame = someFrame(11);
+  a.link.send(MAC_B, frame.data(), frame.size());
+  tick(net, {&a, &b}, 20);
+  uint32_t ip = 0; uint16_t port = 0;
+  CHECK(b.link.endpointFor(MAC_A, ip, port) && ip == IP_A);
+  uint8_t datagram[UdpLink::ENVELOPE + MAX_FRAME];
+  const size_t n = UdpLink::encode(MAC_A, MAC_B, frame.data(), frame.size(), datagram, sizeof datagram);
+  const size_t atA = a.recorder.frames.size();
+  for (int round = 0; round < 100; ++round) {          // ten seconds of the member talking and the attacker relaying
+    a.link.send(MAC_B, frame.data(), frame.size());
+    tick(net, {&a, &b}, 10);
+    x->send(IP_B, UdpLink::DEFAULT_PORT, datagram, n);   // the same authentic bytes, from the attacker's address
+    tick(net, {&a, &b}, 90);
+    CHECK(b.link.endpointFor(MAC_A, ip, port) && ip == IP_A);
+    std::vector<uint8_t> reply = someFrame(12);
+    b.link.send(MAC_A, reply.data(), reply.size());
+    tick(net, {&a, &b}, 10);
+  }
+  CHECK(b.link.counters().challengers >= 1u);
+  CHECK(a.recorder.frames.size() - atA >= 100u);   // A missed nothing
+  CHECK_EQ(b.link.counters().endpointChanges, 1u);
+}
+
+static void a_members_new_address_takes_over_once_the_old_one_is_silent_without_losing_frames() {
+  FakeDatagramNetwork net;
+  Node a(net, IP_A, MAC_A), b(net, IP_B, MAC_B);
+  b.recorder.confirmOn = &b.link;
+  tick(net, {&a, &b}, 20);
+  std::vector<uint8_t> frame = someFrame(13);
+  a.link.send(MAC_B, frame.data(), frame.size());
+  tick(net, {&a, &b}, 20);
+  net.setIp(a.socket, IP_A2);   // A's lease changed and A keeps talking
+  a.link.send(MAC_B, frame.data(), frame.size());
+  tick(net, {&a, &b}, 20);
+  const size_t atA = a.recorder.frames.size();
+  std::vector<uint8_t> reply = someFrame(14);
+  b.link.send(MAC_A, reply.data(), reply.size());   // served at both addresses while the new one challenges
+  tick(net, {&a, &b}, 20);
+  CHECK_EQ(a.recorder.frames.size(), atA + 1);
+  CHECK(b.link.counters().dualSends >= 1u);
+  const uint32_t started = g_now;
+  while (g_now - started < UdpLink::ENDPOINT_SILENCE_MS + 500) {   // the old address stays silent, the new one keeps speaking
+    a.link.send(MAC_B, frame.data(), frame.size());
+    tick(net, {&a, &b}, 500);
+  }
+  uint32_t ip = 0; uint16_t port = 0;
+  CHECK(b.link.endpointFor(MAC_A, ip, port));
+  CHECK_EQ(ip, IP_A2);
+  const uint32_t dual = b.link.counters().dualSends;
+  b.link.send(MAC_A, reply.data(), reply.size());
+  CHECK_EQ(b.socket->lastToIp, IP_A2);
+  CHECK_EQ(b.link.counters().dualSends, dual);   // promoted: single sends again
 }
 
 static void datagrams_not_for_us_are_dropped_and_counted() {
@@ -217,7 +286,7 @@ static void at_most_eight_datagrams_per_service() {
   CHECK_EQ(b.recorder.frames.size(), size_t(UdpLink::MAX_RX_PER_SERVICE));
   b.link.service(g_now, LinkPeerHint{});
   CHECK_EQ(b.recorder.frames.size(), 10u);
-  char diag[200];
+  char diag[320];
   const size_t n = b.link.diagnostics(diag, sizeof diag);
   CHECK(n > 0 && std::string(diag).find("\"kind\":\"wifi\"") != std::string::npos);
   CHECK(std::string(diag).find("\"received\":10") != std::string::npos);
@@ -335,5 +404,7 @@ int main() {
   RUN(two_stacks_pair_and_sync_over_udp_and_settle_on_unicast);
   RUN(both_addresses_change_and_traffic_resumes_within_a_hello_interval);
   RUN(an_oversized_datagram_is_counted_and_does_not_stop_the_drain);
+  RUN(a_relayed_authentic_frame_never_moves_a_members_endpoint);
+  RUN(a_members_new_address_takes_over_once_the_old_one_is_silent_without_losing_frames);
   return report("udp_link_test");
 }

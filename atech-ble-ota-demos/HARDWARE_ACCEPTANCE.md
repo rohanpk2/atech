@@ -1,4 +1,4 @@
-# Hardware acceptance: two boards over ESP-NOW
+# Hardware acceptance: two boards over ESP-NOW, Wi-Fi LAN and Bluetooth LE
 
 This file is the record of what has and has not been proven on physical boards for the multi-board
 platform (BOARD_SYNC.md, MULTI_BOARD_PROJECTS.md). Everything the host tests, the structure tests,
@@ -22,6 +22,10 @@ linked.
 - The exchange works with no network at all (ESP-NOW without Wi-Fi), and with both boards on Wi-Fi
   (where the dashboard and the OTA reach them).
 - Pressing BOOT on board A toggles the LED on board B through a generated two-board application.
+- Bluetooth LE: one board finds the other's advertisement, connects as the central, both identify and
+  pair by discovery over the chunked link; the dashboard phone can still connect to both while they are
+  paired; the connection survives walking out of range and back; the Wi-Fi paths (deployment, cloud
+  poll) keep working with the link running.
 
 ## Prerequisites
 
@@ -133,6 +137,35 @@ re-pair; then `--ota-build <jobId> --backend <url> --run-label wifi-lan-ota` for
 step on the Wi-Fi link; then `--bench --run-label wifi-lan-bench` for the benchmark numbers of the
 Wi-Fi link next to run 5's ESP-NOW numbers.
 
+### Run 8: generated Bluetooth LE application
+
+The definition-of-done prompt with Bluetooth LE chosen in the panel (or `POST /api/projects/plan
+{prompt, transport: "ble"}`); the boards may or may not be on Wi-Fi, but the backend must reach them for
+the deployment (LAN or cloud). Pass: the plan's connection is `ble`; the group deployment ends
+`succeeded` with each board's `link.kind` `ble` and `link.connections` at least 1 in the verification;
+the consoles show `[sync] link ble ATECH-TRANSPORT:ble` and `sync status` reports `link.kind` `ble`,
+`mtu` 247 and one connection on both; `python3 shared/tools/two_board_harness.py --link ble
+--run-label ble` passes every step (the pairing-code steps work over the Bluetooth link too, the
+requester connecting as the central); pressing BOOT on board A toggles board B's LED. Watch the first
+connect: how long from the advertisement to `Connected`, and the negotiated MTU.
+
+### Run 9: Bluetooth LE under disconnection, phone coexistence and OTA
+
+With the Bluetooth project of run 8 running: walk board B out of range (or power it off) until A's
+status shows the peer offline, bring it back and confirm the reconnection without a re-pair
+(`link.reconnects` on the central side, `-> connected` on both consoles); connect the dashboard phone
+to each board while they are paired and confirm the identity, the provisioning status and the sync
+status still answer (the advertisement is the link's: the OTA service and the name are still there);
+then, two paths the host tests cannot reach: disconnect the phone from board B while A stays paired
+and connect the phone again (B must still advertise: the sync link restores advertising once a second),
+and pull board B's power for about 200 ms while A is connecting to it (A must report a failed connect,
+back off and connect again when B is back, never stop scanning); then `--ota-build <jobId> --backend
+<url> --link ble --run-label ble-ota` for the OTA coexistence step on the Bluetooth link (the
+connection stays, the engine pauses); then `--bench --link ble --run-label ble-bench` for the benchmark
+numbers next to runs 5 and 7, and compare the Wi-Fi paths (cloud poll, LAN identity) with the link idle
+and during a connect attempt (the initiator scans at full duty for those seconds). Record the free heap
+with three connections (two peers and the phone) if a third board is available.
+
 ## Results
 
 | run | status | date | report | notes |
@@ -144,6 +177,8 @@ Wi-Fi link next to run 5's ESP-NOW numbers.
 | 5. benchmarks | pending | | | `--run-label bench`; delivery rate, p50/p95/max latency, heap, reconnection, mains power cycle by hand |
 | 6. generated Wi-Fi LAN application | pending | | | `--run-label wifi-lan`; BOOT on A toggles LED on B over the network: not observed |
 | 7. Wi-Fi LAN under network change and OTA | pending | | | `--run-label wifi-lan-ota`, `wifi-lan-bench`; endpoint relearning after a lease change: not observed |
+| 8. generated Bluetooth LE application | pending | | | `--link ble --run-label ble`; connect time, negotiated MTU, BOOT on A toggles LED on B over Bluetooth: not observed |
+| 9. Bluetooth LE under disconnection, phone coexistence and OTA | pending | | | `--link ble --run-label ble-ota`, `ble-bench`; reconnection after range loss, phone connected while paired, heap with three connections: not observed |
 
 The dashboard's project panel shows this table's state from the reports directory
 (`GET /api/hardware-acceptance`): pass the run label to the harness so each row finds its report.
@@ -155,7 +190,10 @@ The dashboard's project panel shows this table's state from the reports director
   salts included), survive a reboot of the sealer; the UDP link on a fake datagram network learns
   endpoints only from authenticated frames; one conformance suite (loss, duplication, reordering,
   disconnection, strangers, incompatible revisions, address change, refused sends, divergent tables)
-  runs on both the loopback and the UDP link.
+  runs on the loopback link, the UDP link and the Bluetooth link (over a fake Bluetooth world, at the
+  247-byte and the 23-byte MTU); the Bluetooth link's chunking, identification, roles, bounded queues
+  and reconnection have their own host tests. The NimBLE adapter is covered by compiling both demos and
+  the three examples and by the wiring test; nothing Bluetooth has run between two boards.
 - Backend tests (`cd builder && npm test`): the planner, project store, group deployment orchestrator
   with two simulated boards on an in-process bus (assisted pairing, propagation check, retry, abort,
   restart recovery), the dashboard structure.

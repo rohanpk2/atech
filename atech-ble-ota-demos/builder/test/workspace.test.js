@@ -6,7 +6,7 @@ const os = require('node:os');
 const path = require('node:path');
 const {loadConfig} = require('../lib/config');
 const {rewritePlatformioIni, renderAppBuildHeader, prepareWorkspace, compileWorkspace, workspaceDir, releaseWorkspace, readWorkspaceLock,
-       holdWorkspaceLock, takeOverStaleLock, FIRMWARE_TRANSPORTS, LOCK_STALE_MS} = require('../lib/workspace');
+       holdWorkspaceLock, takeOverStaleLock, FIRMWARE_TRANSPORTS, LOCK_STALE_MS, acquireWorkspaceLock, LOCK_TAKEOVER_GUARD_MS} = require('../lib/workspace');
 const {execFile, spawn} = require('node:child_process');
 const {buildFlagsEnv} = require('../lib/installer');
 
@@ -266,14 +266,37 @@ test('two real processes racing for a stale workspace lock: exactly one wins', a
   }
 });
 
+// V5 Phase 0: a crashed taker's guard blocks takeovers until it expires; a contender used to give up after
+// the settle deadline and fail the job, although the guard would have expired moments later.
+test('a contender keeps waiting for a young takeover guard instead of giving up', () => {
+  const config = tempConfig();
+  const file = path.join(config.buildsDir, 'workspaces', 'demo1.lock');
+  fs.mkdirSync(path.dirname(file), {recursive: true});
+  fs.writeFileSync(file, JSON.stringify({slot: 'ghost', pid: 999999, at: '2026-01-01T00:00:00Z'}));
+  const old = new Date(Date.now() - LOCK_STALE_MS - 60000);
+  fs.utimesSync(file, old, old);
+  const guard = `${file}.takeover`;
+  fs.writeFileSync(guard, '');
+  const young = new Date(Date.now() - (LOCK_TAKEOVER_GUARD_MS - 2500));   // a crashed taker's guard, 2.5 s from expiry
+  fs.utimesSync(guard, young, young);
+  const started = Date.now();
+  const taken = acquireWorkspaceLock(config, 1, 'patient-job');
+  assert.equal(taken, file);
+  assert.ok(Date.now() - started >= 2000, 'it waited for the guard to expire');
+  assert.equal(readWorkspaceLock(config, 1).slot, 'patient-job');
+  assert.equal(fs.existsSync(guard), false, 'the expired guard was cleared');
+  fs.rmSync(config.buildsDir, {recursive: true, force: true});
+});
+
 test('renderAppBuildHeader names the transport the role image uses, ESP-NOW unless the project says Wi-Fi LAN', () => {
   const base = {buildId: 'b1', appName: 'A', appVersion: 3, targetDeviceId: ''};
   const project = {id: 'a1b2c3d4e5f6', rev: 1, role: 'left', members: 2, contractHash: 'DEADBEEF', groupKey: '00112233445566778899aabbccddeeff'};
-  assert.deepEqual(FIRMWARE_TRANSPORTS, {'esp-now': 'espnow', 'wifi-lan': 'wifi'});
+  assert.deepEqual(FIRMWARE_TRANSPORTS, {'esp-now': 'espnow', 'wifi-lan': 'wifi', ble: 'ble'});
   assert.match(renderAppBuildHeader({...base, project: {...project, transport: 'wifi-lan'}}), /#define ATECH_PROJECT_TRANSPORT "wifi"/);
   assert.match(renderAppBuildHeader({...base, project: {...project, transport: 'esp-now'}}), /#define ATECH_PROJECT_TRANSPORT "espnow"/);
   assert.match(renderAppBuildHeader({...base, project}), /#define ATECH_PROJECT_TRANSPORT "espnow"/, 'no transport means ESP-NOW');
-  assert.match(renderAppBuildHeader({...base, project: {...project, transport: 'ble'}}), /#define ATECH_PROJECT_TRANSPORT "espnow"/, 'an unknown transport never reaches the image');
+  assert.match(renderAppBuildHeader({...base, project: {...project, transport: 'ble'}}), /#define ATECH_PROJECT_TRANSPORT "ble"/, 'a Bluetooth project image runs the Bluetooth link');
+  assert.match(renderAppBuildHeader({...base, project: {...project, transport: 'matter'}}), /#define ATECH_PROJECT_TRANSPORT "espnow"/, 'an unknown transport never reaches the image');
   assert.match(renderAppBuildHeader(base), /#define ATECH_PROJECT_TRANSPORT "espnow"/, 'a stock build is ESP-NOW');
 });
 

@@ -94,7 +94,7 @@ constexpr char FIRMWARE_INFO[] =
 constexpr char BUILD_MARKER[] = "ATECH-BUILD:" ATECH_BUILD_ID;
 // Embedded so a flashing tool (and the simulated board) can read a role image's project off the binary.
 constexpr char PROJECT_MARKER[] = "ATECH-PROJECT:" ATECH_PROJECT_ID ":" ATECH_STR(ATECH_PROJECT_REV) ":" ATECH_PROJECT_ROLE;
-// Embedded so a flashing tool can tell which link (espnow or wifi) the image uses between boards.
+// Embedded so a flashing tool can tell which link (espnow, wifi or ble) the image uses between boards.
 constexpr char TRANSPORT_MARKER[] = "ATECH-TRANSPORT:" ATECH_PROJECT_TRANSPORT;
 // Embedded so a receiving board can refuse an image built for another board.
 constexpr char TARGET_MARKER[] = "ATECH-TARGET:" ATECH_TARGET_DEVICE_ID;
@@ -323,9 +323,13 @@ class ConnectionCallbacks : public BLEServerCallbacks {
     server->updateConnParams(parameters->connect.remote_bda, 0x06, 0x12, 0, 2000);
   }
 #endif
-  void onDisconnect(BLEServer *) override {
-    deviceConnected = false;
-    disconnectPending = true;
+  // Several centrals may be connected (the dashboard, a peer board over the Bluetooth sync link): the
+  // flag follows the count the server keeps, which NimBLE decrements before this callback runs. On a
+  // Bluetooth project image the sync link's medium also restores advertising once a second whenever the
+  // host allows it, so a held peer connection never leaves the board invisible to the dashboard.
+  void onDisconnect(BLEServer *server) override {
+    deviceConnected = server->getConnectedCount() > 0;
+    disconnectPending = !deviceConnected;
   }
 };
 
@@ -588,6 +592,7 @@ void setup() {
   syncConfig.projectMarker = PROJECT_MARKER;
   syncConfig.transport = ATECH_PROJECT_TRANSPORT;
   syncConfig.transportMarker = TRANSPORT_MARKER;
+  syncConfig.bleAdvertisedService = SERVICE_UUID;   // the Bluetooth link's advertisement keeps the OTA service beside the board's address
   if (!boardSync.begin(syncConfig)) {
     Serial.printf("Board sync initialization failed: %s\n", boardSync.lastError().c_str());
   }

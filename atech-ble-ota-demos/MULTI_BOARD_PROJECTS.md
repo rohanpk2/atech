@@ -199,7 +199,8 @@ one project revision and has one step per role.
 - **Preconditions**, checked at creation and again right before each flash, with errors that name the
   role: the caller owns the project and every assigned board; every role has a board; every role's
   build is `ready`; the revision's cross-board validation is ok; each build is bound to the board now
-  assigned to its role (otherwise "was built for ATECH-…; rebuild the revision after reassigning");
+  assigned to its role (otherwise "was built for ATECH-…; create a new revision after reassigning", since a revision
+  keeps the boards it was created with and only a new revision builds for the new assignment);
   the board's demo matches the role's; no other group deployment of the project is running.
 - **Steps** run one after the other. Each step probes the board and verifies its identity
   (`identityVerified`: the board answers as the assigned id and runs the role's demo), then runs the
@@ -304,10 +305,15 @@ integrity-checked traffic, a backend trusted by its owner.
 
 ## 10. Limits and what is not here yet
 
-- Replay protection after the *receiving* board's own reboot: its tracker starts empty, so for the
-  first frames after it boots a recorded frame from a peer could be accepted once (until that peer has
-  spoken under its current salt). Closing it means an NVS high-water mark per peer on a slow debounce;
-  it is the next hardening step, not built here.
+- Replay protection across the *receiving* board's own reboot: the session's per-sender marks are
+  persisted (`ivmarks`) ten seconds after an event frame was accepted and every thirty seconds
+  otherwise, and restored before the link speaks, so a recorded frame stays a replay after the reboot.
+  Residual window: an event received in the ten seconds before a power loss can be replayed once after
+  the boot; state frames carry versions and a replayed one is stale. Ten seconds, not two, so an
+  application that emits an event every second does not write the NVS partition (which also holds the
+  Wi-Fi credentials) every two seconds for the life of the board.
+- Bluetooth LE connects at most three boards (two peer connections per board plus the dashboard
+  phone); three boards are host-tested only, the acceptance target is two.
 
 - At most 4 roles and 16 shared keys, the firmware's peer and key limits.
 - Three or more boards pair in a star through assisted pairing; project discovery pairs every member
@@ -331,46 +337,53 @@ node web-shared/atech-builder.test.js                    # dashboard structure: 
 python3 -I shared/tools/two_board_harness_test.py        # the hardware harness against scripted boards
 ```
 
-## 13. Transports: ESP-NOW and Wi-Fi LAN
+## 13. Transports: ESP-NOW, Wi-Fi LAN and Bluetooth LE
 
 `builder/lib/transports.js` is the registry of what boards can connect with; the planner, projects,
 builds, the group deployment and the dashboard read it, and `workspace.js` maps each id to the firmware
-id baked into `app_build.h` (`esp-now` → `espnow`, `wifi-lan` → `wifi`; a test pins the two tables to
-each other). `GET /api/transports` serves it.
+id baked into `app_build.h` (`esp-now` → `espnow`, `wifi-lan` → `wifi`, `ble` → `ble`; a test pins the
+two tables to each other). `GET /api/transports` serves it.
 
 | id | firmware | needs | summary |
 | --- | --- | --- | --- |
 | `esp-now` | `espnow` | boards in radio range; no router | the ESP32 radio directly (the default; stock images) |
 | `wifi-lan` | `wifi` | every board on the same Wi-Fi network; UDP broadcast allowed | UDP datagrams on the joined network, port 47365 |
+| `ble` | `ble` | boards in Bluetooth range; at most three boards | Bluetooth LE on the NimBLE host, one board connecting to the other (BOARD_SYNC.md section 2b) |
 
-- **Planner.** The system prompt lists both with their requirements and when to choose which; a chosen
-  transport is passed as the user's decision and a plan that ignores it is refused (`connection`).
-  `ble`, `matter`, `mesh` and `other` stay refused explicitly.
+- **Planner.** The system prompt lists the three with their requirements and when to choose which; a
+  chosen transport is passed as the user's decision and a plan that ignores it is refused
+  (`connection`); a plan with more boards than its connection carries is refused (`boards`: Bluetooth
+  LE connects at most three, because the host keeps three connections and one stays free for the
+  dashboard). `matter`, `mesh` and `other` stay refused explicitly.
 - **Projects and revisions.** `project.transport` comes from the manifest (`esp-now` for every project
   from before, upgraded on load); each revision records it; every role build receives it in its prompt
   context ("the boards talk over Wi-Fi LAN; the `atech::sync` API is the same") and in
   `ATECH_PROJECT_TRANSPORT`.
 - **Firmware.** `AtechSync` constructs `WifiLink` (BOARD_SYNC.md section 2a) when the image says
-  `wifi`, `EspNowLink` otherwise. Discovery, derived pairing keys, the roster, incompatible revisions
-  and the replay guard are the same code on both links: only the medium changes.
+  `wifi`, `EspBleLink` (section 2b) when it says `ble`, `EspNowLink` otherwise. Discovery, derived
+  pairing keys, the roster, incompatible revisions and the replay guard are the same code on every
+  link: only the medium changes. The Bluetooth link also receives a four-byte tag derived from the
+  group key, by which it tells members from strangers before the session does.
 - **Deployment.** A role build made for another transport than its revision is refused ("rebuild").
   For `wifi-lan`, before the group starts and again before each flash, every assigned board must
   report a joined station, and boards whose addresses are known must share one /24 network (different
   networks are refused naming both addresses); a board whose address is unknown, one that only reports
-  to the cloud, passes with an entry in `group.warnings`. Verification requires each board's reported
-  `link.kind` to be `wifi`.
+  to the cloud, passes with an entry in `group.warnings`. For `ble` there is no network rule.
+  Verification requires each board's reported `link.kind` to match the transport's firmware id.
 - **Dashboard.** The panel lets the planner choose the connection from the request unless the user
   insists on one of the transports (each shown with its requirements), names the connection in the
   plan preview, marks boards that report no Wi-Fi when the project is Wi-Fi LAN, lists each board's link
-  facts (kind, address or channel) and the group's warnings in the diagnostics, and shows the hardware
+  facts (kind, address, channel, connections, MTU) and the group's warnings in the diagnostics, and shows the hardware
   acceptance status (`GET /api/hardware-acceptance`: the latest two-board harness report per run label
   under `reports/hardware`, pending when none exists).
 - **Conformance.** `shared/AtechSync/test/host/link_conformance.h` runs one set of scenarios against
-  the loopback link (the host stand-in for ESP-NOW) and the UDP link on a fake network: 20 % loss,
-  duplication, reordering, disconnection and reconciliation, a stranger project, an incompatible
-  revision, an address change, refused sends, divergent tables. The real `EspNowLink` needs the
-  ESP-NOW driver and is covered by compiling and the wiring test; `WifiLink` is the UDP core plus a
-  WiFiUDP socket.
+  the loopback link (the host stand-in for ESP-NOW), the UDP link on a fake network and the Bluetooth
+  link on a fake Bluetooth world (at the 247-byte and the 23-byte MTU): 20 % loss, duplication,
+  reordering, disconnection and reconciliation, a stranger project (refused at the session or, on
+  Bluetooth, at the link), an incompatible revision, an address change, refused sends, divergent
+  tables. The real `EspNowLink` and the NimBLE medium need their drivers and are covered by compiling
+  and the wiring test; `WifiLink` is the UDP core plus a WiFiUDP socket, `EspBleLink` the Bluetooth
+  core plus the NimBLE medium.
 
 ## 12. Workspaces and the build lock
 

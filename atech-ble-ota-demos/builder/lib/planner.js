@@ -55,6 +55,9 @@ function validateManifest(manifest, {config, transport = null} = {}) {
   if (boards.length < 1 || boards.length > LIMITS.maxRoles) {
     push('board-count', `A project has 1 to ${LIMITS.maxRoles} boards; the plan has ${boards.length}`);
   }
+  // A connection may carry fewer boards than the platform's limit (Bluetooth LE: three, the host's connections).
+  const spec = transportById(manifest.connection);
+  if (spec && boards.length > spec.maxBoards) push('boards', `${spec.name} connects at most ${spec.maxBoards} boards; the plan has ${boards.length}`);
   const roles = [];
   const seen = new Set();
   boards.forEach((board, index) => {
