@@ -57,7 +57,8 @@ it has to confirm.
 | `shared/AtechSync/src/SyncFrame.h/.cpp` | the 17-byte frame header and the `FrameSealer` interface (seal/unseal a body under a 16-byte key) |
 | `shared/AtechSync/src/SyncSession.h/.cpp` | engine-to-link glue: key choice, sealing, the re-pairing retry, `authFailures`/`unknownSenders`/`malformed`/`sendFailures` |
 | `shared/AtechSync/src/SyncStorage.h`, `SyncPersistence.h/.cpp` | named-blob storage interface and the peer/state blob staging (debounced, flushed outside the engine lock) |
-| `shared/AtechSync/src/PeerDirectory.h/.cpp` | logical peer ids independent of the link address; `ATECH-<MAC>` by default, bindable |
+| `shared/AtechSync/src/PeerDirectory.h/.cpp` | logical peer ids independent of the link address; `ATECH-<MAC>` by default, bindable; role names learned from DISCOVER |
+| `shared/AtechSync/src/ProjectDiscovery.h/.cpp`, `SyncHmac.h/.cpp` | project membership (the `app_build.h` constants of a role image), DISCOVER broadcasts sealed under the group key, the derived per-pair key (HMAC-SHA256), incompatible-revision handling |
 | `shared/AtechSync/src/SyncAppBridge.h/.cpp` | the `atech::sync::onChange/onEvent` registry, alive before `begin()` |
 | `shared/AtechSync/src/EspNowLink.h/.cpp` | the ESP-NOW adapter: driver init with retry, enqueue-only callbacks, peer entries, channel policy, radio hold |
 | `shared/AtechSync/src/GcmSealer.h/.cpp`, `PreferencesStorage.h/.cpp` | AES-128-GCM sealing (mbedtls) and NVS storage, the ESP32 implementations |
@@ -156,6 +157,17 @@ Who may issue a code, pair or unpair:
 Setting state and sending events carry no extra authorization over Bluetooth, like today's LED
 commands; over the backend they still need the token. This is the prototype threat model of the
 rest of the project (README): a per-board secret, integrity-checked traffic, unsigned firmware.
+
+**Project discovery (role images).** A firmware built for one role of a multi-board project
+([MULTI_BOARD_PROJECTS.md](MULTI_BOARD_PROJECTS.md) section 5) carries the project's group key and
+needs no pairing code: while members are missing it broadcasts a `DISCOVER` frame (type 11) every 3 s,
+sealed under the group key, and a member that hears one derives the per-pair key
+`HMAC-SHA256(groupKey, "atech-pair" | lowMAC | highMAC)` and runs the handshake above with it (the
+higher address opens pairing, the lower one requests). A frame of another project fails to unseal
+and is only counted (`discoverRejected`); a member of the same project at another revision or
+contract hash is reported as `project.incompatible` and unpaired. The session also drops replayed
+frames (a `(salt, counter)` that does not advance for a sender; `replays`). Manual pairing keeps
+working on a role image.
 
 **Why AES-GCM instead of ESP-NOW's own LMK encryption.** ESP-NOW encrypts a peer only when both
 sides have switched that peer entry to encrypted, and a frame whose encryption does not match
@@ -393,9 +405,13 @@ Callbacks run on the application task between `appLoop()` passes and inside `wai
 
 `id, mac, channel, wifi, radio, paused, pairingOpen, pairingCode, paired, connected, peer,
 peerState (none | pairing | offline | connected), peerChannel, channelMismatch, lastAckAgoMs,
-lastSeenAgoMs, peers[], state{key: {v, t, rev, by}}, queued, stats{sent, acked, retries, dropped,
-received, duplicates, stale, rejected, forwarded, authFailures, unknownSenders, malformed,
-rxOverflows, notifyOverflows, sendFailures}`.
+lastSeenAgoMs, peers[{id, role, state, confirmed, channel}], project, state{key: {v, t, rev, by}},
+queued, stats{sent, acked, retries, dropped, received, duplicates, stale, rejected, forwarded,
+authFailures, unknownSenders, malformed, rxOverflows, notifyOverflows, sendFailures, discoverRejected,
+replays}`. `project` is `null` on a stock image, else `{id, rev, role, contract, members, seen,
+complete, incompatible: null | {peer, role, rev, contract}}`; the compact status (identity, cloud
+report) carries `project: {id, rev, role}` and the Bluetooth status `rev` and `role`. The group key
+is never part of any status.
 
 ### Tests
 
@@ -413,7 +429,10 @@ cd demo1-custom-gatt && pio run -e base -e updated -e ai   # and demo2-bleota-li
 
 - **Nothing in sections 7.1 to 7.5 has run on two physical boards.** The host tests prove the
   protocol logic; the ESP-NOW driver, the channel policy, GCM throughput and the BOOT button path
-  are proven only by compiling.
+  are proven only by compiling. The same holds for project discovery: two role images finding each
+  other, the derived pairing key, the incompatible-revision unpairing and the NVS project record are
+  proven on the host with two complete stacks on a loopback link, never over a radio
+  (HARDWARE_ACCEPTANCE.md lists the pending runs).
 - To confirm on hardware: pairing within a few seconds on channel 1 with no Wi-Fi; pairing when
   both boards are on the same home Wi-Fi; the free board finding a Wi-Fi-connected board (hop;
   measure the time from the 15 s silence to the first HELLO_ACK); re-pairing with a fresh code while
