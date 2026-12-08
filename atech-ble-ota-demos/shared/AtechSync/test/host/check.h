@@ -36,7 +36,7 @@ static int g_checks = 0;
   } while (0)
 
 #define RUN(fn)                                                                       \
-  do { std::printf("- %s\n", #fn); fn(); } while (0)
+  do { std::printf("- %s\n", #fn); std::fflush(stdout); fn(); } while (0)   /* flushed: a hang shows its test */
 
 static int report(const char *suite) {
   std::printf("%s: %d checks, %d failures\n", suite, g_checks, g_failures);

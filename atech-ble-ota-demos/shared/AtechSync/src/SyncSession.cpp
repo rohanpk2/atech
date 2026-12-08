@@ -91,6 +91,7 @@ void SyncSession::onFrame(const uint8_t from[6], const uint8_t *frame, size_t le
     size_t decoded = 0;
     if (!_hasDiscovery || !_discovery || !_sealer->unseal(_groupKey, frame, len, body, decoded)) { _counters.discoverRejected++; return; }
     if (!acceptIv(from, frame + 5)) { _counters.replays++; return; }   // a recorded announcement is not a member speaking
+    _link->noteAuthenticated(from);
     _discovery->onDiscover(from, body, decoded, nowMs);
     return;
   }
@@ -102,6 +103,7 @@ void SyncSession::onFrame(const uint8_t from[6], const uint8_t *frame, size_t le
   if (type == Type::PairReq && _hasDiscovery && _discovery && _discovery->pairKeyFor(from, derived) &&
       _sealer->unseal(derived, frame, len, body, decoded)) {
     if (!acceptIv(from, frame + 5)) { _counters.replays++; return; }
+    _link->noteAuthenticated(from);
     _engine.receivePairReq(from, derived, body, decoded, nowMs);
     return;
   }
@@ -116,6 +118,7 @@ void SyncSession::onFrame(const uint8_t from[6], const uint8_t *frame, size_t le
     if (!rePairing) { _counters.authFailures++; return; }
   }
   if (!acceptIv(from, frame + 5)) { _counters.replays++; return; }
+  _link->noteAuthenticated(from);   // the link may now trust where this address spoke from
   _engine.receive(from, type, body, decoded, nowMs);
 }
 
