@@ -41,18 +41,17 @@ function fakeProvider(responses) {
 function fakeWorkspace(compileResults) {
   const prepared = [];
   const compiled = [];
-  const removed = [];
+  const released = [];
   return {
-    prepared, compiled, removed,
+    prepared, compiled, released,
     async prepareWorkspace(demo, {code, meta}, {config, slot = null}) {
-      const dir = path.join(config.buildsDir, 'workspaces', `demo${demo}${slot ? `-${slot}` : ''}`);
+      const dir = path.join(config.buildsDir, 'workspaces', `demo${demo}`);
       fs.mkdirSync(path.join(dir, '.pio', 'build', 'ai'), {recursive: true});
       prepared.push({demo, code, meta, slot});
-      return {dir};
+      return {dir, lock: slot ? path.join(config.buildsDir, 'workspaces', `demo${demo}.lock`) : null};
     },
-    async removeWorkspace(dir) {
-      removed.push(dir);
-      fs.rmSync(dir, {recursive: true, force: true});
+    async releaseWorkspace(demo, {slot}) {
+      released.push({demo, slot});
     },
     async compileWorkspace(demo, dir, {config, onLine}) {
       const spec = compileResults.shift() || {ok: true};

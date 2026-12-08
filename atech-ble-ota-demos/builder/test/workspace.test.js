@@ -5,7 +5,8 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const {loadConfig} = require('../lib/config');
-const {rewritePlatformioIni, renderAppBuildHeader, prepareWorkspace, compileWorkspace, workspaceDir, removeWorkspace} = require('../lib/workspace');
+const {rewritePlatformioIni, renderAppBuildHeader, prepareWorkspace, compileWorkspace, workspaceDir, releaseWorkspace, readWorkspaceLock,
+       LOCK_MAX_AGE_MS} = require('../lib/workspace');
 const {buildFlagsEnv} = require('../lib/installer');
 
 const baseConfig = loadConfig({});
@@ -126,38 +127,46 @@ test('prepareWorkspace passes the signing public key through to the workspace in
   assert.match(ini, /\[env:ai\][\s\S]*ATECH_FW_PUBKEY="04abab/);
 });
 
-test('prepareWorkspace with a slot gives each job its own directory and a shared libdeps dir', async () => {
+test('a job locks the per-demo workspace while it holds it, so two builds never interleave', async () => {
   const config = tempConfig();
   const meta = {buildId: 'deadbeef', appName: 'Test', appVersion: 3, targetDeviceId: ''};
-  const a = await prepareWorkspace(1, {code: 'A', meta}, {config, slot: 'aaaa'});
-  const b = await prepareWorkspace(1, {code: 'B', meta}, {config, slot: 'bbbb'});
-  assert.notEqual(a.dir, b.dir);
-  assert.equal(a.dir, path.join(config.buildsDir, 'workspaces', 'demo1-aaaa'));
-  assert.equal(fs.readFileSync(path.join(a.dir, 'src', 'app', 'user_app.cpp'), 'utf8'), 'A');
+  const a = await prepareWorkspace(1, {code: 'A', meta}, {config, slot: 'aaaaaaaaaaaa'});
+  assert.equal(a.dir, workspaceDir(config, 1), 'one compile directory per demo keeps PlatformIO builds incremental');
+  assert.equal(a.lock, path.join(config.buildsDir, 'workspaces', 'demo1.lock'));
+  const lock = readWorkspaceLock(config, 1);
+  assert.equal(lock.slot, 'aaaaaaaaaaaa');
+  assert.equal(lock.pid, process.pid);
+  assert.ok(Date.parse(lock.at) > 0);
+  await assert.rejects(prepareWorkspace(1, {code: 'B', meta}, {config, slot: 'bbbbbbbbbbbb'}), /held by job aaaaaaaaaaaa/);
+  assert.equal(fs.readFileSync(path.join(a.dir, 'src', 'app', 'user_app.cpp'), 'utf8'), 'A', 'the refused job did not touch the sources');
+  await releaseWorkspace(1, {config, slot: 'bbbbbbbbbbbb'});
+  assert.equal(readWorkspaceLock(config, 1).slot, 'aaaaaaaaaaaa', 'releasing with another slot is a no-op');
+  await releaseWorkspace(1, {config, slot: 'aaaaaaaaaaaa'});
+  assert.equal(readWorkspaceLock(config, 1), null);
+  const b = await prepareWorkspace(1, {code: 'B', meta}, {config, slot: 'bbbbbbbbbbbb'});
+  assert.equal(b.dir, a.dir);
   assert.equal(fs.readFileSync(path.join(b.dir, 'src', 'app', 'user_app.cpp'), 'utf8'), 'B');
-  const escape = text => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  const ini = fs.readFileSync(path.join(a.dir, 'platformio.ini'), 'utf8');
-  assert.match(ini, new RegExp(`^\\[platformio\\]\\nlibdeps_dir = ${escape(path.join(config.buildsDir, 'libdeps', 'demo1'))}$`, 'm'));
-  assert.equal(workspaceDir(config, 1), path.join(config.buildsDir, 'workspaces', 'demo1'), 'no slot keeps the per-demo directory');
-  await removeWorkspace(a.dir, {config});
-  assert.ok(!fs.existsSync(a.dir));
-  assert.ok(fs.existsSync(b.dir), 'removing one workspace leaves the others');
-  await assert.rejects(removeWorkspace('/etc', {config}), /workspace/);
-  await assert.rejects(removeWorkspace(path.join(config.buildsDir, 'jobs'), {config}), /workspace/);
-  await assert.rejects(removeWorkspace(path.join(config.buildsDir, 'workspaces'), {config}), /workspace/);
+  await releaseWorkspace(1, {config, slot: 'bbbbbbbbbbbb'});
+  // Without a slot nothing is locked (the installer and the warm-cache script keep today's behaviour).
+  const plain = await prepareWorkspace(1, {code: 'P', meta}, {config});
+  assert.equal(plain.lock, null);
+  assert.equal(readWorkspaceLock(config, 1), null);
   fs.rmSync(config.buildsDir, {recursive: true, force: true});
 });
 
-test('rewritePlatformioIni adds a [platformio] libdeps_dir and keeps the env rewrites', () => {
-  const out = rewritePlatformioIni(demo1Ini, {sharedDir: '/abs/shared', cacheDir: '/abs/cache', libdepsDir: '/abs/libdeps'});
-  assert.match(out, /^\[platformio\]\nlibdeps_dir = \/abs\/libdeps$/m);
-  assert.match(out, /^lib_extra_dirs = \/abs\/shared$/m);
-  assert.match(out, /^build_cache_dir = \/abs\/cache$/m);
-  assert.ok(out.indexOf('[platformio]') < out.indexOf('[env]'));
-  const withSection = '[platformio]\ndefault_envs = base\n\n' + demo1Ini;
-  const out2 = rewritePlatformioIni(withSection, {sharedDir: '/s', cacheDir: '/c', libdepsDir: '/l'});
-  assert.equal((out2.match(/^\[platformio\]/mg) || []).length, 1, 'an existing [platformio] section gets the option');
-  assert.match(out2, /^libdeps_dir = \/l$/m);
-  assert.match(out2, /^default_envs = base$/m);
-  assert.doesNotMatch(rewritePlatformioIni(demo1Ini, {sharedDir: '/s', cacheDir: '/c'}), /libdeps_dir/, 'no libdeps dir unless asked');
+test('a stale lock (dead process or too old) is taken over, a live one from this process is a bug', async () => {
+  const config = tempConfig();
+  const meta = {buildId: 'deadbeef', appName: 'Test', appVersion: 3, targetDeviceId: ''};
+  const lockPath = path.join(config.buildsDir, 'workspaces', 'demo2.lock');
+  fs.mkdirSync(path.dirname(lockPath), {recursive: true});
+  fs.writeFileSync(lockPath, JSON.stringify({slot: 'deadjobdeadj', pid: 2147483000, at: new Date().toISOString()}));
+  const taken = await prepareWorkspace(2, {code: 'X', meta}, {config, slot: 'cccccccccccc'});
+  assert.equal(readWorkspaceLock(config, 2).slot, 'cccccccccccc', 'a lock whose process is gone is taken over');
+  await releaseWorkspace(2, {config, slot: 'cccccccccccc'});
+  fs.writeFileSync(lockPath, JSON.stringify({slot: 'oldjoboldjob', pid: process.pid, at: new Date(Date.now() - LOCK_MAX_AGE_MS - 1).toISOString()}));
+  await prepareWorkspace(2, {code: 'Y', meta}, {config, slot: 'dddddddddddd'});
+  assert.equal(readWorkspaceLock(config, 2).slot, 'dddddddddddd', 'a lock older than the maximum age is taken over');
+  await releaseWorkspace(2, {config, slot: 'dddddddddddd'});
+  assert.ok(taken.dir.endsWith(path.join('workspaces', 'demo2')));
+  fs.rmSync(config.buildsDir, {recursive: true, force: true});
 });

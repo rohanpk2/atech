@@ -73,10 +73,9 @@ class ProjectStore {
   }
 
   validateContractFor(contract, roles) {
-    const normalized = normalizeContract(contract);
-    const result = validateContract(normalized, roles.map(r => r.role));
+    const result = validateContract(contract, roles.map(r => r.role));
     if (!result.ok) throw new Error(`Invalid contract: ${result.errors.map(e => `${e.rule}: ${e.message}`).join('; ')}`);
-    return normalized;
+    return normalizeContract(contract);
   }
 
   create({name, ownerId = null, roles, contract = null}) {

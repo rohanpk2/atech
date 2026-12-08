@@ -140,3 +140,13 @@ test('ROLE_PATTERN and LIMITS match the firmware', () => {
   assert.equal(LIMITS.maxRoles, 4);
   assert.equal(LIMITS.maxName, 32);
 });
+
+test('a contract that is not an object, or whose entries are not objects, is refused with a shape error', () => {
+  for (const raw of ['garbage', 42, [], {keys: 'nope'}, {events: 7}, {keys: [7]}, {keys: [{key: 'a.b', type: 'bool', writers: ['left'], readers: ['right']}], events: ['x']}]) {
+    const result = validateContract(raw, ROLES);
+    assert.equal(result.ok, false, JSON.stringify(raw));
+    assert.ok(result.errors.some(e => e.rule === 'shape'), `${JSON.stringify(raw)} -> ${JSON.stringify(result.errors)}`);
+  }
+  assert.equal(validateContract(normalizeContract(CONTRACT), ROLES).ok, true, 'a normalized contract has no shape problem');
+  assert.equal(validateContract(CONTRACT, ROLES).ok, true, 'a raw well-formed contract passes too');
+});

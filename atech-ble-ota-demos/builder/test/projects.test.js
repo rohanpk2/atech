@@ -142,3 +142,11 @@ test('addRevision validates its input and a contract override', () => {
   assert.equal(projects.get(project.id).contract.keys.length, 2, 'a revision override leaves the project contract alone');
   assert.throws(() => projects.revision(project.id, 7), /revision/i);
 });
+
+test('a malformed contract is refused instead of being accepted as empty', () => {
+  const {projects} = makeStores();
+  assert.throws(() => projects.create({name: 'x', roles: ROLES, contract: 'garbage'}), /shape/);
+  assert.throws(() => projects.create({name: 'x', roles: ROLES, contract: {keys: 'nope'}}), /shape/);
+  const project = projects.create({name: 'x', roles: ROLES, contract: CONTRACT});
+  assert.throws(() => projects.addRevision(project.id, {prompt: 'p', contract: [1, 2]}), /shape/);
+});

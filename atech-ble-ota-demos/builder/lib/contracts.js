@@ -35,7 +35,30 @@ function normalizeContract(raw) {
   return {keys, events};
 }
 
+// A contract that is not a plain object, or whose keys/events are not arrays of objects, is refused
+// rather than quietly read as empty.
+function isPlainObject(value) {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function contractShapeErrors(raw) {
+  const errors = [];
+  if (!isPlainObject(raw)) return [{rule: 'shape', message: 'The contract must be an object with "keys" and "events" arrays'}];
+  for (const section of ['keys', 'events']) {
+    if (raw[section] === undefined) continue;
+    if (!Array.isArray(raw[section])) { errors.push({rule: 'shape', message: `"${section}" must be an array`}); continue; }
+    raw[section].forEach((entry, index) => {
+      if (!isPlainObject(entry)) errors.push({rule: 'shape', message: `"${section}[${index}]" must be an object`});
+    });
+  }
+  return errors;
+}
+
+// `contract` may be raw (from a request) or normalized; shape problems are reported first.
 function validateContract(contract, roles) {
+  const shape = contractShapeErrors(contract);
+  if (shape.length) return {ok: false, errors: shape};
+  contract = normalizeContract(contract);
   const errors = [];
   const push = (rule, message) => errors.push({rule, message});
   const known = new Set(roles || []);
@@ -235,5 +258,5 @@ function crossBoardReport(contract, codesByRole) {
   return {ok: problems.length === 0, problems};
 }
 
-module.exports = {ROLE_PATTERN, KEY_PATTERN, TYPES, LIMITS, normalizeContract, validateContract, describeContractForRole,
+module.exports = {ROLE_PATTERN, KEY_PATTERN, TYPES, LIMITS, normalizeContract, contractShapeErrors, validateContract, describeContractForRole,
                   extractSyncUsage, checkCodeAgainstContract, crossBoardReport};

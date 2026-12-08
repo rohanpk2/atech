@@ -79,11 +79,20 @@ invisible to these checks.
 
 ## 4. Workspaces
 
-Every build job compiles in its own PlatformIO workspace, `.ai-builds/workspaces/demo<d>-<jobId>`,
-with a shared `libdeps_dir` (`.ai-builds/libdeps/demo<d>`) and the shared build cache, and removes it
-when the job is done (the attempt directories keep the sources and build logs). Two roles of one demo
-never overwrite each other's `user_app.cpp` or `firmware.bin`. The slotless per-demo workspace that
-callers without a job id used is unchanged.
+Every build job compiles in the demo's one PlatformIO workspace, `.ai-builds/workspaces/demo<d>`, and
+holds it exclusively from preparation to the moment its firmware is copied into
+`.ai-builds/jobs/<jobId>/firmware.bin`: `workspaces/demo<d>.lock` names the holding job (`slot`), its
+process and the time; a second job of the same demo, even from another backend process, is refused
+with "held by job ..." instead of overwriting `user_app.cpp` or `firmware.bin`, and a lock whose
+process is gone or that is older than two hours is taken over. The per-job artifacts live with the job
+(`attempt-N/user_app.cpp`, `attempt-N/build.log`, `firmware.bin`), never in the workspace. Jobs within one
+backend are serialized anyway, so the lock is normally uncontended.
+
+Why not a directory per job: PlatformIO and SCons key their build signatures on the project path, so a
+fresh directory per job starts every build cold. Measured on this laptop with a warm cache: 24.5 to
+24.8 s per job for a per-job directory (156 files recompiled, also through a constant-path symlink and
+with a shared `build_dir`), against 4.0 to 4.2 s for an incremental build in the per-demo directory.
+On the 2 GB Droplet the difference is minutes per role.
 
 ## 5. HTTP API
 

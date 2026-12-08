@@ -10,7 +10,7 @@ function makeStore({responses, compileResults = [], config = tempConfig()}) {
   const provider = fakeProvider(responses);
   const workspace = fakeWorkspace(compileResults);
   const store = new JobStore({config, provider, deps: {
-    prepareWorkspace: workspace.prepareWorkspace, compileWorkspace: workspace.compileWorkspace, removeWorkspace: workspace.removeWorkspace,
+    prepareWorkspace: workspace.prepareWorkspace, compileWorkspace: workspace.compileWorkspace, releaseWorkspace: workspace.releaseWorkspace,
     readApiHeader: () => '// header\n',
   }});
   return {store, provider, workspace, config};
@@ -226,21 +226,20 @@ test('a project job gets the role context and a repair round for a contract viol
   assert.equal(store.list(1)[0].project.role, 'left');
 });
 
-test('each job compiles in its own workspace, removed once the job is done', async () => {
+test('each job holds the per-demo workspace for its id and releases it once the job is done', async () => {
   const {store, workspace, config} = makeStore({responses: [ok()]});
   const job = store.create({demo: 1, prompt: 'Blink'});
   const done = await store.run(job.id);
   assert.equal(done.state, 'ready', done.error);
   assert.equal(workspace.prepared[0].slot, job.id);
-  assert.deepEqual(workspace.removed, [path.join(config.buildsDir, 'workspaces', `demo1-${job.id}`)]);
-  assert.ok(!fs.existsSync(workspace.removed[0]));
-  assert.ok(fs.existsSync(path.join(config.buildsDir, 'jobs', job.id, 'firmware.bin')), 'the artifact outlives the workspace');
+  assert.deepEqual(workspace.released, [{demo: 1, slot: job.id}]);
+  assert.ok(fs.existsSync(path.join(config.buildsDir, 'jobs', job.id, 'firmware.bin')), 'the artifact lives with the job, not in the workspace');
+  assert.ok(fs.existsSync(path.join(config.buildsDir, 'jobs', job.id, 'attempt-1', 'user_app.cpp')), 'the sources live with the job too');
 });
 
-test('a failed job also releases its workspace', async () => {
+test('a failed job also releases the workspace', async () => {
   const {store, workspace} = makeStore({responses: [ok()], compileResults: [{ok: false}, {ok: false}, {ok: false}, {ok: false}]});
   const done = await store.run(store.create({demo: 2, prompt: 'Blink'}).id);
   assert.equal(done.state, 'failed');
-  assert.equal(workspace.removed.length, 1);
-  assert.match(workspace.removed[0], /demo2-[0-9a-f]{12}$/);
+  assert.deepEqual(workspace.released, [{demo: 2, slot: done.id}]);
 });

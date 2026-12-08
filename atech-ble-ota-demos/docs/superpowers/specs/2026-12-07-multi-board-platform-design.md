@@ -90,7 +90,11 @@ Backward compatibility: `AtechSyncApp.h` keeps every declaration; generated code
   violation is repaired like a policy violation. Per-role artifacts are the role's job records.
 - Workspaces: one directory per job (`workspaces/demo<d>-<jobId>`) with a shared `libdeps_dir` and
   `build_cache_dir`, removed when the job finishes; the per-demo directory stays the default when no
-  slot is given.
+  slot is given. **Revised after the final review (2026-12-07):** a directory per job made every build
+  cold (24.5 s against 4.2 s incremental, PlatformIO keys its signatures on the project path, a shared
+  `build_dir` and a constant-path symlink did not help), so the per-demo workspace stays the compile
+  directory and a per-demo lock (`workspaces/demo<d>.lock`, slot = job id, held from prepare to
+  release) prevents two builds from interleaving; see MULTI_BOARD_PROJECTS.md section 4.
 - LLM context: the API header handed to the model is `AtechAppApi.h` followed by `AtechSyncApp.h`.
 - Routes: `GET/POST /api/projects`, `GET /api/projects/:id`, `POST /api/projects/:id/assign`,
   `POST /api/projects/:id/revisions`, `GET /api/projects/:id/revisions/:rev`. Owner checks as for
