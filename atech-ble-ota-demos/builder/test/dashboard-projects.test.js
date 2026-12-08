@@ -226,18 +226,26 @@ for (const demo of [1, 2]) {
     assert.equal(createCall.body.dryRun, undefined);
     assert.deepEqual(createCall.body.manifest, manifest(demo), 'Create sends the manifest the user previewed, not a second plan');
     assert.equal(calls.filter(c => c.url === '/api/projects/plan').length, 2);
-    assert.equal(doc.querySelectorAll('#projectRoles .project-role').length, 2);
+    const rows = () => [...doc.querySelectorAll('#projectRoles .board-row')];
+    const cell = (row, kind) => row.querySelector(`.cell-${kind} .cell-state`);
+    assert.equal(rows().length, 2, 'one status row per role');
+    assert.deepEqual(rows().map(r => r.dataset.role), ['left', 'right']);
     assert.equal(doc.getElementById('projectBadge').textContent, 'Building');
     assert.equal(doc.getElementById('projectStepPlan').dataset.state, 'done');
     assert.equal(doc.getElementById('projectStepAssign').dataset.state, 'active');
     await wait(250);
     assert.ok(calls.filter(c => c.url === '/api/projects/p1/revisions/1').length >= 3, 'the revision is polled');
-    assert.deepEqual([...doc.querySelectorAll('#projectRoles .badge')].map(b => b.textContent), ['Ready', 'Ready']);
+    assert.deepEqual(rows().map(r => cell(r, 'build').textContent), ['Ready', 'Ready']);
+    assert.ok(rows().every(r => cell(r, 'build').classList.contains('done')));
+    assert.deepEqual(rows().map(r => cell(r, 'deploy').textContent), ['Not deployed', 'Not deployed']);
+    assert.deepEqual(rows().map(r => cell(r, 'link').textContent), ['Not checked', 'Not checked']);
+    assert.match(rows()[0].querySelector('.cell-role').textContent, /left[\s\S]*no board yet/);
     assert.equal(doc.getElementById('projectProgress').hidden, false);
     assert.equal(doc.getElementById('projectProgressBar').style.width, '100%');
     assert.equal(doc.getElementById('projectBadge').textContent, 'Built');
     assert.match(doc.getElementById('projectAssignHint').textContent, /Give a board to "left" and "right" before deploying/);
-    assert.equal(doc.getElementById('projectFlash').disabled, true, 'nothing to flash before every role has a board');
+    assert.equal(doc.getElementById('projectFlash').disabled, true, 'nothing to deploy before every role has a board');
+    assert.match(doc.getElementById('projectDeployStatus').textContent, /Give every role a board in step 3/);
 
     const boardCards = () => [...doc.querySelectorAll('#projectBoards .board-card')];
     assert.equal(boardCards().length, 2, 'one card per paired board of this demo');
@@ -262,14 +270,19 @@ for (const demo of [1, 2]) {
     doc.getElementById('projectFlash').click();
     await wait(12);   // the 202 and the first poll (deploying), before the fast fake finishes
     assert.ok(calls.some(c => c.url === '/api/projects/p1/revisions/1/deploy' && c.method === 'POST'));
-    assert.equal(doc.getElementById('projectBadge').textContent, 'Flashing');
+    assert.equal(doc.getElementById('projectBadge').textContent, 'Deploying');
+    assert.equal(cell(rows()[0], 'deploy').textContent, 'Deploying 45%');
+    assert.ok(cell(rows()[0], 'deploy').classList.contains('active'));
+    assert.match(doc.getElementById('projectDeployStatus').textContent, /Deploying "left" onto Board A: Transferring \(45%\)/);
+    assert.match(rows()[0].querySelector('.cell-role').textContent, /left[\s\S]*Board A/);
     await wait(250);
-    const chips = [...doc.querySelectorAll('#projectDeployPhases span')];
-    assert.equal(chips.length, 2);
-    assert.ok(chips.every(c => c.classList.contains('done')), chips.map(c => `${c.className}:${c.textContent}`).join(', '));
-    assert.match(doc.getElementById('projectDeployStatus').textContent, /verified/i);
-    assert.equal(doc.getElementById('projectConnectivity').hidden, false);
-    assert.match(doc.getElementById('projectConnectivity').textContent, /left[\s\S]*Connected[\s\S]*right[\s\S]*Connected/);
+    assert.deepEqual(rows().map(r => cell(r, 'deploy').textContent), ['Done', 'Done']);
+    assert.ok(rows().every(r => cell(r, 'deploy').classList.contains('done')));
+    assert.deepEqual(rows().map(r => cell(r, 'link').textContent), ['Connected', 'Connected']);
+    assert.ok(rows().every(r => cell(r, 'link').classList.contains('done')));
+    assert.match(doc.getElementById('projectDeployStatus').textContent, /Deployed and verified: version 1 runs on 2 boards/);
+    assert.match(doc.getElementById('projectCheckedBy').textContent, /Checked by this backend on your boards\. This is a software check, not hardware validation/);
+    assert.equal(doc.getElementById('projectCheckedBy').hidden, false);
     assert.match(doc.getElementById('projectApplication').textContent, /Application verified[\s\S]*demo\.power[\s\S]*left[\s\S]*right[\s\S]*140 ms/);
     assert.match(doc.getElementById('projectApplication').textContent, /button\.pressed[\s\S]*90 ms/);
     assert.equal(doc.getElementById('projectApplication').className, 'state success');
@@ -305,23 +318,26 @@ test('an existing project is listed and selectable; a failed group shows diagnos
   assert.match(list.textContent, /Doorbell/);
   list.querySelector('button').click();
   await wait(100);
-  assert.equal(doc.querySelectorAll('#projectRoles .project-role').length, 2);
-  assert.deepEqual([...doc.querySelectorAll('#projectRoles .badge')].map(b => b.textContent), ['Ready', 'Ready']);
+  assert.equal(doc.querySelectorAll('#projectRoles .board-row').length, 2);
+  assert.deepEqual([...doc.querySelectorAll('#projectRoles .cell-build .cell-state')].map(b => b.textContent), ['Ready', 'Ready']);
   assert.equal(doc.getElementById('projectFlash').disabled, false);
   doc.getElementById('projectFlash').click();
   await wait(150);
   assert.equal(doc.getElementById('projectBadge').textContent, 'Failed');
   assert.match(doc.getElementById('projectDeployStatus').textContent, /right/);
-  const chips = [...doc.querySelectorAll('#projectDeployPhases span')];
-  assert.ok(chips[0].classList.contains('done') && chips[1].classList.contains('failed'), chips.map(c => c.className).join(','));
+  const deployCells = () => [...doc.querySelectorAll('#projectRoles .cell-deploy .cell-state')];
+  assert.deepEqual(deployCells().map(c => c.textContent), ['Done', 'Failed']);
+  assert.ok(deployCells()[0].classList.contains('done') && deployCells()[1].classList.contains('failed'));
   assert.equal(doc.getElementById('projectRetry').hidden, false);
   assert.equal(doc.getElementById('projectDiagnostics').hidden, false);
+  assert.equal(doc.getElementById('projectDiagnostics').querySelector('summary').textContent, 'Details');
   assert.match(doc.getElementById('projectDiagLog').textContent, /flash locked/);
   assert.doesNotMatch(doc.getElementById('projectDiagLog').textContent, /appLoop|#include/, 'diagnostics are text, never code');
   doc.getElementById('projectRetry').click();
   await wait(150);
   assert.ok(calls.some(c => c.url === '/api/group-deployments/g1/retry' && c.method === 'POST'));
   assert.equal(doc.getElementById('projectBadge').textContent, 'Verified');
+  assert.deepEqual(deployCells().map(c => c.textContent), ['Done', 'Done'], 'the retried board recovered');
   assert.equal(doc.getElementById('projectRetry').hidden, true);
   assert.deepEqual(errors, [], errors.join(' | '));
 });
@@ -345,10 +361,10 @@ test('a failed application check is shown apart from a healthy connection', asyn
   doc.getElementById('projectFlash').click();
   await wait(150);
   assert.equal(doc.getElementById('projectBadge').textContent, 'Failed');
-  assert.match(doc.getElementById('projectConnectivity').textContent, /left: Connected[\s\S]*right: Connected/, 'the boards talk');
+  assert.deepEqual([...doc.querySelectorAll('#projectRoles .cell-link .cell-state')].map(c => c.textContent), ['Connected', 'Connected'], 'the boards talk');
   assert.match(doc.getElementById('projectApplication').textContent, /Application check failed[\s\S]*button\.pressed/);
   assert.equal(doc.getElementById('projectApplication').className, 'state error');
-  assert.match(doc.getElementById('projectVerification').textContent, /dashboard relay/);
+  assert.match(doc.getElementById('projectVerification').textContent, /paired through the dashboard/);
   assert.match(doc.getElementById('projectDiagLog').textContent, /Events: .*button\.pressed/);
   assert.equal(doc.getElementById('projectRetry').hidden, false);
   assert.deepEqual(errors, [], errors.join(' | '));
@@ -625,5 +641,52 @@ test('boards: the cards follow the registry while the multi-board flow is open, 
   doc.getElementById('modeMulti').click();
   await wait(20);
   assert.equal(dotOf(), 'dot online', 'reopening the flow catches up');
+  assert.deepEqual(errors, [], errors.join(' | '));
+});
+
+// ---------------------------------------------------------------- what a result is evidence of
+function deployingProject(devices, verification = VERIFIED) {
+  const assigned = project(1, {assignments: {left: A, right: B}});
+  return {...MODE_ROUTES, '/api/devices': devices, '/api/projects': [assigned], '/api/projects/p1': assigned,
+          '/api/projects/p1/revisions/1': revisionView(1, 'ready', 'ready', {assignments: {left: A, right: B}}),
+          '/api/projects/p1/revisions/1/deploy': {status: 202, body: {id: 'g1', group: groupView('queued', ['queued', 'queued'])}},
+          '/api/group-deployments/g1': groupView('succeeded', ['succeeded', 'succeeded'], {verification}), '/api/group-deployments': []};
+}
+
+test('status: simulated or unknown boards never read as hardware', async () => {
+  const simulated = DEVICES(1);
+  simulated.devices[0].simulated = true;
+  const a = await bootDashboard(1, {routes: deployingProject(simulated), hash: '#multi-board'});
+  a.doc.getElementById('projectList').querySelector('button').click();
+  await wait(100);
+  a.doc.getElementById('projectFlash').click();
+  await wait(200);
+  assert.equal(a.doc.getElementById('projectBadge').textContent, 'Verified');
+  assert.match(a.doc.getElementById('projectCheckedBy').textContent, /Checked by this backend with simulated boards\. Nothing here ran on hardware/);
+  const b = await bootDashboard(1, {routes: deployingProject({devices: [boardRecord(A, 'Board A', 1, '10.0.0.5')]}), hash: '#multi-board'});
+  b.doc.getElementById('projectList').querySelector('button').click();
+  await wait(100);
+  b.doc.getElementById('projectFlash').click();
+  await wait(200);
+  assert.match(b.doc.getElementById('projectCheckedBy').textContent, /not listed on this page, so this is not hardware evidence/);
+  assert.deepEqual(a.errors.concat(b.errors), []);
+});
+
+test('status: switching modes during a deployment keeps it polling and the state intact', async () => {
+  const routes = {...deployingProject(DEVICES(1)),
+                  '/api/group-deployments/g1': sequence([groupView('deploying', ['deploying', 'queued']), groupView('deploying', ['succeeded', 'deploying']),
+                                                         groupView('succeeded', ['succeeded', 'succeeded'], {verification: VERIFIED})])};
+  const {doc, errors} = await bootDashboard(1, {routes, hash: '#multi-board'});
+  doc.getElementById('projectList').querySelector('button').click();
+  await wait(100);
+  doc.getElementById('projectFlash').click();
+  await wait(12);
+  assert.equal(doc.getElementById('projectBadge').textContent, 'Deploying');
+  doc.getElementById('modeSingle').click();
+  await wait(250);
+  doc.getElementById('modeMulti').click();
+  assert.equal(doc.getElementById('projectBadge').textContent, 'Verified', 'the deployment finished while the flow was off screen');
+  assert.deepEqual([...doc.querySelectorAll('#projectRoles .cell-deploy .cell-state')].map(c => c.textContent), ['Done', 'Done']);
+  assert.deepEqual([...doc.querySelectorAll('#projectRoles .cell-link .cell-state')].map(c => c.textContent), ['Connected', 'Connected']);
   assert.deepEqual(errors, [], errors.join(' | '));
 });

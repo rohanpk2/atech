@@ -34,7 +34,7 @@ const KNOWN_IDS = new Set(['aiPrompt', 'aiBuild', 'aiStatus', 'aiBadge', 'aiSumm
   // multi-board projects (atech-projects.js): plan, build per role, assign boards, flash the project, verify
   'projectsPanel', 'projectBadge', 'projectPrompt', 'projectPlan', 'projectPreview', 'projectPreviewName', 'projectPreviewBoards',
   'projectPreviewContract', 'projectCreate', 'projectStatus', 'projectProgress', 'projectProgressBar', 'projectRoles', 'projectAssignHint',
-  'projectFlash', 'projectRetry', 'projectDeployStatus', 'projectDeployPhases', 'projectConnectivity', 'projectVerification', 'projectDiagnostics',
+  'projectFlash', 'projectRetry', 'projectDeployStatus', 'projectVerification', 'projectDiagnostics',
   'projectDiagLog', 'projectList', 'projectApplication',
   // V4: the transport choice and its requirements, the link facts per board, the hardware acceptance status
   'projectTransportHint', 'projectLinkDiag', 'projectHardwareStatus', 'sdkDocsLink',

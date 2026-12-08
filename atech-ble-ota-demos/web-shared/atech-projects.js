@@ -3,7 +3,7 @@
 // Multi-board projects panel, shared by both dashboards (MULTI_BOARD_PROJECTS.md). One prompt is
 // planned into boards, roles and a communication contract (previewed before anything is built), the
 // plan becomes a project whose role builds are followed with one bar each, boards from the registry
-// are assigned to roles, and the whole project is flashed through a group deployment whose steps,
+// are assigned to roles, and the whole project is deployed through a group deployment whose steps,
 // connectivity and verification are shown, with a retry when a board fails. Every backend call goes
 // through the builder's api() helper (same origin, dashboard key); progress is polled, never
 // streamed, so the hosted dashboard behaves the same. Nothing here shows code.
@@ -11,9 +11,9 @@
   const DEFAULT_POLL_MS = 2000;
   const BUILD_PROGRESS = {queued: 5, generating: 25, repairing: 45, compiling: 65, validating: 85, ready: 100, failed: 100};
   const BUILD_BADGES = {queued: 'Queued', generating: 'Generating', repairing: 'Repairing', compiling: 'Compiling', validating: 'Validating', ready: 'Ready', failed: 'Failed'};
-  const GROUP_BADGES = {queued: 'Flashing', deploying: 'Flashing', verifying: 'Verifying', succeeded: 'Verified', failed: 'Failed', cancelled: 'Cancelled', interrupted: 'Interrupted'};
+  const GROUP_BADGES = {queued: 'Deploying', deploying: 'Deploying', verifying: 'Verifying', succeeded: 'Verified', failed: 'Failed', cancelled: 'Cancelled', interrupted: 'Interrupted'};
   const GROUP_TONES = {queued: 'working', deploying: 'working', verifying: 'working', succeeded: 'success', failed: 'error', cancelled: 'neutral', interrupted: 'error'};
-  const STEP_LABELS = {queued: 'Queued', deploying: 'Flashing', succeeded: 'Done', failed: 'Failed', skipped: 'Skipped', cancelled: 'Cancelled', interrupted: 'Interrupted'};
+  const DEPLOY_LABELS = {queued: 'Waiting', deploying: 'Deploying', succeeded: 'Done', failed: 'Failed', skipped: 'Skipped', cancelled: 'Cancelled', interrupted: 'Interrupted'};
   const STEP_CLASSES = {queued: '', deploying: 'active', succeeded: 'done', failed: 'failed', skipped: 'failed', cancelled: 'failed', interrupted: 'failed'};
   const GROUP_RUNNING = ['queued', 'deploying', 'verifying'];
   const GROUP_RETRYABLE = ['failed', 'cancelled', 'interrupted'];
@@ -629,19 +629,31 @@
         container.replaceChildren();
         state.rows.clear();
         for (const role of roles) {
-          const row = el('div', 'project-role');
-          const head = el('div', 'project-role-head');
-          const badge = el('span', 'badge neutral', 'Queued');
-          head.append(el('strong', '', role.role), el('span', 'hint', role.description || ''), el('span', 'spacer'), badge);
+          const row = el('div', 'board-row');
+          row.dataset.role = role.role;
+          const cell = (kind, label) => { const node = el('div', `cell cell-${kind}`); node.dataset.label = label; return node; };
+          const roleCell = cell('role', 'Role');
+          const board = el('span', '', '');
+          roleCell.append(el('strong', '', role.role), board);
+          const buildCell = cell('build', 'Build');
+          const badge = el('span', 'cell-state', 'Queued');
           const bar = el('div', 'progress working');
           bar.setAttribute('role', 'progressbar');
+          bar.setAttribute('aria-label', `Build of ${role.role}`);
           bar.setAttribute('aria-valuemin', '0');
           bar.setAttribute('aria-valuemax', '100');
           bar.append(el('div'));
-          const stage = el('p', 'hint', '');
-          row.append(head, bar, stage);
+          const stage = el('span', '', '');
+          buildCell.append(badge, bar, stage);
+          const deployCell = cell('deploy', 'Deploy');
+          const deployState = el('span', 'cell-state', 'Not deployed');
+          deployCell.append(deployState);
+          const linkCell = cell('link', 'Link');
+          const linkState = el('span', 'cell-state', 'Not checked');
+          linkCell.append(linkState);
+          row.append(roleCell, buildCell, deployCell, linkCell);
           container.append(row);
-          state.rows.set(role.role, {row, badge, bar, stage});
+          state.rows.set(role.role, {row, board, badge, bar, stage, deployState, linkState});
         }
       }
       let total = 0;
@@ -656,7 +668,8 @@
         if (buildState === 'failed') failed = true;
         if (buildState !== 'ready') allReady = false;
         parts.badge.textContent = BUILD_BADGES[buildState] || 'Queued';
-        parts.badge.className = `badge ${buildState === 'ready' ? 'success' : buildState === 'failed' ? 'error' : 'working'}`;
+        parts.badge.className = `cell-state ${buildState === 'ready' ? 'done' : buildState === 'failed' ? 'failed' : 'active'}`;
+        parts.board.textContent = boardLabel((project.assignments || {})[role.role]);
         parts.bar.className = `progress ${buildState === 'ready' ? 'success' : buildState === 'failed' ? 'error' : 'working'}`;
         parts.bar.firstChild.style.width = `${percent}%`;
         parts.bar.setAttribute('aria-valuenow', String(percent));
@@ -675,6 +688,7 @@
         else if (allReady) setBadge('Built', 'success');
       }
       renderBoards();
+      renderGroupCells();
       renderFlash();
       renderSteps();
     }
@@ -719,7 +733,7 @@
             if (builds.length && builds.every(b => BUILD_FINAL.includes(b.state))) {
               state.revisionTimer = null;
               if (builds.every(b => b.state === 'ready')) {
-                setStatus(unassignedRoles().length ? 'Every application is ready. Assign a board to each role, then flash the project.' : 'Every application is ready. Flash the project when the boards are online.', 'success');
+                setStatus(unassignedRoles().length ? 'Every application is ready. Give every role a board in step 3, then deploy.' : 'Every application is ready. Deploy when the boards are online.', 'success');
               } else {
                 setStatus('A build failed. Read its row above; a new prompt starts a new revision.', 'error');
               }
@@ -732,7 +746,7 @@
       tick();
     }
 
-    // ---------------------------------------------------------------- the group deployment
+    // ---------------------------------------------------------------- the group deployment (deploy to the boards)
     async function flash() {
       if (!state.project || !state.rev) return;
       setBusy(true);
@@ -742,15 +756,15 @@
         const body = await readJson(response);
         if (response.status === 202 && body.group) {
           state.group = body.group;
-          setBadge('Flashing', 'working');
+          setBadge('Deploying', 'working');
           setStatus('', 'neutral');
-          log(`Flashing project ${state.project.name} revision ${state.rev} onto ${body.group.steps.length} board(s).`, 'PROJECT', 'neutral');
+          log(`Deploying project ${state.project.name} version ${state.rev} to ${body.group.steps.length} board(s).`, 'PROJECT', 'neutral');
           renderGroup();
           startGroupPolling();
         } else {
-          setStatus(body.error || `The project could not be flashed (HTTP ${response.status}).`, 'error');
+          setStatus(body.error || `The project could not be deployed (HTTP ${response.status}).`, 'error');
         }
-      } catch (error) { setStatus(`The project could not be flashed: ${error.message}`, 'error'); }
+      } catch (error) { setStatus(`The project could not be deployed: ${error.message}`, 'error'); }
       finally { setBusy(false); renderFlash(); }
     }
 
@@ -762,7 +776,7 @@
         const body = await readJson(response);
         if (response.status === 202 && body && body.id) {
           state.group = body;
-          setBadge('Flashing', 'working');
+          setBadge('Deploying', 'working');
           renderGroup();
           startGroupPolling();
         } else {
@@ -802,76 +816,106 @@
       } catch (_) { /* the list is a convenience */ }
     }
 
-    function connectivityLabel(board) {
-      if (!board) return ['Unknown', 'neutral'];
-      if (board.ok) return ['Connected', 'success'];
-      if (board.error) return [`Unreachable: ${board.error}`, 'error'];
-      if (board.paired && !board.connected) return ['Paired, not communicating', 'working'];
-      if (!board.paired) return ['Not paired', 'error'];
-      if (board.peer && board.peerRole == null) return [`Paired with a stranger (${board.peer})`, 'error'];
-      return [`Runs revision ${board.rev}`, 'error'];
+    // A board's name for the rows and the deployment line: the registry's name, else its id.
+    function boardLabel(deviceId) {
+      if (!deviceId) return 'no board yet';
+      const found = (devices() || []).find(d => d && d.id === deviceId);
+      return found && found.name && found.name !== found.id ? found.name : deviceId;
+    }
+
+    // What the verification said about one board's link, as a chip.
+    function linkState(board) {
+      if (!board) return ['Unknown', ''];
+      if (board.ok) return ['Connected', 'done'];
+      if (board.error) return ['Unreachable', 'failed'];
+      if (board.paired && !board.connected) return ['Paired but not talking', 'active'];
+      if (!board.paired) return ['Not paired', 'failed'];
+      if (board.peer && board.peerRole == null) return ['Stranger', 'failed'];
+      return ['Old version', 'failed'];
+    }
+
+    // The Deploy and Link cells of every row follow the group deployment; without one they rest.
+    function renderGroupCells() {
+      const group = state.group;
+      const boards = group && group.verification && group.verification.connectivity && group.verification.connectivity.boards ? group.verification.connectivity.boards : null;
+      for (const [role, parts] of state.rows) {
+        const step = group ? (group.steps || []).find(st => st.role === role) : null;
+        if (!step) {
+          parts.deployState.textContent = 'Not deployed';
+          parts.deployState.className = 'cell-state';
+          parts.linkState.textContent = 'Not checked';
+          parts.linkState.className = 'cell-state';
+          parts.linkState.removeAttribute('title');
+          continue;
+        }
+        parts.deployState.textContent = step.state === 'deploying' ? `Deploying ${step.percent || 0}%` : DEPLOY_LABELS[step.state] || step.state;
+        parts.deployState.className = `cell-state ${STEP_CLASSES[step.state] || ''}`.trim();
+        const board = boards ? boards[step.deviceId] : null;
+        const [label, cls] = boards ? linkState(board) : ['Not checked', ''];
+        parts.linkState.textContent = label;
+        parts.linkState.className = `cell-state ${cls}`.trim();
+        if (board && board.error) parts.linkState.title = board.error; else parts.linkState.removeAttribute('title');
+      }
+    }
+
+    // What the result is evidence of: the page judges from its own board list and never claims
+    // hardware when it cannot see the board.
+    function renderCheckedBy(group) {
+      const node = $('projectCheckedBy');
+      if (!group || !group.verification) { node.hidden = true; return; }
+      const known = devices() || [];
+      const records = (group.steps || []).map(step => known.find(d => d && d.id === step.deviceId) || null);
+      if (records.some(r => r && r.simulated)) node.textContent = 'Checked by this backend with simulated boards. Nothing here ran on hardware.';
+      else if (records.some(r => !r)) node.textContent = 'Checked by this backend. One or more boards are not listed on this page, so this is not hardware evidence.';
+      else node.textContent = 'Checked by this backend on your boards. This is a software check, not hardware validation.';
+      node.hidden = false;
     }
 
     function renderGroup() {
       const group = state.group;
       const status = $('projectDeployStatus');
-      const phases = $('projectDeployPhases');
-      const connectivity = $('projectConnectivity');
       const verification = $('projectVerification');
       const diagnostics = $('projectDiagnostics');
       const diagLog = $('projectDiagLog');
       $('projectRetry').hidden = !(group && GROUP_RETRYABLE.includes(group.state));
+      renderGroupCells();
+      renderCheckedBy(group);
       if (!group) {
         $('projectApplication').hidden = true;
         $('projectLinkDiag').replaceChildren();
         status.hidden = true;
-        phases.hidden = true;
-        phases.replaceChildren();
-        connectivity.hidden = true;
-        connectivity.replaceChildren();
         verification.hidden = true;
         diagnostics.hidden = true;
         diagLog.replaceChildren();
+        renderFlash();
+        renderSteps();
         return;
       }
       setBadge(GROUP_BADGES[group.state] || group.state, GROUP_TONES[group.state] || 'neutral');
       const current = group.steps.find(s => s.state === 'deploying');
+      const count = group.steps.length;
       const texts = {
-        queued: 'Queued; the first board is about to be flashed.',
-        deploying: current ? `Flashing role "${current.role}" onto ${current.deviceId}: ${current.stage || 'working'} (${current.percent || 0}%).` : 'Flashing.',
-        verifying: 'Every board flashed; checking that the boards talk to each other.',
-        succeeded: `Deployed and verified: revision ${group.rev} runs on ${group.steps.length} board${group.steps.length === 1 ? '' : 's'}.`,
+        queued: 'Queued; the first board is about to be deployed.',
+        deploying: current ? `Deploying "${current.role}" onto ${boardLabel(current.deviceId)}: ${current.stage || 'working'} (${current.percent || 0}%).` : 'Deploying.',
+        verifying: 'Every board deployed; checking that the boards talk to each other.',
+        succeeded: `Deployed and verified: version ${group.rev} runs on ${count} board${count === 1 ? '' : 's'}.`,
         failed: group.error || 'A board failed.',
-        cancelled: 'Cancelled before every board was flashed.',
-        interrupted: 'Interrupted by a backend restart; retry to resume from the board that was being flashed.',
+        cancelled: 'Cancelled before every board was deployed.',
+        interrupted: 'Interrupted by a backend restart; retry to resume from the board that was being deployed.',
       };
       status.hidden = false;
       status.textContent = texts[group.state] || group.stage || group.state;
       status.className = `state ${GROUP_TONES[group.state] || 'neutral'}`;
-      phases.hidden = false;
-      phases.replaceChildren();
-      for (const step of group.steps) {
-        const chip = el('span', STEP_CLASSES[step.state] || '', `${step.role}: ${step.state === 'deploying' ? `Flashing ${step.percent || 0}%` : STEP_LABELS[step.state] || step.state}`);
-        phases.append(chip);
-      }
       const result = group.verification;
       // Older stored groups carry propagation at the top level; newer ones report the application apart.
       const application = result ? (result.application || (result.propagation ? {ok: result.propagation.ok || result.propagation.skipped, propagation: result.propagation, events: {skipped: true}, error: result.propagation.error} : null)) : null;
       const boards = result && result.connectivity && result.connectivity.boards ? result.connectivity.boards : null;
-      connectivity.replaceChildren();
-      if (boards && Object.keys(boards).length) {
-        connectivity.hidden = false;
-        for (const step of group.steps) {
-          const [label, tone] = connectivityLabel(boards[step.deviceId]);
-          connectivity.append(el('span', `badge ${tone}`, `${step.role}: ${label}`));
-        }
-      } else connectivity.hidden = true;
       const applicationNode = $('projectApplication');
       if (result) {
         const parts = [];
         if (result.connectivity && result.connectivity.error) parts.push(`Connectivity: ${result.connectivity.error}`);
-        if (result.assistedPairing) parts.push('The boards were paired through the dashboard relay; they did not find each other on their own.');
-        else if (result.connectivity && result.connectivity.ok) parts.push('The boards found each other through project discovery.');
+        if (result.assistedPairing) parts.push('The boards were paired through the dashboard; they did not find each other on their own.');
+        else if (result.connectivity && result.connectivity.ok) parts.push('The boards found each other on their own.');
         verification.hidden = parts.length === 0;
         verification.textContent = parts.join(' ');
       } else verification.hidden = true;
@@ -892,8 +936,10 @@
       for (const step of group.steps) {
         const detail = step.error || step.lastError;
         if (detail || ['failed', 'skipped', 'cancelled', 'interrupted'].includes(step.state)) {
-          lines.push(`${step.role} on ${step.deviceId}: ${STEP_LABELS[step.state] || step.state} after ${step.attempts || 0} attempt${step.attempts === 1 ? '' : 's'}${detail ? `: ${detail}` : ''}`);
+          lines.push(`${step.role} on ${step.deviceId}: ${DEPLOY_LABELS[step.state] || step.state} after ${step.attempts || 0} attempt${step.attempts === 1 ? '' : 's'}${detail ? `: ${detail}` : ''}`);
         }
+        const board = boards ? boards[step.deviceId] : null;
+        if (board && board.error) lines.push(`${step.role} on ${step.deviceId}: unreachable: ${board.error}`);
       }
       if (group.error) lines.push(group.error);
       if (result && result.connectivity && result.connectivity.error) lines.push(`Connectivity: ${result.connectivity.error}`);
