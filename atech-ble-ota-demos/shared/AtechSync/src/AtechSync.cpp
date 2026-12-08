@@ -14,6 +14,7 @@
 // makes the pairing handshake fragile.
 #include "AtechSync.h"
 #include "AtechSyncApp.h"
+#include "EspBleLink.h"
 #include "EspNowLink.h"
 #include "GcmSealer.h"
 #include "PeerDirectory.h"
@@ -200,7 +201,8 @@ struct AtechSync::Impl : public SyncListener {
   ProjectDiscovery discovery;
   ProjectMembership membership = {};
   GcmSealer gcm;
-  SyncLink *ownedLink = nullptr;   // EspNowLink or WifiLink, chosen by the image's transport
+  SyncLink *ownedLink = nullptr;   // EspNowLink, WifiLink or EspBleLink, chosen by the image's transport
+  BleLink *bleLink = nullptr;      // the Bluetooth link, when that is the choice (it learns the project tag)
   PreferencesStorage *ownedStorage = nullptr;
   SyncLink *link = nullptr;
   FrameSealer *sealer = nullptr;
@@ -954,8 +956,16 @@ bool AtechSync::begin(const AtechSyncConfig &config) {
   }
   impl.link = config.link;
   if (!impl.link) {
-    if (config.transport && strcmp(config.transport, "wifi") == 0) impl.ownedLink = new WifiLink(config.lan, config.otaBusy);
-    else impl.ownedLink = new EspNowLink(config.lan);
+    if (config.transport && strcmp(config.transport, "ble") == 0) {
+      if (!config.server) { impl.error = F("the Bluetooth link needs the demo's GATT server (AtechSyncConfig.server)"); return false; }
+      EspBleLink *ble = new EspBleLink(config.server, config.otaBusy, config.bleAdvertisedService);
+      impl.bleLink = ble;
+      impl.ownedLink = ble;
+    } else if (config.transport && strcmp(config.transport, "wifi") == 0) {
+      impl.ownedLink = new WifiLink(config.lan, config.otaBusy);
+    } else {
+      impl.ownedLink = new EspNowLink(config.lan);
+    }
     impl.link = impl.ownedLink;
   }
   Serial.printf("[sync] link %s%s%s\n", impl.link->name(), config.transportMarker ? " " : "", config.transportMarker ? config.transportMarker : "");
@@ -979,6 +989,11 @@ bool AtechSync::begin(const AtechSyncConfig &config) {
     impl.membership.valid = false;
   }
   if (impl.membership.valid && config.projectMarker) Serial.printf("[sync] image %s\n", config.projectMarker);
+  if (impl.membership.valid && impl.bleLink) {   // the Bluetooth link tells project members from strangers by a tag derived from the group key
+    uint8_t tag[4];
+    BleLink::projectTag(impl.membership.key, tag);
+    impl.bleLink->setProject(tag, impl.membership.members);
+  }
   impl.adoptProject(millis());
   for (size_t i = 0; i < MAX_PEERS; ++i) {   // stored peers are reachable as soon as the link is
     const SyncPeer *peer = impl.engine.peer(i);

@@ -27,7 +27,7 @@ const lanHeader = readRoot('shared', 'AtechWifiLan', 'src', 'AtechWifiLan.h');
 const lan = readRoot('shared', 'AtechWifiLan', 'src', 'AtechWifiLan.cpp');
 
 assert.equal(library.name, 'AtechSync');
-assert.equal(library.version, '1.3.0');
+assert.equal(library.version, '1.4.0');
 
 // GATT status service shared with web-shared/atech-sync.js.
 for (const suffix of ['0300', '0301', '0302']) {
@@ -175,6 +175,43 @@ assert.ok(onPeerBody, 'Impl::onPeer must exist');
 assert.match(onPeerBody[0], /link->removePeer\(peer\.mac\)/, 'a removed peer leaves the link');
 assert.match(onPeerBody[0], /link->addPeer\(peer\.mac\)/, 'a new peer becomes reachable on the link');
 assert.doesNotMatch(session, /addPeer\(/, 'the session never adds link peers (sending an UNPAIR would re-add the peer being removed)');
+
+// ---- the Bluetooth LE link (V5) ----
+// EspBleLink binds the portable BleLink to the NimBLE host the demos already run: the demo's server
+// carries the sync service, the medium composes the advertisement and the scan response itself, the
+// central side is asynchronous NimBLE (no Arduino client, nothing blocks), host-task callbacks only
+// enqueue, and the wrapper selects it from the image's transport constant.
+const bleLink = read('src/EspBleLink.cpp');
+const bleLinkHeader = read('src/EspBleLink.h');
+for (const needle of ['a7ec0400-2e47-4dd2-82a4-9c2cf6eaa001', 'a7ec0401-2e47-4dd2-82a4-9c2cf6eaa001', 'a7ec0402-2e47-4dd2-82a4-9c2cf6eaa001',
+                      'ble_gatts_notify_custom(', 'ble_gattc_write_no_rsp_flat(', 'ble_gap_connect(', 'ble_gap_disc(', 'ble_gap_disc_cancel(',
+                      'ble_gattc_disc_svc_by_uuid(', 'ble_gattc_disc_all_chrs(', 'ble_gattc_disc_all_dscs(', 'ble_gattc_write_flat(', 'ble_gattc_exchange_mtu(',
+                      'ble_gap_conn_find(', 'ble_gap_terminate(', 'xQueueSend(', 'addData(', 'setAdvertisementData(', 'setScanResponseData(',   // the manufacturer field is added binary-safe (the address may hold a zero byte)
+                      'BLEDevice::setMTU(247)', 'BLE_HS_ENOMEM', 'BLE_HS_ENOTCONN']) {
+  assert.ok(bleLink.includes(needle), `EspBleLink.cpp must contain ${needle}`);
+}
+for (const forbidden of ['BLEDevice::init(', '_server->setCallbacks(', 'server->setCallbacks(', 'createClient(', 'setCustomGapHandler(', 'vTaskDelay', 'taskWait', 'xTaskCreate', 'delay(']) {
+  assert.ok(!bleLink.includes(forbidden), `EspBleLink.cpp must not use ${forbidden}`);
+}
+assert.match(bleLinkHeader, /class EspBleLink : public atech::syncproto::BleLink/, 'EspBleLink is the portable link over the NimBLE medium');
+assert.match(bleLinkHeader, /EspBleLink\(BLEServer \*server, bool \(\*otaBusy\)\(\), const char \*advertisedService\)/);
+assert.match(bleLinkHeader, /#if !defined\(CONFIG_NIMBLE_ENABLED\)\s*\n#error/, 'the link refuses a non-NimBLE host with a clear message');
+// Host-task callbacks (GAP, GATT procedures, characteristic callbacks) only enqueue.
+for (const fn of bleLink.match(/(?:static int|void) \w+::(?:on\w+|gap\w+|\w+Cb)\([^)]*\)\s*(?:override\s*)?\{[\s\S]*?\n\}/g) || []) {
+  assert.doesNotMatch(fn, /mbedtls|engine\.|Serial\.|_link->|onFrame\(/, `a host-task callback does no crypto, engine work or printing: ${fn.slice(0, 60)}`);
+}
+assert.ok((bleLink.match(/\bpost\(/g) || []).length >= 8 && (bleLink.match(/xQueueSend\(/g) || []).length >= 1,
+          'advert, connect, chunk, disconnect and the discovery steps are queued through one post()');
+assert.ok(wrapper.includes('new EspBleLink('), 'the wrapper can construct the Bluetooth link');
+assert.ok(/strcmp\(config\.transport, "ble"\) == 0/.test(wrapper), 'the image transport constant selects the Bluetooth link');
+assert.ok(wrapper.includes('"atech-ble-tag"') || wrapper.includes('BleLink::projectTag('), 'the wrapper derives the project tag from the group key');
+assert.ok(wrapper.includes('the Bluetooth link needs the demo'), 'a Bluetooth image without a server is refused with a message');
+assert.ok(header.includes('const char *bleAdvertisedService;'), 'the config carries the main\'s advertised service for the Bluetooth advertisement');
+for (const [name, main] of Object.entries(mains)) {
+  assert.ok(main.includes('getConnectedCount()'), `${name} main.cpp counts connections instead of flipping a flag per connect`);
+  assert.ok(main.includes('BLEDevice::setMTU(247)'), `${name} main.cpp prefers the 247-byte MTU`);
+  assert.ok(main.includes('syncConfig.bleAdvertisedService ='), `${name} main.cpp hands its advertised service to the sync module`);
+}
 
 // ---- project membership and discovery (2026-12-08) ----
 // A role image carries its project as build constants; the wrapper turns them into a ProjectMembership,

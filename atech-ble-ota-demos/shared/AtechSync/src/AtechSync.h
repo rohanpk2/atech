@@ -34,10 +34,14 @@ struct AtechSyncConfig {
   uint8_t projectMembers;
   const char *projectRoster;    // "role=MAC12HEX;..." the boards assigned when the image was built ("" none)
   const char *projectMarker;    // the image's "ATECH-PROJECT:<id>:<rev>:<role>" string, kept referenced for tools
-  // The link the image uses between boards: "espnow" (default) or "wifi" (UDP on the joined network);
-  // ignored when `link` is injected. transportMarker is the image's "ATECH-TRANSPORT:<kind>" string.
+  // The link the image uses between boards: "espnow" (default), "wifi" (UDP on the joined network) or
+  // "ble" (the NimBLE host, which needs `server`); ignored when `link` is injected. transportMarker is
+  // the image's "ATECH-TRANSPORT:<kind>" string.
   const char *transport;
   const char *transportMarker;
+  // The main's advertised 128-bit service UUID (demo1's OTA service), repeated in the advertisement the
+  // Bluetooth link composes beside the board's address; may be null.
+  const char *bleAdvertisedService;
 };
 
 struct AtechSyncResult {

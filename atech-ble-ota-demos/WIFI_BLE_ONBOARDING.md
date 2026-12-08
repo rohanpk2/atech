@@ -172,3 +172,13 @@ Nothing above the "Done" row was observed on hardware. The protocol was exercise
 - The locked-board path on hardware needs a cloud login first, hence Wi-Fi.
 - `String` buffers holding the password on the board are not zeroed.
 - The dashboard asks the backend for a grant only when the board reports locked; a board that was locked by another backend (a second Droplet) shows the BOOT hint, which is correct but may surprise.
+
+## Coexistence with the Bluetooth sync link (V5)
+
+A project image built for the Bluetooth LE transport runs a second GATT service (`a7ec0400`) on the
+same server and may hold a connection to a peer board as a central or a peripheral. The provisioning
+session is unaffected: the peer board never writes the provisioning characteristics, its connection
+is invisible to the dashboard's flows, and the dashboard still finds the board by its name prefix.
+The advertisement is then composed by the sync link (flags, demo1's OTA service, the board's address)
+and the name moves to the scan response; the host keeps three connections, so with two peer boards
+attached one slot stays free for the phone.

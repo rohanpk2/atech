@@ -71,7 +71,7 @@ constexpr char FIRMWARE_VERSION[] = "demo2-" ATECH_STR(ATECH_APP_VERSION) ".0.0"
 constexpr char BUILD_MARKER[] = "ATECH-BUILD:" ATECH_BUILD_ID;
 // Embedded so a flashing tool (and the simulated board) can read a role image's project off the binary.
 constexpr char PROJECT_MARKER[] = "ATECH-PROJECT:" ATECH_PROJECT_ID ":" ATECH_STR(ATECH_PROJECT_REV) ":" ATECH_PROJECT_ROLE;
-// Embedded so a flashing tool can tell which link (espnow or wifi) the image uses between boards.
+// Embedded so a flashing tool can tell which link (espnow, wifi or ble) the image uses between boards.
 constexpr char TRANSPORT_MARKER[] = "ATECH-TRANSPORT:" ATECH_PROJECT_TRANSPORT;
 // Embedded so a receiving board can refuse an image built for another board.
 constexpr char TARGET_MARKER[] = "ATECH-TARGET:" ATECH_TARGET_DEVICE_ID;
@@ -191,9 +191,11 @@ class Callbacks : public BLEServerCallbacks {
     bleServer->updateConnParams(parameters->connect.remote_bda, 0x06, 0x12, 0, 2000);
   }
 #endif
-  void onDisconnect(BLEServer *) override {
-    connected = false;
-    abortRequested = true;
+  // Several centrals may be connected (the dashboard, a peer board over the Bluetooth sync link): the
+  // flag follows the count the server keeps, which NimBLE decrements before this callback runs.
+  void onDisconnect(BLEServer *bleServer) override {
+    connected = bleServer->getConnectedCount() > 0;
+    abortRequested = !connected;
   }
 };
 
@@ -222,6 +224,7 @@ void setup() {
 
   bleDeviceName = atech::bleName(BLE_NAME_PREFIX);
   BLEDevice::init(bleDeviceName);
+  BLEDevice::setMTU(247);
   server = BLEDevice::createServer();
   server->setCallbacks(new Callbacks());
 #if ATECH_BLE_OTA_DEMO
@@ -296,6 +299,7 @@ void setup() {
   syncConfig.projectMarker = PROJECT_MARKER;
   syncConfig.transport = ATECH_PROJECT_TRANSPORT;
   syncConfig.transportMarker = TRANSPORT_MARKER;
+  syncConfig.bleAdvertisedService = nullptr;   // demo2 advertises no service of its own (a lab build's gb88 service is not repeated)
   if (!boardSync.begin(syncConfig)) {
     Serial.printf("Board sync initialization failed: %s\n", boardSync.lastError().c_str());
   }
