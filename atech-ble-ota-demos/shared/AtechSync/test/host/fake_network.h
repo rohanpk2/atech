@@ -24,6 +24,7 @@ struct FakeSocket : public atech::syncproto::DatagramSocket {
   std::deque<Datagram> inbox;
   uint32_t sentCount = 0;
   uint32_t lastToIp = 0;
+  bool refuseSends = false;   // the driver refuses every datagram (a full buffer, a dropped association)
 
   FakeSocket(FakeDatagramNetwork &network, uint32_t address, uint32_t netmask) : net(network), ip(address), mask(netmask) {}
   bool open(uint16_t p) override { if (!up) return false; opened = true; port = p; return true; }
@@ -110,7 +111,7 @@ struct FakeDatagramNetwork {
 };
 
 inline bool FakeSocket::send(uint32_t toIp, uint16_t toPort, const uint8_t *data, size_t len) {
-  if (!opened || !up) return false;
+  if (!opened || !up || refuseSends) return false;
   sentCount++;
   lastToIp = toIp;
   net.post(this, toIp, toPort, data, len);
