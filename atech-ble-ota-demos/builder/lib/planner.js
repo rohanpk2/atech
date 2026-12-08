@@ -8,34 +8,48 @@ const fs = require('node:fs');
 const path = require('node:path');
 const gpio = require('./gpio-policy');
 const {ROLE_PATTERN, LIMITS, validateContract, normalizeContract} = require('./contracts');
+const {transportIds, transportById, describeTransportsForPlanner} = require('./transports');
 
 const PLANNER_TEMPLATE = fs.readFileSync(path.join(__dirname, '..', 'prompts', 'planner.md'), 'utf8');
 const HARDWARE = /^(onboard-led|boot-button|gpio:(\d{1,2}):(led|button|pwm|analog|digital-in|digital-out))$/;
-const CONNECTION = 'esp-now';
+const CONNECTION = 'esp-now';   // the default transport
 const MAX_PROMPT = 4000;
 
 function buildPlannerPrompt({config} = {}) {
   void config;
-  return PLANNER_TEMPLATE.replace('{{GPIO_POLICY}}', gpio.describe());
+  return PLANNER_TEMPLATE.replace('{{GPIO_POLICY}}', gpio.describe()).replace('{{TRANSPORTS}}', describeTransportsForPlanner());
 }
 
-function buildPlannerMessages({prompt}) {
+// transport: the user's choice, which the plan must use; null leaves it to the planner.
+function buildPlannerMessages({prompt, transport = null}) {
+  const chosen = transport ? transportById(transport) : null;
+  const choice = chosen ? `\n\nThe user chose the ${chosen.name} connection: the manifest's \"connection\" must be \"${chosen.id}\".` : '';
   return [{
     role: 'user',
-    content: `Plan this project.\n\nRequest: """${String(prompt).trim()}"""\n\n` +
+    content: `Plan this project.\n\nRequest: """${String(prompt).trim()}"""${choice}\n\n` +
              'Return the manifest JSON: name, summary, connection, boards, contract and unsupported.',
   }];
+}
+
+// A transport preference from a caller: a registry id or nothing; anything else is the caller's error.
+function checkTransportPreference(transport) {
+  if (transport == null || transport === '') return null;
+  if (!transportById(transport)) throw new Error(`Unknown transport "${transport}"; one of ${transportIds().join(', ')}`);
+  return String(transport);
 }
 
 // What the platform can build: the connection, the board count, role slugs, demos, the hardware
 // vocabulary on permitted pins, a contract that passes the contract rules, boards that actually
 // communicate, and nothing the planner itself marked unsupported.
-function validateManifest(manifest, {config} = {}) {
+function validateManifest(manifest, {config, transport = null} = {}) {
   const errors = [];
   const push = (rule, message) => errors.push({rule, message});
+  const requested = checkTransportPreference(transport);
   if (!manifest || typeof manifest !== 'object') return {ok: false, errors: [{rule: 'shape', message: 'The plan is not an object'}]};
-  if (manifest.connection !== CONNECTION) {
-    push('connection', `Only ESP-NOW is supported as the connection between boards; the plan asked for "${manifest.connection || ''}"`);
+  if (!transportById(manifest.connection)) {
+    push('connection', `The connection between boards must be ${transportIds().join(' or ')}; the plan asked for "${manifest.connection || ''}"`);
+  } else if (requested && manifest.connection !== requested) {
+    push('connection', `The user chose ${requested} but the plan uses ${manifest.connection}`);
   }
   const boards = Array.isArray(manifest.boards) ? manifest.boards : [];
   if (boards.length < 1 || boards.length > LIMITS.maxRoles) {
@@ -72,15 +86,16 @@ function validateManifest(manifest, {config} = {}) {
   return {ok: errors.length === 0, errors};
 }
 
-async function planProject({prompt, provider, config}) {
+async function planProject({prompt, provider, config, transport = null}) {
   if (!provider || typeof provider.plan !== 'function') throw new Error('This LLM provider cannot plan projects (no plan() method)');
   const text = String(prompt ?? '').trim();
   if (!text) throw new Error('A prompt is required');
   if (text.length > MAX_PROMPT) throw new Error(`The prompt must be at most ${MAX_PROMPT} characters`);
-  const planned = await provider.plan({system: buildPlannerPrompt({config}), messages: buildPlannerMessages({prompt: text})});
+  const requested = checkTransportPreference(transport);
+  const planned = await provider.plan({system: buildPlannerPrompt({config}), messages: buildPlannerMessages({prompt: text, transport: requested})});
   const {usage = null, model = null, costUsd = null, ...manifest} = planned;
-  const check = validateManifest(manifest, {config});
+  const check = validateManifest(manifest, {config, transport: requested});
   return {ok: check.ok, manifest, errors: check.errors, usage, model, costUsd};
 }
 
-module.exports = {HARDWARE, CONNECTION, buildPlannerPrompt, buildPlannerMessages, validateManifest, planProject};
+module.exports = {HARDWARE, CONNECTION, buildPlannerPrompt, buildPlannerMessages, validateManifest, planProject, checkTransportPreference};

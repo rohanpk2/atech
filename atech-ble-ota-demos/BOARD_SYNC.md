@@ -74,6 +74,35 @@ the ESP-NOW adapter is the only link today, and a Wi-Fi or relay link would impl
 lifecycle with no change to the engine, the session or the application API. Every piece except the
 three ESP32 adapters compiles and runs on the host.
 
+### 2a. The Wi-Fi link (V4)
+
+A role image whose project uses the `wifi-lan` transport (MULTI_BOARD_PROJECTS.md section 13) runs
+`WifiLink` instead of `EspNowLink`: the portable `UdpLink` over a `WiFiUDP` socket on the station the
+board already has. Every sealed frame (unchanged: header, IV, body, GCM tag) travels in one UDP
+datagram on port 47365 inside a 16-byte envelope: magic `A7 55`, version `01`, flags, the source
+address and the destination address (the boards' station MACs, so logical identities stay the ESP-NOW
+ones). The link keeps an endpoint table (address → ip, port): a peer with a confirmed endpoint is
+reached by unicast; a peer without one, one silent for a minute, and the discovery address
+`FF:FF:FF:FF:FF:FF` go to the subnet broadcast with the destination in the envelope, and receivers
+drop datagrams not addressed to them. The envelope is not authenticated, so an endpoint is learned or
+changed only when the session reports an authenticated frame from that address
+(`SyncLink::noteAuthenticated`, called after unseal and the replay guard): a forged envelope can never
+redirect a member's traffic. When the socket (re)opens or the board's own address changes, every
+confirmed endpoint is forgotten and the hellos go to the broadcast until each peer is authenticated
+again, so a router reboot that gives every board a new lease heals within a hello interval. An
+oversized datagram is consumed, counted under `badEnvelope` and never stalls the drain. `WifiLink`
+reads `AtechWifiLan` (joined, address, transferring) and the
+Arduino `WiFi` object (address, netmask) and never changes Wi-Fi mode, credentials, the hotspot or the
+ESP-NOW radio hold; while an OTA transfer owns the board it sends nothing and keeps receiving. When
+the station drops the socket closes and `ready()` is false; when it returns, or the address changes,
+the link reports `onLinkChanged` and the sync layer re-announces. Discovery, derived pairing keys,
+the roster, incompatible revisions and the replay guard are the same code on both links. Link facts
+are in the status as `link` (`{"kind":"wifi","ip":"…","port":47365,"endpoints":n,"confirmed":n,
+"sent":n,"received":n,"broadcasts":n,"badEnvelope":n,"notForUs":n,"endpointChanges":n,
+"sendFailures":n}`; ESP-NOW reports `{"kind":"espnow","channel":n,"channelMismatch":b,
+"stationJoined":b,"sendFailures":n,"rxOverflows":n}`). Host-tested on a fake datagram network
+(`udp_link_test.cpp`, `conformance_udp_test.cpp`); nothing has run on hardware.
+
 ## 3. Wire format
 
 Frame, at most 250 bytes (ESP-NOW v1):
@@ -347,6 +376,11 @@ python3 shared/tools/two_board_harness.py --ota-build <jobId> --backend http://l
 - `--flash-bin A.bin,B.bin` writes two application images (a builder `firmware.bin` each) to the app slot
   at `0x10000` (`ota_0`) with esptool before the run, erasing otadata first so the bootloader starts that
   slot. `--flash` (PlatformIO upload of a stock environment) is unchanged.
+- `--bench` adds `bench-delivery`, `bench-latency`, `bench-memory` and `bench-reconnect` after
+  `status-paired`: 100 sets of `bench.seq` (delivery rate from A's `dropped` delta and B's final value),
+  20 round trips of `bench.ping` polled every 20 ms (p50, p95, max), both boards' `heap`/`minHeap`, and the
+  time A takes to see B back after three resets. They measure and never fail the run; the report's `bench`
+  block carries the numbers.
 - `--ota-build <jobId> --backend <url>` adds `ota-coexistence` after `counters-clean`: the backend deploys
   the build to A (`POST /api/builds/<jobId>/deploy`) while the boards are paired; A must report `paused`
   within 60 s, B must see `connected -> offline` and `-> connected` within 120 s each, and `demo.power`
@@ -406,10 +440,12 @@ Callbacks run on the application task between `appLoop()` passes and inside `wai
 
 `id, mac, channel, wifi, radio, paused, pairingOpen, pairingCode, paired, connected, peer,
 peerState (none | pairing | offline | connected), peerChannel, channelMismatch, lastAckAgoMs,
-lastSeenAgoMs, peers[{id, role, state, confirmed, channel}], project, state{key: {v, t, rev, by}},
-queued, stats{sent, acked, retries, dropped, received, duplicates, stale, rejected, forwarded,
-authFailures, unknownSenders, malformed, rxOverflows, notifyOverflows, sendFailures, discoverRejected,
-replays}`. `project` is `null` on a stock image, else `{id, rev, role, contract, members, seen,
+lastSeenAgoMs, peers[{id, role, state, confirmed, channel}], project, lastEvent, heap, minHeap, link,
+state{key: {v, t, rev, by}}, queued, stats{sent, acked, retries, dropped, received, duplicates, stale,
+rejected, forwarded, authFailures, unknownSenders, malformed, rxOverflows, notifyOverflows,
+sendFailures, discoverRejected, replays, rosterRejected, eventsRx}`. `lastEvent` is `null` or
+`{name, payload, from, agoMs}` (the last event received from a peer) and `lastEvents` the last eight of
+them, newest first; `link` is the link's diagnostics object (section 2a). `project` is `null` on a stock image, else `{id, rev, role, contract, members, seen,
 complete, incompatible: null | {peer, role, rev, contract}}`; the compact status (identity, cloud
 report) carries `project: {id, rev, role}` and the Bluetooth status `rev` and `role`. The group key
 is never part of any status.
@@ -417,7 +453,7 @@ is never part of any status.
 ### Tests
 
 ```sh
-node shared/AtechSync/sync.test.js        # host-compiled engine, support and transport contract tests (clang++)
+node shared/AtechSync/sync.test.js        # host-compiled engine, support, transport, UDP link and conformance tests (clang++)
 node shared/AtechSync/wiring.test.js      # structure: wrapper, adapters, hooks, both demos
 node shared/AtechSync/startup.test.js     # structure: deferred app start, callback registry before begin()
 python3 -I shared/tools/two_board_harness_test.py   # the hardware harness against scripted boards

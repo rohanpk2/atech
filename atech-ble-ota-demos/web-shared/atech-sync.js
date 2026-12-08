@@ -64,6 +64,10 @@
       // A role image reports its multi-board project; a stock image reports none.
       role: project ? project.role : '',
       project,
+      lastEvent: raw.lastEvent && typeof raw.lastEvent === 'object'
+        ? {name: String(raw.lastEvent.name || ''), payload: String(raw.lastEvent.payload || ''), from: String(raw.lastEvent.from || ''), agoMs: Number(raw.lastEvent.agoMs) || 0} : null,
+      link: raw.link && typeof raw.link === 'object' ? {kind: String(raw.link.kind || ''), channel: Number(raw.link.channel) || 0} : null,
+      heap: Number.isFinite(Number(raw.heap)) && raw.heap != null ? Number(raw.heap) : null,
       peers: Array.isArray(raw.peers) ? raw.peers.map(p => ({id: String(p.id || ''), state: String(p.state || 'none'), confirmed: Boolean(p.confirmed),
                                                             channel: Number(p.channel) || 0, role: String(p.role || '')})) : [],
     };

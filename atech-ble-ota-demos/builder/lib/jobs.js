@@ -13,6 +13,7 @@ const workspace = require('./workspace');
 const {buildSystemPrompt, buildMessages} = require('./generate');
 const {redactSecrets} = require('./redact');
 const {checkCodeAgainstContract, describeContractForRole, normalizeContract} = require('./contracts');
+const {transportById} = require('./transports');
 
 const STATES = ['queued', 'generating', 'compiling', 'repairing', 'validating', 'ready', 'failed'];
 const MAX_PROMPT = 4000;
@@ -49,6 +50,12 @@ function defaultReadApiHeader(config) {
   const core = fs.readFileSync(path.join(config.sharedDir, 'AtechCore', 'src', 'AtechAppApi.h'), 'utf8');
   const sync = fs.readFileSync(path.join(config.sharedDir, 'AtechSync', 'src', 'AtechSyncApp.h'), 'utf8');
   return core.trimEnd() + '\n\n// ---- AtechSyncApp.h (shared state and events with paired boards) ----\n' + sync;
+}
+
+// One line for the role's prompt: which connection the boards use (the atech::sync API is the same).
+function describeTransport(id) {
+  const t = transportById(id) || transportById('esp-now');
+  return `The boards of this project talk over ${t.name}: ${t.summary} The atech::sync API is the same on every connection; the application never names the transport.\n\n`;
 }
 
 class JobStore {
@@ -233,7 +240,7 @@ class JobStore {
     const jobDir = path.join(this.jobsDir, job.id);
     const attempts = [];
     const projectContext = job.project
-      ? describeContractForRole(normalizeContract(job.project.contract), job.project.role, (job.project.roles || []).map(r => r.role))
+      ? `${describeTransport(job.project.transport)}${describeContractForRole(normalizeContract(job.project.contract), job.project.role, (job.project.roles || []).map(r => r.role))}`
       : '';
     const system = buildSystemPrompt({demo: job.demo, apiHeader: deps.readApiHeader(config), projectContext});
     // A stock job has its code already and nobody to repair it: one attempt, no model call.
@@ -280,13 +287,15 @@ class JobStore {
                         id: job.project.id, rev: job.project.rev, role: job.project.role,
                         members: secrets && secrets.members != null ? secrets.members : (Array.isArray(job.project.roles) ? job.project.roles.length : 0),
                         contractHash: secrets ? secrets.contractHash || '' : '', groupKey: secrets ? secrets.groupKey || '' : '',
+                        roster: secrets && secrets.roster && typeof secrets.roster === 'object' ? {...secrets.roster} : {},
+                        transport: job.project.transport || 'esp-now',
                       } : null};
         const {dir, lock} = await deps.prepareWorkspace(job.demo, {code: generated.code, meta}, {config, slot: job.id});
         workspaceHeld = true;
         if (lock && !heartbeat) heartbeat = deps.holdWorkspaceLock(lock);
         const tail = [];
         let lastPush = 0;
-        const compiled = await deps.compileWorkspace(job.demo, dir, {config, onLine: line => {
+        const compiled = await deps.compileWorkspace(job.demo, dir, {config, onStart: pid => { if (heartbeat && heartbeat.setCompilerPid) heartbeat.setCompilerPid(pid); }, onLine: line => {
           tail.push(line);
           if (tail.length > LOG_TAIL_LINES) tail.shift();
           const now = Date.now();

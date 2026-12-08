@@ -33,4 +33,17 @@ assert.equal(stock.role, '');
 assert.equal(stock.project, null);
 assert.deepEqual(stock.peers, []);
 
+// Task 3 (V4): the last remote event, the link and the heap pass through; a stock status has none.
+{
+  const rich = normalizeStatus({sync: 1, id: 'ATECH-A1B2C3D4E5F6', paired: true, connected: true, peer: 'ATECH-A1B2C3D4E5F7', state: {},
+                                lastEvent: {name: 'button.pressed', payload: 'p', from: 'ATECH-A1B2C3D4E5F7', agoMs: 50}, link: {kind: 'wifi', channel: 0}, heap: 212000});
+  assert.deepEqual(rich.lastEvent, {name: 'button.pressed', payload: 'p', from: 'ATECH-A1B2C3D4E5F7', agoMs: 50});
+  assert.deepEqual(rich.link, {kind: 'wifi', channel: 0});
+  assert.equal(rich.heap, 212000);
+  const stock = normalizeStatus({sync: 1, id: 'ATECH-A1B2C3D4E5F6', paired: false, connected: false, peer: '', state: {}});
+  assert.equal(stock.lastEvent, null);
+  assert.equal(stock.link, null);
+  assert.equal(stock.heap, null);
+}
+
 console.log('Atech sync status normalizer tests passed');

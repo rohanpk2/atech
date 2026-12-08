@@ -100,20 +100,62 @@ Pass: the `ota-coexistence` step after `counters-clean`: A reports `paused` with
 `connected -> offline` and `-> connected` within 120 s each, and `demo.power` agrees on both boards
 afterwards. The report's `ota` block records the deployment id and the three timings.
 
+### Run 5: benchmarks
+
+Numbers for the stock exchange: delivery rate over 100 sets, the latency distribution of 20 round trips
+(polled every 20 ms, so the figures carry that granularity), free heap on both boards, and the
+reconnection time over three resets of board B. The resets are DTR/RTS resets, not a mains power cycle;
+a mains power cycle is done by hand and its reconnection noted in the table. The steps measure and
+never fail a run on a number.
+
+```sh
+python3 shared/tools/two_board_harness.py --bench
+```
+
+Pass: every step passes; the report's `bench` block and its Markdown line are filled in. Record
+delivery rate, p50/p95/max latency, heap and reconnection in the notes column.
+
+### Run 6: generated Wi-Fi LAN application
+
+The definition-of-done prompt with the Wi-Fi LAN transport chosen in the panel (or
+`POST /api/projects/plan {prompt, transport: "wifi-lan"}`), both boards joined to the same Wi-Fi network
+in step 1. Pass: the plan's connection is `wifi-lan`; the group deployment ends `succeeded` with each
+board's `link.kind` `wifi` in the verification; the consoles show `[sync] link wifi` and `sync status`
+reports `link.kind` `wifi` on both; `python3 shared/tools/two_board_harness.py --profile wifi
+--run-label wifi-lan` passes every step (the pairing-code steps work on the Wi-Fi link too); pressing
+BOOT on board A toggles board B's LED.
+
+### Run 7: Wi-Fi LAN under network change and OTA
+
+With the Wi-Fi LAN project of run 6 running: power-cycle the router or force a new DHCP lease for board
+B and confirm (status JSON, `link.ip` and `endpointChanges` on A) that traffic resumes without a
+re-pair; then `--ota-build <jobId> --backend <url> --run-label wifi-lan-ota` for the OTA coexistence
+step on the Wi-Fi link; then `--bench --run-label wifi-lan-bench` for the benchmark numbers of the
+Wi-Fi link next to run 5's ESP-NOW numbers.
+
 ## Results
 
 | run | status | date | report | notes |
 | --- | --- | --- | --- | --- |
-| 1. stock two-board exchange | pending | | | |
-| 2. generated two-board application | pending | | | BOOT on A toggles LED on B: not observed |
-| 3. offline exchange | pending | | | |
-| 4. OTA coexistence | pending | | | |
+| 1. stock two-board exchange | pending | | | `--run-label stock` |
+| 2. generated two-board application | pending | | | `--run-label generated`; BOOT on A toggles LED on B: not observed |
+| 3. offline exchange | pending | | | `--run-label offline` |
+| 4. OTA coexistence | pending | | | `--run-label ota` |
+| 5. benchmarks | pending | | | `--run-label bench`; delivery rate, p50/p95/max latency, heap, reconnection, mains power cycle by hand |
+| 6. generated Wi-Fi LAN application | pending | | | `--run-label wifi-lan`; BOOT on A toggles LED on B over the network: not observed |
+| 7. Wi-Fi LAN under network change and OTA | pending | | | `--run-label wifi-lan-ota`, `wifi-lan-bench`; endpoint relearning after a lease change: not observed |
+
+The dashboard's project panel shows this table's state from the reports directory
+(`GET /api/hardware-acceptance`): pass the run label to the harness so each row finds its report.
 
 ## Already proven without hardware (for orientation, not acceptance)
 
 - Host C++ tests (`node shared/AtechSync/sync.test.js`): two complete stacks on a loopback link pair
-  through project discovery, reject strangers and incompatible revisions, drop replays, survive a
-  reboot of the sealer.
+  through project discovery, reject strangers and incompatible revisions, drop replays (previous-boot
+  salts included), survive a reboot of the sealer; the UDP link on a fake datagram network learns
+  endpoints only from authenticated frames; one conformance suite (loss, duplication, reordering,
+  disconnection, strangers, incompatible revisions, address change, refused sends, divergent tables)
+  runs on both the loopback and the UDP link.
 - Backend tests (`cd builder && npm test`): the planner, project store, group deployment orchestrator
   with two simulated boards on an in-process bus (assisted pairing, propagation check, retry, abort,
   restart recovery), the dashboard structure.

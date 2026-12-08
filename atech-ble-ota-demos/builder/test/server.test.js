@@ -6,7 +6,7 @@ const path = require('node:path');
 const {JobStore} = require('../lib/jobs');
 const {createServer} = require('../server');
 const {tempConfig, GOOD_CODE, fakeProvider, fakeWorkspace, PROJECT_CONTRACT, LEFT_ROLE_CODE, RIGHT_ROLE_CODE, DOORBELL_MANIFEST,
-       DOORBELL_LEFT_CODE, DOORBELL_RIGHT_CODE} = require('./helpers');
+       DOORBELL_LEFT_CODE, DOORBELL_RIGHT_CODE, WIFI_MANIFEST} = require('./helpers');
 
 async function boot() {
   const config = tempConfig();
@@ -526,5 +526,83 @@ test('group deployment routes: deploy a revision, follow it, read the project st
     server.closeAllConnections();
     server.close();
     await f.stop();
+  }
+});
+
+test('creating from an approved manifest uses it verbatim and makes no model call', async () => {
+  const config = tempConfig();
+  const workspace = fakeWorkspace([]);
+  const provider = fakeProvider([{name: 'Left', summary: 'l', code: DOORBELL_LEFT_CODE}, {name: 'Right', summary: 'r', code: DOORBELL_RIGHT_CODE}], {plans: []});
+  const jobs = new JobStore({config, provider, deps: {prepareWorkspace: workspace.prepareWorkspace, compileWorkspace: workspace.compileWorkspace,
+                                                    releaseWorkspace: workspace.releaseWorkspace, holdWorkspaceLock: workspace.holdWorkspaceLock, readApiHeader: () => '// header'}});
+  const server = createServer({config, jobs, installer: {manifest: () => ({builds: []}), partFile: () => null, ensureBaseBuild: async () => ({dir: '/nowhere'})}});
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  const base = `http://127.0.0.1:${server.address().port}`;
+  const post = (p, body) => fetch(base + p, {method: 'POST', headers: {'content-type': 'application/json'}, body: JSON.stringify(body)});
+  try {
+    const approved = JSON.parse(JSON.stringify(DOORBELL_MANIFEST));
+    approved.boards[1].prompt = 'Show demo.power on the LED, reviewed by the user.';   // what the user saw and approved
+    const created = await post('/api/projects/plan', {manifest: approved, prompt: 'Connect two boards'});
+    assert.equal(created.status, 202);
+    const body = await created.json();
+    assert.deepEqual(body.manifest, approved, 'the approved manifest is what gets built');
+    assert.deepEqual(body.project.plan.manifest, approved);
+    assert.equal(provider.planCalls.length, 0, 'no second plan: the approved manifest is used as it is');
+    const view = await (await fetch(`${base}/api/projects/${body.project.id}/revisions/1`)).json();
+    assert.equal(view.roles.find(r => r.role === 'right').prompt, approved.boards[1].prompt);
+    const refused = await post('/api/projects/plan', {manifest: {...approved, connection: 'wifi'}, prompt: 'x'});
+    assert.equal(refused.status, 400);
+    assert.ok((await refused.json()).errors.some(e => e.rule === 'connection'), 'a tampered manifest is validated like a planned one');
+  } finally {
+    server.closeAllConnections();
+    server.close();
+  }
+});
+
+test('the transport registry is served, and a chosen transport reaches the planner and is enforced', async () => {
+  const config = tempConfig();
+  const workspace = fakeWorkspace([]);
+  const provider = fakeProvider([], {plans: [WIFI_MANIFEST, DOORBELL_MANIFEST]});
+  const jobs = new JobStore({config, provider, deps: {prepareWorkspace: workspace.prepareWorkspace, compileWorkspace: workspace.compileWorkspace,
+                                                    releaseWorkspace: workspace.releaseWorkspace, holdWorkspaceLock: workspace.holdWorkspaceLock, readApiHeader: () => '// header'}});
+  const server = createServer({config, jobs, installer: {manifest: () => ({builds: []}), partFile: () => null, ensureBaseBuild: async () => ({dir: '/nowhere'})}});
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  const base = `http://127.0.0.1:${server.address().port}`;
+  const post = (p, body) => fetch(base + p, {method: 'POST', headers: {'content-type': 'application/json'}, body: JSON.stringify(body)});
+  try {
+    const listed = await (await fetch(`${base}/api/transports`)).json();
+    assert.deepEqual(listed.map(t => t.id), ['esp-now', 'wifi-lan']);
+    assert.ok(listed[1].requirements.some(r => /same Wi-Fi network/.test(r)));
+    const preview = await post('/api/projects/plan', {prompt: 'Two boards over Wi-Fi', transport: 'wifi-lan', dryRun: true});
+    assert.equal(preview.status, 200);
+    assert.equal((await preview.json()).manifest.connection, 'wifi-lan');
+    assert.match(provider.planCalls[0].messages[0].content, /wifi-lan/);
+    const refused = await post('/api/projects/plan', {prompt: 'Two boards over Wi-Fi', transport: 'wifi-lan', dryRun: true});   // the model answered esp-now
+    assert.equal(refused.status, 400);
+    assert.ok((await refused.json()).errors.some(e => e.rule === 'connection'));
+    assert.equal((await post('/api/projects/plan', {prompt: 'x', transport: 'ble', dryRun: true})).status, 400);
+  } finally {
+    server.closeAllConnections();
+    server.close();
+  }
+});
+
+test('the hardware acceptance status is served from the reports directory', async () => {
+  const config = {...tempConfig(), hardwareReportsDir: path.join(tempConfig().buildsDir, 'reports')};
+  fs.mkdirSync(path.join(config.hardwareReportsDir, '20261210T100000Z'), {recursive: true});
+  fs.writeFileSync(path.join(config.hardwareReportsDir, '20261210T100000Z', 'report.json'),
+                   JSON.stringify({kind: 'hardware', run: 'offline', ok: true, passed: 11, failed: 0, skipped: 0, startedAt: '2026-12-10T10:00:00Z', boards: {}}));
+  const jobs = new JobStore({config, provider: fakeProvider([]), deps: {readApiHeader: () => '//'}});
+  const server = createServer({config, jobs, installer: {manifest: () => ({builds: []}), partFile: () => null, ensureBaseBuild: async () => ({dir: '/nowhere'})}});
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  const base = `http://127.0.0.1:${server.address().port}`;
+  try {
+    const status = await (await fetch(`${base}/api/hardware-acceptance`)).json();
+    assert.equal(status.pending, false);
+    assert.deepEqual(status.runs.map(r => [r.run, r.ok]), [['offline', true]]);
+    assert.ok(!('dir' in status.runs[0]) || !path.isAbsolute(status.runs[0].dir), 'no absolute server paths leave the backend');
+  } finally {
+    server.closeAllConnections();
+    server.close();
   }
 });

@@ -22,20 +22,30 @@ void SyncSession::setDiscovery(const uint8_t groupKey[KEY_BYTES], DiscoverySink 
 bool SyncSession::acceptIv(const uint8_t from[6], const uint8_t *iv) {
   uint64_t counter = 0;
   for (int i = 0; i < 8; ++i) counter |= uint64_t(iv[4 + i]) << (8 * i);
+  SeenIv *sender = nullptr;
   for (size_t i = 0; i < MAX_PEERS + 2; ++i) {
-    SeenIv &s = _seen[i];
-    if (!s.used || memcmp(s.mac, from, 6) != 0) continue;
-    if (memcmp(s.salt, iv, 4) == 0 && counter <= s.counter) return false;   // replayed, or older than one already accepted
-    memcpy(s.salt, iv, 4);
-    s.counter = counter;
+    if (_seen[i].used && memcmp(_seen[i].mac, from, 6) == 0) { sender = &_seen[i]; break; }
+  }
+  if (!sender) {
+    sender = &_seen[_seenNext];   // a new sender takes the next slot (round robin)
+    _seenNext = (_seenNext + 1) % (MAX_PEERS + 2);
+    memset(sender, 0, sizeof *sender);
+    sender->used = true;
+    memcpy(sender->mac, from, 6);
+  }
+  for (size_t k = 0; k < SALT_MARKS; ++k) {
+    SaltMark &m = sender->marks[k];
+    if (!m.used || memcmp(m.salt, iv, 4) != 0) continue;
+    if (counter <= m.counter) return false;   // replayed, or older than one already accepted under this boot
+    m.counter = counter;
     return true;
   }
-  SeenIv &s = _seen[_seenNext];   // a new sender takes the next slot (round robin)
-  _seenNext = (_seenNext + 1) % (MAX_PEERS + 2);
-  s.used = true;
-  memcpy(s.mac, from, 6);
-  memcpy(s.salt, iv, 4);
-  s.counter = counter;
+  // A salt never seen from this sender: a reboot. It takes the oldest slot; the other marks stay.
+  SaltMark &m = sender->marks[sender->next];
+  sender->next = uint8_t((sender->next + 1) % SALT_MARKS);
+  m.used = true;
+  memcpy(m.salt, iv, 4);
+  m.counter = counter;
   return true;
 }
 
@@ -80,6 +90,7 @@ void SyncSession::onFrame(const uint8_t from[6], const uint8_t *frame, size_t le
     size_t decoded = 0;
     if (!_hasDiscovery || !_discovery || !_sealer->unseal(_groupKey, frame, len, body, decoded)) { _counters.discoverRejected++; return; }
     if (!acceptIv(from, frame + 5)) { _counters.replays++; return; }   // a recorded announcement is not a member speaking
+    _link->noteAuthenticated(from);
     _discovery->onDiscover(from, body, decoded, nowMs);
     return;
   }
@@ -91,6 +102,7 @@ void SyncSession::onFrame(const uint8_t from[6], const uint8_t *frame, size_t le
   if (type == Type::PairReq && _hasDiscovery && _discovery && _discovery->pairKeyFor(from, derived) &&
       _sealer->unseal(derived, frame, len, body, decoded)) {
     if (!acceptIv(from, frame + 5)) { _counters.replays++; return; }
+    _link->noteAuthenticated(from);
     _engine.receivePairReq(from, derived, body, decoded, nowMs);
     return;
   }
@@ -105,6 +117,7 @@ void SyncSession::onFrame(const uint8_t from[6], const uint8_t *frame, size_t le
     if (!rePairing) { _counters.authFailures++; return; }
   }
   if (!acceptIv(from, frame + 5)) { _counters.replays++; return; }
+  _link->noteAuthenticated(from);   // the link may now trust where this address spoke from
   _engine.receive(from, type, body, decoded, nowMs);
 }
 

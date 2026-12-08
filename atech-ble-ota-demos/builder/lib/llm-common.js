@@ -32,7 +32,7 @@ const CONTRACT_EVENT_SCHEMA = z.object({
 const PLAN_SCHEMA = z.object({
   name: z.string().min(1).max(40).describe('Short project name'),
   summary: z.string().max(400).describe('One or two sentences on what the boards do together'),
-  connection: z.enum(['esp-now', 'wifi', 'ble', 'matter', 'mesh', 'other']).describe('How the boards talk; only esp-now can be built'),
+  connection: z.enum(['esp-now', 'wifi-lan', 'wifi', 'ble', 'matter', 'mesh', 'other']).describe('How the boards talk; esp-now and wifi-lan can be built'),
   boards: z.array(z.object({
     role: z.string().min(1).max(24), demo: z.number().int(), description: z.string().max(200),
     hardware: z.array(z.string().max(40)), prompt: z.string().min(1).max(4000),
@@ -47,7 +47,7 @@ const PLAN_JSON_SCHEMA = {
   properties: {
     name: {type: 'string', minLength: 1, maxLength: 40},
     summary: {type: 'string', maxLength: 400},
-    connection: {type: 'string', enum: ['esp-now', 'wifi', 'ble', 'matter', 'mesh', 'other']},
+    connection: {type: 'string', enum: ['esp-now', 'wifi-lan', 'wifi', 'ble', 'matter', 'mesh', 'other']},
     boards: {type: 'array', minItems: 1, maxItems: 6, items: {
       type: 'object',
       properties: {role: {type: 'string', minLength: 1, maxLength: 24}, demo: {type: 'integer'}, description: {type: 'string', maxLength: 200},

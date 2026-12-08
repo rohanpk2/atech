@@ -5,7 +5,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const {JobStore} = require('../lib/jobs');
 const {ProjectStore} = require('../lib/projects');
-const {tempConfig, fakeProvider, fakeWorkspace, DOORBELL_MANIFEST, DOORBELL_LEFT_CODE, DOORBELL_RIGHT_CODE} = require('./helpers');
+const {tempConfig, fakeProvider, fakeWorkspace, DOORBELL_MANIFEST, DOORBELL_LEFT_CODE, DOORBELL_RIGHT_CODE, WIFI_MANIFEST} = require('./helpers');
 
 const CONTRACT = {
   keys: [
@@ -197,7 +197,7 @@ test('a project has a secret group key that never leaves the store, and each rev
   const other = new ProjectStore({config, jobs}).create({name: 'Second', roles: ROLES, contract: CONTRACT});
   const otherDisk = JSON.parse(fs.readFileSync(path.join(config.buildsDir, 'projects', other.id, 'project.json'), 'utf8'));
   assert.notEqual(otherDisk.groupKey, onDisk.groupKey, 'every project gets its own key');
-  assert.deepEqual(created[0].buildSecrets, {groupKey: onDisk.groupKey, contractHash: revision.contractHash, members: 2});
+  assert.deepEqual(created[0].buildSecrets, {groupKey: onDisk.groupKey, contractHash: revision.contractHash, members: 2, roster: {left: '', right: ''}, transport: 'esp-now'});
   assert.equal(created[0].project.groupKey, undefined, 'the job context itself carries no key');
   // A project from before group keys existed gets one when the store loads it.
   delete onDisk.groupKey;
@@ -238,4 +238,67 @@ test('project.json, which holds the group key, is private to the backend user', 
   assert.equal(fs.statSync(file).mode & 0o777, 0o600);
   projects.assign(project.id, 'left', 'ATECH-A1B2C3D4E5F6');   // rewritten through the temp file: still private
   assert.equal(fs.statSync(file).mode & 0o777, 0o600);
+});
+
+// Review item: project keys never reach generated-code prompts. The fake provider records every
+// system prompt and message a role build sends.
+test('the group key never appears in any prompt a role build sends to the model', async () => {
+  const {projects, jobs, provider} = makeStores({responses: [{name: 'Left', summary: 'l', code: DOORBELL_LEFT_CODE}, {name: 'Right', summary: 'r', code: DOORBELL_RIGHT_CODE}]});
+  const {project, done} = projects.createFromManifest(DOORBELL_MANIFEST, {ownerId: 'alice', prompt: 'Connect two boards', model: 'fake-model'});
+  await done;
+  const key = projects.lookup(project.id).groupKey;
+  assert.match(key, /^[0-9a-f]{32}$/);
+  assert.ok(provider.calls.length >= 2, 'both roles were generated');
+  for (const call of provider.calls) {
+    const text = call.system + JSON.stringify(call.messages);
+    assert.ok(!text.includes(key), 'a prompt carried the group key');
+    assert.ok(!/ATECH_PROJECT_KEY/.test(text), 'a prompt named the key constant');
+  }
+  for (const id of Object.values(jobs.list().reduce((m, j) => ({...m, [j.id]: j.id}), {}))) {
+    assert.ok(!JSON.stringify(jobs.get(id)).includes(key));
+  }
+});
+
+test('a role build carries the roster of the boards assigned when the revision was created', async () => {
+  const {projects, jobs} = makeStores({responses: [{name: 'Left', summary: 'l', code: DOORBELL_LEFT_CODE}, {name: 'Right', summary: 'r', code: DOORBELL_RIGHT_CODE}]});
+  const created = projects.create({name: 'Rostered', ownerId: 'alice', roles: [{role: 'left', demo: 1}, {role: 'right', demo: 1}], contract: DOORBELL_MANIFEST.contract});
+  projects.assign(created.id, 'left', 'ATECH-A1B2C3D4E5F6');
+  const seen = [];
+  const original = jobs.create.bind(jobs);
+  jobs.create = options => { seen.push(options); return original(options); };
+  const {done} = projects.createRevision(created.id, {prompt: 'doorbell'});
+  await done;
+  assert.deepEqual(seen[0].buildSecrets.roster, {left: 'ATECH-A1B2C3D4E5F6', right: ''});
+  assert.equal(seen[0].project.roster, undefined, 'the roster travels with the build secrets, not the prompt context');
+});
+
+test('a project and its revisions carry the transport, which every role build receives', async () => {
+  const {projects, jobs} = makeStores({responses: [{name: 'Left', summary: 'l', code: DOORBELL_LEFT_CODE}, {name: 'Right', summary: 'r', code: DOORBELL_RIGHT_CODE}]});
+  const seen = [];
+  const original = jobs.create.bind(jobs);
+  jobs.create = options => { seen.push(options); return original(options); };
+  const {project, revision, done} = projects.createFromManifest(WIFI_MANIFEST, {ownerId: 'alice', prompt: 'Two boards over Wi-Fi', model: 'fake-model'});
+  await done;
+  assert.equal(project.transport, 'wifi-lan');
+  assert.equal(revision.transport, 'wifi-lan');
+  assert.equal(projects.get(project.id).revisions[0].transport, 'wifi-lan', 'the revision keeps its transport');
+  assert.equal(seen[0].project.transport, 'wifi-lan', 'the role build knows its transport (the prompt context)');
+  assert.equal(seen[0].buildSecrets.transport, 'wifi-lan');
+  const classic = projects.createFromManifest(DOORBELL_MANIFEST, {ownerId: 'alice', prompt: 'ESP-NOW doorbell'});
+  await classic.done;
+  assert.equal(classic.project.transport, 'esp-now');
+  assert.equal(projects.create({name: 'Manual', ownerId: 'alice', roles: [{role: 'left', demo: 1}, {role: 'right', demo: 1}]}).transport, 'esp-now', 'the default is ESP-NOW');
+  assert.throws(() => projects.create({name: 'Nope', ownerId: 'alice', roles: [{role: 'left', demo: 1}], transport: 'ble'}), /transport/i);
+});
+
+test('a project stored before transports existed loads as an ESP-NOW project', () => {
+  const config = tempConfig();
+  const dir = path.join(config.buildsDir, 'projects', 'abcdef012345');
+  fs.mkdirSync(dir, {recursive: true});
+  fs.writeFileSync(path.join(dir, 'project.json'), JSON.stringify({id: 'abcdef012345', name: 'Old', ownerId: null, roles: [{role: 'left', demo: 1}], contract: null,
+                                                                  assignments: {}, revisions: [{rev: 1, prompt: 'x', roles: [{role: 'left', demo: 1, prompt: 'x', deviceId: ''}], contract: null, builds: {}, createdAt: 'then'}],
+                                                                  createdAt: 'then', updatedAt: 'then', groupKey: '00112233445566778899aabbccddeeff'}));
+  const store = new ProjectStore({config});
+  assert.equal(store.get('abcdef012345').transport, 'esp-now');
+  assert.equal(store.get('abcdef012345').revisions[0].transport, 'esp-now');
 });

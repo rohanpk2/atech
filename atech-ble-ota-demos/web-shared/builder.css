@@ -222,3 +222,7 @@
 .project-item:hover { border-color: var(--border-strong); }
 .project-item.selected { border-color: var(--ink); }
 #projectStatus[hidden], #projectDeployStatus[hidden] { display: none; }
+.project-transport { display: flex; align-items: center; gap: 8px; margin-top: 8px; }
+.project-transport select { max-width: 100%; }
+.project-link-diag { margin-top: 6px; }
+

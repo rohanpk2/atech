@@ -25,7 +25,7 @@
     if (!panel || typeof api !== 'function') return null;
     const timers = win || root;
     const state = {projects: [], project: null, rev: null, revision: null, manifest: null, prompt: '', group: null, busy: false,
-                   revisionTimer: null, groupTimer: null, rows: new Map()};
+                   revisionTimer: null, groupTimer: null, rows: new Map(), transports: [], transport: 'esp-now'};
     const json = body => ({method: 'POST', headers: {'content-type': 'application/json'}, body: JSON.stringify(body)});
     const el = (tag, className, text) => {
       const node = doc.createElement(tag);
@@ -56,6 +56,61 @@
       try { return await response.json(); } catch (_) { return {}; }
     }
 
+    // ---------------------------------------------------------------- transports and hardware status
+    function transportNamed(id) {
+      const found = state.transports.find(t => t.id === id);
+      return found ? found.name : (id === 'esp-now' ? 'ESP-NOW' : id === 'wifi-lan' ? 'Wi-Fi LAN' : String(id || 'ESP-NOW'));
+    }
+
+    function renderTransportHint() {
+      const select = $('projectTransport');
+      const chosen = state.transports.find(t => t.id === select.value) || null;
+      state.transport = select.value || '';
+      $('projectTransportHint').textContent = chosen
+        ? `${chosen.name}: ${chosen.summary} Needs ${chosen.requirements.join('; ')}. ${chosen.whenToUse}`
+        : 'The planner picks the connection from your request (ESP-NOW unless the request asks for the Wi-Fi network). Choose one here to insist on it.';
+    }
+
+    async function loadTransports() {
+      const select = $('projectTransport');
+      try {
+        const response = await api('/api/transports');
+        const body = response.ok ? await readJson(response) : null;
+        state.transports = Array.isArray(body) ? body.filter(t => t && t.id) : [];
+      } catch (_) { state.transports = []; }
+      const options = state.transports.length ? state.transports : [{id: 'esp-now', name: 'ESP-NOW'}];
+      select.replaceChildren();
+      const any = el('option', '', 'Let the planner choose');
+      any.value = '';
+      select.append(any);
+      for (const t of options) {
+        const option = el('option', '', t.name);
+        option.value = t.id;
+        select.append(option);
+      }
+      select.value = '';
+      renderTransportHint();
+    }
+
+    // Hardware acceptance is the physical two-board runs' record, never a simulated result.
+    async function loadHardwareStatus() {
+      const node = $('projectHardwareStatus');
+      try {
+        const response = await api('/api/hardware-acceptance');
+        if (!response.ok) { node.hidden = true; return; }
+        const status = await readJson(response);
+        node.hidden = false;
+        if (status.pending || !Array.isArray(status.runs) || !status.runs.length) {
+          node.textContent = 'Hardware acceptance: pending. No two-board run has been recorded yet; every result above comes from this backend and its simulated boards until one is.';
+          node.className = 'hint';
+          return;
+        }
+        const parts = status.runs.map(r => `${r.run}: ${r.skipped ? 'skipped' : r.ok ? 'pass' : 'fail'}${r.startedAt ? ` (${String(r.startedAt).slice(0, 10)})` : ''}`);
+        node.textContent = `Hardware acceptance on two boards: ${parts.join('; ')}.`;
+        node.className = 'hint';
+      } catch (_) { node.hidden = true; }
+    }
+
     // ---------------------------------------------------------------- the plan
     function renderPreview(manifest, errors = []) {
       const preview = $('projectPreview');
@@ -74,7 +129,7 @@
         const chips = el('div', 'project-chips');
         for (const item of board.hardware || []) chips.append(el('span', 'chip', item));
         if (!(board.hardware || []).length) chips.append(el('span', 'hint', 'no hardware beyond the board itself'));
-        row.append(chips, el('span', 'hint', `Board ${index + 1} of ${manifest.boards.length}, Demo ${board.demo}, over ${manifest.connection === 'esp-now' ? 'ESP-NOW' : manifest.connection}`));
+        row.append(chips, el('span', 'hint', `Board ${index + 1} of ${manifest.boards.length}, Demo ${board.demo}, over ${transportNamed(manifest.connection)}`));
         boards.append(row);
       });
       const keys = manifest.contract && Array.isArray(manifest.contract.keys) ? manifest.contract.keys : [];
@@ -121,7 +176,8 @@
       setBadge('Planning', 'working');
       setStatus('Planning the boards, their roles and what they share.', 'working');
       try {
-        const response = await api('/api/projects/plan', json({prompt, dryRun: true}));
+        const chosenTransport = state.transport || $('projectTransport').value || '';
+        const response = await api('/api/projects/plan', json(chosenTransport ? {prompt, dryRun: true, transport: chosenTransport} : {prompt, dryRun: true}));
         const body = await readJson(response);
         if (response.ok && body.manifest) {
           state.manifest = body.manifest;
@@ -146,11 +202,13 @@
     async function create() {
       const prompt = state.prompt || $('projectPrompt').value.trim();
       if (!prompt) { setStatus('Plan the project first.', 'error'); return; }
+      if (!state.manifest) { setStatus('Plan the project first, then create what the plan shows.', 'error'); return; }
       setBusy(true);
       setBadge('Building', 'working');
       setStatus('Creating the project and generating each board\'s application.', 'working');
       try {
-        const response = await api('/api/projects/plan', json({prompt}));
+        // The manifest the user reviewed is what gets built: no second plan.
+        const response = await api('/api/projects/plan', json({manifest: state.manifest, prompt}));
         const body = await readJson(response);
         if (response.status === 202 && body.project) {
           adopt(body.project, body.rev, body.manifest || state.manifest);
@@ -197,9 +255,14 @@
       return state.revision && state.revision.builds ? state.revision.builds[role] || null : null;
     }
 
+    // A Wi-Fi LAN project needs every board on a Wi-Fi network: a board that reports none is marked.
     function deviceOptions(role) {
+      const wifiProject = Boolean(state.project && state.project.transport === 'wifi-lan');
       const list = (devices() || []).filter(d => d && d.id && d.paired !== false && (!d.demo || !role.demo || Number(d.demo) === Number(role.demo)));
-      return list.map(d => ({value: d.id, label: `${d.name && d.name !== d.id ? `${d.name} (${d.id})` : d.id}${d.online ? '' : ', offline'}`}));
+      return list.map(d => {
+        const offWifi = wifiProject && d.identity && d.identity.wifi && d.identity.wifi.connected === false;
+        return {value: d.id, label: `${d.name && d.name !== d.id ? `${d.name} (${d.id})` : d.id}${d.online ? '' : ', offline'}${offWifi ? ', not on Wi-Fi' : ''}`};
+      });
     }
 
     function fillSelect(select, role) {
@@ -446,6 +509,8 @@
       const diagLog = $('projectDiagLog');
       $('projectRetry').hidden = !(group && GROUP_RETRYABLE.includes(group.state));
       if (!group) {
+        $('projectApplication').hidden = true;
+        $('projectLinkDiag').replaceChildren();
         status.hidden = true;
         phases.hidden = true;
         phases.replaceChildren();
@@ -477,6 +542,8 @@
         phases.append(chip);
       }
       const result = group.verification;
+      // Older stored groups carry propagation at the top level; newer ones report the application apart.
+      const application = result ? (result.application || (result.propagation ? {ok: result.propagation.ok || result.propagation.skipped, propagation: result.propagation, events: {skipped: true}, error: result.propagation.error} : null)) : null;
       const boards = result && result.connectivity && result.connectivity.boards ? result.connectivity.boards : null;
       connectivity.replaceChildren();
       if (boards && Object.keys(boards).length) {
@@ -486,18 +553,28 @@
           connectivity.append(el('span', `badge ${tone}`, `${step.role}: ${label}`));
         }
       } else connectivity.hidden = true;
+      const applicationNode = $('projectApplication');
       if (result) {
         const parts = [];
-        const propagation = result.propagation || {};
-        if (propagation.ok && !propagation.skipped) parts.push(`${propagation.key} travelled from ${propagation.from} to ${propagation.to} in ${propagation.ms} ms.`);
-        else if (propagation.skipped) parts.push(`No state check: ${propagation.reason || 'nothing to check'}.`);
-        else if (propagation.error) parts.push(`State did not propagate: ${propagation.error}`);
-        if (result.connectivity && result.connectivity.error) parts.push(`Pairing: ${result.connectivity.error}`);
+        if (result.connectivity && result.connectivity.error) parts.push(`Connectivity: ${result.connectivity.error}`);
         if (result.assistedPairing) parts.push('The boards were paired through the dashboard relay; they did not find each other on their own.');
         else if (result.connectivity && result.connectivity.ok) parts.push('The boards found each other through project discovery.');
         verification.hidden = parts.length === 0;
         verification.textContent = parts.join(' ');
       } else verification.hidden = true;
+      if (application) {
+        const parts = [];
+        const propagation = application.propagation || {};
+        const events = application.events || {};
+        if (propagation.ok && !propagation.skipped) parts.push(`${propagation.key} travelled from ${propagation.from} to ${propagation.to} in ${propagation.ms} ms.`);
+        else if (propagation.error) parts.push(`State did not propagate: ${propagation.error}`);
+        if (events.ok && !events.skipped) parts.push(`Event ${events.name} reached ${events.to} from ${events.from} in ${events.ms} ms.`);
+        else if (events.error) parts.push(`Event not seen: ${events.error}`);
+        if (propagation.skipped && events.skipped) parts.push('Nothing to check: the boards share no state and no event.');
+        applicationNode.hidden = false;
+        applicationNode.textContent = `Application ${application.ok ? 'verified' : 'check failed'}: ${parts.join(' ')}`;
+        applicationNode.className = `state ${application.ok ? 'success' : 'error'}`;
+      } else applicationNode.hidden = true;
       const lines = [];
       for (const step of group.steps) {
         const detail = step.error || step.lastError;
@@ -508,10 +585,25 @@
       if (group.error) lines.push(group.error);
       if (result && result.connectivity && result.connectivity.error) lines.push(`Connectivity: ${result.connectivity.error}`);
       if (result && result.connectivity && result.connectivity.assistError) lines.push(`Assisted pairing: ${result.connectivity.assistError}`);
-      if (result && result.propagation && result.propagation.error) lines.push(`Propagation: ${result.propagation.error}`);
+      if (application && application.propagation && application.propagation.error) lines.push(`Propagation: ${application.propagation.error}`);
+      if (application && application.events && application.events.error) lines.push(`Events: ${application.events.error}`);
       diagLog.replaceChildren();
       for (const line of lines) diagLog.append(el('div', '', line));
-      diagnostics.hidden = lines.length === 0;
+      // The link facts each board reported during verification (what connection it is on).
+      const linkDiag = $('projectLinkDiag');
+      linkDiag.replaceChildren();
+      const linkLines = [];
+      for (const step of group.steps) {
+        const board = boards ? boards[step.deviceId] : null;
+        if (!board || !board.link || !board.link.kind) continue;
+        const facts = [`${board.link.kind} link`];
+        if (board.link.ip) facts.push(`address ${board.link.ip}`);
+        if (board.link.channel) facts.push(`channel ${board.link.channel}`);
+        linkLines.push(`${step.role} (${step.deviceId}): ${facts.join(', ')}`);
+      }
+      for (const warning of Array.isArray(group.warnings) ? group.warnings : []) linkLines.push(`Note: ${warning}`);
+      for (const line of linkLines) linkDiag.append(el('div', '', line));
+      diagnostics.hidden = lines.length === 0 && linkLines.length === 0;
       renderFlash();
     }
 
@@ -574,6 +666,7 @@
       if (status !== 200 && status !== 0) setStatus(`The project service answered HTTP ${status}.`, 'error');
     }
 
+    $('projectTransport').addEventListener('change', renderTransportHint);
     $('projectPlan').addEventListener('click', () => { plan(); });
     $('projectCreate').addEventListener('click', () => { create(); });
     $('projectFlash').addEventListener('click', () => { flash(); });
@@ -584,7 +677,7 @@
     setBadge('Idle', 'neutral');
     setStatus('', 'neutral');
     renderGroup();
-    start();
+    start().then(() => { if (!panel.hidden) { loadTransports(); loadHardwareStatus(); } });
     return {state, refresh: refreshList, select, plan, create, flash, retry};
   }
 

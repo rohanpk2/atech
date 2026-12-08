@@ -16,18 +16,25 @@ const LIMITS = Object.freeze({maxValue: 96, maxName: 32, maxPayload: 96, maxKeys
 const PAIRING_OPS = new Set(['code', 'pair', 'unpair']);
 const OPS = new Set(['code', 'pair', 'unpair', 'set', 'toggle', 'event', 'status']);
 
-function createSyncBus({delayMs = 3, lossRate = 0} = {}) {
+// kind: what the simulated medium stands for ('espnow' | 'wifi'); lossRate, duplicateRate and reorderMs
+// inject the faults a real medium has.
+function createSyncBus({delayMs = 3, lossRate = 0, duplicateRate = 0, reorderMs = 0, kind = 'espnow'} = {}) {
   const nodes = new Map();
   const bus = {
-    nodes, partition: false, delayMs, lossRate, delivered: 0, dropped: 0,
+    nodes, kind, partition: false, delayMs, lossRate, duplicateRate, reorderMs, delivered: 0, dropped: 0, duplicated: 0,
     attach(mac, node) { nodes.set(mac, node); },
     detach(mac) { nodes.delete(mac); },
     send(from, to, message) {
       if (bus.partition || (bus.lossRate && Math.random() < bus.lossRate)) { bus.dropped++; return; }
       const target = nodes.get(to);
       if (!target) return;
-      const copy = JSON.parse(JSON.stringify(message));
-      setTimeout(() => { if (nodes.get(to) === target) { bus.delivered++; target.receive(from, copy); } }, bus.delayMs);
+      const copies = bus.duplicateRate && Math.random() < bus.duplicateRate ? 2 : 1;
+      if (copies === 2) bus.duplicated++;
+      for (let c = 0; c < copies; c++) {
+        const copy = JSON.parse(JSON.stringify(message));
+        const delay = bus.delayMs + (bus.reorderMs ? Math.floor(Math.random() * bus.reorderMs) : 0);
+        setTimeout(() => { if (nodes.get(to) === target) { bus.delivered++; target.receive(from, copy); } }, delay);
+      }
     },
   };
   return bus;
@@ -59,12 +66,22 @@ function compareVersion(revA, writerA, revB, writerB) {
   return writerA > writerB ? 1 : writerA < writerB ? -1 : 0;
 }
 
+// dropEvents: the node acknowledges remote events but never records or forwards them (a receiver whose
+// application is deaf, for the verification tests). project: {id, rev, role} the board reports (a role
+// image); link: 'espnow' | 'wifi'.
+// chatter: {name, payload, everyMs} makes the node's "application" emit that event periodically, like a
+// generated application that publishes a reading.
 function createFakeSync({id, bus, helloMs = 3000, timeoutMs = 8000, retryMs = 150, pairWindowMs = 600000, pairReqMs = 1000, tickMs = 20,
-                         now = Date.now, log = () => {}} = {}) {
+                         now = Date.now, log = () => {}, dropEvents = false, project = null, link = 'espnow', chatter = null} = {}) {
   if (!bus) throw new Error('createFakeSync needs a bus');
   const mac = String(id).replace(/^ATECH-/, '').toUpperCase();
   const toId = m => `ATECH-${m}`;
-  const stats = {sent: 0, acked: 0, retries: 0, dropped: 0, received: 0, duplicates: 0, stale: 0, rejected: 0, forwarded: 0, authFailures: 0, unknownSenders: 0};
+  const stats = {sent: 0, acked: 0, retries: 0, dropped: 0, received: 0, duplicates: 0, stale: 0, rejected: 0, forwarded: 0, authFailures: 0, unknownSenders: 0, eventsRx: 0};
+  let membership = project && project.id ? {id: String(project.id).toUpperCase(), rev: Number(project.rev) || 0, role: String(project.role || '')} : null;
+  let linkKind = String(link || 'espnow');
+  let lastEvent = null;    // {name, payload, from, atMs} of the last remote event
+  const recentEvents = [];  // newest first, at most 8, like the firmware's status
+  let lastChatterMs = 0;
   const peers = [];            // {mac, key, channel, confirmed, state, lastRxMs, lastAckMs, lastTxMs, nextPairMs, pairAttempts, nonce, dedupe, digestMisses}
   const store = new Map();     // key -> {type, value, revision, writer}
   const queue = [];            // {peer, type, msgId, body, attempts, nextAt, key}
@@ -201,6 +218,11 @@ function createFakeSync({id, bus, helloMs = 3000, timeoutMs = 8000, retryMs = 15
       case 'event': {
         if (seen(peer, message.msgId)) { stats.duplicates++; transmit(peer, 'eventAck', {ackOf: message.msgId}); break; }
         transmit(peer, 'eventAck', {ackOf: message.msgId});
+        if (dropEvents) break;   // a deaf application: acknowledged, never seen
+        stats.eventsRx++;
+        lastEvent = {name: message.name, payload: message.payload || '', from: toId(peer.mac), atMs: now()};
+        recentEvents.unshift(lastEvent);
+        if (recentEvents.length > 8) recentEvents.pop();
         node.events.push({name: message.name, payload: message.payload || '', source: toId(peer.mac), remote: true});
         for (const other of peers) if (other.mac !== peer.mac && other.confirmed) { enqueue(other.mac, 'event', {name: message.name, payload: message.payload}); stats.forwarded++; }
         break;
@@ -343,6 +365,10 @@ function createFakeSync({id, bus, helloMs = 3000, timeoutMs = 8000, retryMs = 15
       peerState: first ? first.state : 'none', peerChannel: first ? first.channel || 0 : 0, channelMismatch: false,
       lastAckAgoMs: first && first.lastAckMs ? t - first.lastAckMs : -1, lastSeenAgoMs: first && first.lastRxMs ? t - first.lastRxMs : -1,
       peers: peers.map(p => ({id: toId(p.mac), state: p.state, confirmed: Boolean(p.confirmed), channel: p.channel || 0})),
+      project: membership ? {...membership} : null,
+      lastEvent: lastEvent ? {name: lastEvent.name, payload: lastEvent.payload, from: lastEvent.from, agoMs: t - lastEvent.atMs} : null,
+      lastEvents: recentEvents.map(e => ({name: e.name, payload: e.payload, from: e.from, agoMs: t - e.atMs})),
+      heap: 200000, minHeap: 180000, link: {kind: linkKind, channel},
       state, queued: queue.length, stats: {...stats},
     };
   }
@@ -369,7 +395,8 @@ function createFakeSync({id, bus, helloMs = 3000, timeoutMs = 8000, retryMs = 15
     const state = {};
     for (const [key, e] of store) state[key] = e.value;
     return {paired: Boolean(first), connected: Boolean(first && first.state === 'connected'), peer: first ? toId(first.mac) : '',
-            peerState: first ? first.state : 'none', code: pairingOpen() ? pairingCode : '', state};
+            peerState: first ? first.state : 'none', code: pairingOpen() ? pairingCode : '', state,
+            project: membership ? {...membership} : null, link: {kind: linkKind}};
   }
 
   Object.assign(node, {
@@ -377,7 +404,21 @@ function createFakeSync({id, bus, helloMs = 3000, timeoutMs = 8000, retryMs = 15
     get: key => { const e = store.get(key); return e ? {type: e.type, value: e.value, revision: e.revision, writer: toId(e.writer)} : null; },
     set: (key, value, type) => setLocal(key, type || inferType(String(value)), String(value)),
     onChange: fn => { listeners.push(fn); return () => listeners.splice(listeners.indexOf(fn), 1); },
-    start() { if (timer) return; bus.attach(mac, node); timer = setInterval(tick, tickMs); timer.unref(); },
+    setProject: p => { membership = p && p.id ? {id: String(p.id).toUpperCase(), rev: Number(p.rev) || 0, role: String(p.role || '')} : null; },
+    setLink: kind => { linkKind = String(kind || 'espnow'); },
+    get lastEvent() { return lastEvent; },
+    start() {
+      if (timer) return;
+      bus.attach(mac, node);
+      timer = setInterval(() => {
+        tick();
+        if (chatter && chatter.name && now() - lastChatterMs >= (chatter.everyMs || 100)) {
+          lastChatterMs = now();
+          command(`op=event&name=${encodeURIComponent(chatter.name)}&payload=${encodeURIComponent(`${chatter.payload || 'tick'}-${lastChatterMs}`)}`, true);
+        }
+      }, tickMs);
+      timer.unref();
+    },
     stop() { if (timer) clearInterval(timer); timer = null; bus.detach(mac); },
   });
   return node;

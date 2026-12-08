@@ -19,6 +19,7 @@
 #include "PeerDirectory.h"
 #include "PreferencesStorage.h"
 #include "ProjectDiscovery.h"
+#include "WifiLink.h"
 #include "SyncAppBridge.h"
 #include "SyncEngine.h"
 #include "SyncPersistence.h"
@@ -199,7 +200,7 @@ struct AtechSync::Impl : public SyncListener {
   ProjectDiscovery discovery;
   ProjectMembership membership = {};
   GcmSealer gcm;
-  EspNowLink *ownedLink = nullptr;
+  SyncLink *ownedLink = nullptr;   // EspNowLink or WifiLink, chosen by the image's transport
   PreferencesStorage *ownedStorage = nullptr;
   SyncLink *link = nullptr;
   FrameSealer *sealer = nullptr;
@@ -233,6 +234,19 @@ struct AtechSync::Impl : public SyncListener {
   char peerIds[MAX_PEERS][PEER_ID_CAP];
   char peerRoles[MAX_PEERS][PEER_ID_CAP];
   volatile size_t peerIdCount = 0;
+  // The last events received from peers, newest first in the status (the application check of a group
+  // deployment looks for its probe among them, so a chattering application cannot hide it).
+  static constexpr size_t RECENT_EVENTS = 8;
+  struct RecentEvent {
+    char name[MAX_NAME + 1];
+    char payload[MAX_PAYLOAD + 1];
+    uint8_t from[6];
+    uint32_t atMs;
+  };
+  RecentEvent recentEvents[RECENT_EVENTS] = {};
+  uint8_t recentNext = 0;
+  uint8_t recentCount = 0;
+  uint32_t eventsRx = 0;
 
   Impl() : session(engine), engine(session, *this), persistence(engine), discovery(engine, session, directory) {
     memset(line, 0, sizeof(line));
@@ -335,6 +349,18 @@ struct AtechSync::Impl : public SyncListener {
   }
 
   void onEvent(const EventInfo &event) override {
+    if (event.remote) {
+      ++eventsRx;
+      RecentEvent &slot = recentEvents[recentNext];
+      recentNext = uint8_t((recentNext + 1) % RECENT_EVENTS);
+      if (recentCount < RECENT_EVENTS) ++recentCount;
+      strncpy(slot.name, event.name, MAX_NAME);
+      slot.name[MAX_NAME] = 0;
+      strncpy(slot.payload, event.payload, MAX_PAYLOAD);
+      slot.payload[MAX_PAYLOAD] = 0;
+      memcpy(slot.from, event.source, 6);
+      slot.atMs = millis();
+    }
     Notification n = {};
     n.kind = 1;
     n.remote = event.remote;
@@ -416,6 +442,17 @@ struct AtechSync::Impl : public SyncListener {
     } else if (stored) {
       storage->remove(SyncPersistence::PROJECT_KEY);
     }
+  }
+
+  String recentEventJson(const RecentEvent &e, uint32_t now) {
+    String json;
+    json.reserve(160);
+    json += F("{\"name\":\""); json += jsonEscape(e.name);
+    json += F("\",\"payload\":\""); json += jsonEscape(e.payload);
+    json += F("\",\"from\":\""); json += idString(e.from);
+    json += F("\",\"agoMs\":"); json += String(now - e.atMs);
+    json += '}';
+    return json;
   }
 
   // The project part of the status: null on a stock image.
@@ -610,6 +647,19 @@ struct AtechSync::Impl : public SyncListener {
       json += '}';
     }
     json += F("],\"project\":"); json += projectJson();
+    json += F(",\"lastEvent\":");
+    if (!recentCount) json += F("null"); else json += recentEventJson(recentEvents[(recentNext + RECENT_EVENTS - 1) % RECENT_EVENTS], now);
+    json += F(",\"lastEvents\":[");
+    for (uint8_t i = 0; i < recentCount; ++i) {   // newest first
+      if (i) json += ',';
+      json += recentEventJson(recentEvents[(recentNext + RECENT_EVENTS - 1 - i) % RECENT_EVENTS], now);
+    }
+    json += ']';
+    json += F(",\"heap\":"); json += String(ESP.getFreeHeap());
+    json += F(",\"minHeap\":"); json += String(ESP.getMinFreeHeap());
+    char diag[256];
+    if (!link || !link->diagnostics(diag, sizeof diag)) strcpy(diag, "{}");
+    json += F(",\"link\":"); json += diag;
     json += F(",\"state\":{");
     const SyncStore &store = engine.store();
     for (size_t i = 0; i < store.count(); ++i) {
@@ -639,6 +689,10 @@ struct AtechSync::Impl : public SyncListener {
     json += F(",\"rxOverflows\":"); json += String(radio.rxOverflows);
     json += F(",\"notifyOverflows\":"); json += String(notifyOverflows);
     json += F(",\"sendFailures\":"); json += String(counters.sendFailures);
+    json += F(",\"discoverRejected\":"); json += String(counters.discoverRejected);
+    json += F(",\"replays\":"); json += String(counters.replays);
+    json += F(",\"rosterRejected\":"); json += String(discovery.rosterRejected());
+    json += F(",\"eventsRx\":"); json += String(eventsRx);
     json += F("}}");
     return json;
   }
@@ -707,6 +761,7 @@ struct AtechSync::Impl : public SyncListener {
       json += F(",\"role\":\""); json += jsonEscape(membership.role);
       json += F("\"}");
     }
+    json += F(",\"link\":{\"kind\":\""); json += link ? link->name() : "none"; json += F("\"}");
     json += F(",\"state\":{");
     const SyncStore &store = engine.store();
     for (size_t i = 0; i < store.count(); ++i) {
@@ -898,9 +953,11 @@ bool AtechSync::begin(const AtechSyncConfig &config) {
   }
   impl.link = config.link;
   if (!impl.link) {
-    impl.ownedLink = new EspNowLink(config.lan);
+    if (config.transport && strcmp(config.transport, "wifi") == 0) impl.ownedLink = new WifiLink(config.lan, config.otaBusy);
+    else impl.ownedLink = new EspNowLink(config.lan);
     impl.link = impl.ownedLink;
   }
+  Serial.printf("[sync] link %s%s%s\n", impl.link->name(), config.transportMarker ? " " : "", config.transportMarker ? config.transportMarker : "");
   impl.session.attach(*impl.sealer, *impl.link);
   impl.session.setClock(clockMillis);
   if (!impl.link->begin(impl.session, millis())) { impl.error = F("Could not start the sync link"); return false; }
@@ -913,6 +970,11 @@ bool AtechSync::begin(const AtechSyncConfig &config) {
   ProjectMembership::parse(config.projectId ? config.projectId : "", config.projectRev, config.projectRole ? config.projectRole : "",
                            config.projectKey ? config.projectKey : "", config.contractHash ? config.contractHash : "",
                            config.projectMembers, impl.membership);
+  if (impl.membership.valid && !ProjectMembership::parseRoster(config.projectRoster ? config.projectRoster : "", impl.membership)) {
+    Serial.println(F("[sync] project roster malformed; this image runs without project discovery"));
+    impl.membership.valid = false;
+  }
+  if (impl.membership.valid && config.projectMarker) Serial.printf("[sync] image %s\n", config.projectMarker);
   impl.adoptProject(millis());
   for (size_t i = 0; i < MAX_PEERS; ++i) {   // stored peers are reachable as soon as the link is
     const SyncPeer *peer = impl.engine.peer(i);

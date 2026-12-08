@@ -39,8 +39,16 @@ function fakeFetch(routes, calls = []) {
   };
 }
 
-function manifest(demo) {
-  return {name: 'Doorbell', summary: 'A button board rings a light board over ESP-NOW.', connection: 'esp-now',
+const TRANSPORTS = [
+  {id: 'esp-now', name: 'ESP-NOW', requiresWifi: false, maxBoards: 4, pairing: 'discovery', summary: 'Boards talk directly over the radio.',
+   requirements: ['boards within radio range of each other', 'no router needed'], whenToUse: 'The default.'},
+  {id: 'wifi-lan', name: 'Wi-Fi LAN', requiresWifi: true, maxBoards: 4, pairing: 'discovery', summary: 'Boards talk over the Wi-Fi network they are joined to.',
+   requirements: ['every board joined to the same Wi-Fi network', 'the network allows UDP broadcast between its clients'], whenToUse: 'When the boards are spread over a house.'},
+];
+const HARDWARE_PENDING = {pending: true, runs: []};
+
+function manifest(demo, connection = 'esp-now') {
+  return {name: 'Doorbell', summary: 'A button board rings a light board over ESP-NOW.', connection,
           boards: [{role: 'left', demo, description: 'the button board', hardware: ['boot-button', 'onboard-led'], prompt: 'p1'},
                    {role: 'right', demo, description: 'the light board', hardware: ['onboard-led'], prompt: 'p2'}],
           contract: {keys: [{key: 'demo.power', type: 'bool', description: 'the light', writers: ['left'], readers: ['right']}],
@@ -68,8 +76,18 @@ const VERIFIED = {
     [A]: {role: 'left', ok: true, paired: true, connected: true, peer: B, peerRole: 'right', rev: 1, error: null},
     [B]: {role: 'right', ok: true, paired: true, connected: true, peer: A, peerRole: 'left', rev: 1, error: null},
   }},
-  propagation: {ok: true, skipped: false, key: 'demo.power', from: 'left', to: 'right', ms: 140, value: 'true', error: null},
+  application: {ok: true, error: null,
+                propagation: {ok: true, skipped: false, key: 'demo.power', from: 'left', to: 'right', ms: 140, value: 'true', error: null},
+                events: {ok: true, skipped: false, name: 'button.pressed', from: 'left', to: 'right', ms: 90, payload: 'verify-1', error: null}},
   assistedPairing: false, verifiedAt: '2026-12-08T00:00:10Z',
+};
+const APPLICATION_FAILED = {
+  connectivity: VERIFIED.connectivity,
+  application: {ok: false, error: 'ATECH-A1B2C3D4E5F7 did not report event button.pressed from left within 15000 ms',
+                propagation: {ok: true, skipped: true, reason: 'no key', key: null, from: null, to: null, ms: null, error: null},
+                events: {ok: false, skipped: false, name: 'button.pressed', from: 'left', to: 'right', ms: 15000, payload: 'verify-2',
+                         error: 'ATECH-A1B2C3D4E5F7 did not report event button.pressed from left within 15000 ms'}},
+  assistedPairing: true, verifiedAt: '2026-12-08T00:00:20Z',
 };
 
 function groupView(state, [left, right], extra = {}) {
@@ -126,6 +144,8 @@ for (const demo of [1, 2]) {
     const base = project(demo);
     const assigned = project(demo, {assignments: {left: A, right: B}});
     const routes = {
+      '/api/transports': TRANSPORTS,
+      '/api/hardware-acceptance': HARDWARE_PENDING,
       '/api/devices': DEVICES(demo),
       '/api/projects': [],
       '/api/projects/plan': (init, body) => (body && body.dryRun
@@ -142,6 +162,16 @@ for (const demo of [1, 2]) {
     const {doc, errors, window} = await bootDashboard(demo, {routes, calls});
     assert.deepEqual(errors, [], errors.join(' | '));
     assert.equal(doc.getElementById('projectsPanel').hidden, false, 'the backend has project routes, so the panel shows');
+    const transport = doc.getElementById('projectTransport');
+    assert.deepEqual([...transport.options].map(o => o.value), ['', 'esp-now', 'wifi-lan'], 'the planner chooses unless the user insists');
+    assert.equal(transport.value, '');
+    assert.match(doc.getElementById('projectTransportHint').textContent, /planner/i);
+    transport.value = 'esp-now';
+    transport.dispatchEvent(new window.Event('change'));
+    assert.match(doc.getElementById('projectTransportHint').textContent, /radio range/);
+    transport.value = '';
+    transport.dispatchEvent(new window.Event('change'));
+    assert.match(doc.getElementById('projectHardwareStatus').textContent, /pending/i);
 
     doc.getElementById('projectPrompt').value = PROMPT;
     doc.getElementById('projectPlan').click();
@@ -151,6 +181,7 @@ for (const demo of [1, 2]) {
     assert.equal(planCalls[0].method, 'POST');
     assert.equal(planCalls[0].body.dryRun, true);
     assert.equal(planCalls[0].body.prompt, PROMPT);
+    assert.equal(planCalls[0].body.transport, undefined, 'no insistence: the request decides the transport');
     assert.equal(doc.getElementById('projectPreview').hidden, false);
     assert.match(doc.getElementById('projectPreviewName').textContent, /Doorbell/);
     assert.equal(doc.querySelectorAll('#projectPreviewBoards .project-board').length, 2);
@@ -165,6 +196,8 @@ for (const demo of [1, 2]) {
     const createCall = calls.filter(c => c.url === '/api/projects/plan')[1];
     assert.ok(createCall, 'Create posts the plan route again');
     assert.equal(createCall.body.dryRun, undefined);
+    assert.deepEqual(createCall.body.manifest, manifest(demo), 'Create sends the manifest the user previewed, not a second plan');
+    assert.equal(calls.filter(c => c.url === '/api/projects/plan').length, 2);
     assert.equal(doc.querySelectorAll('#projectRoles .project-role').length, 2);
     assert.equal(doc.getElementById('projectBadge').textContent, 'Building');
     await wait(250);
@@ -198,8 +231,11 @@ for (const demo of [1, 2]) {
     assert.match(doc.getElementById('projectDeployStatus').textContent, /verified/i);
     assert.equal(doc.getElementById('projectConnectivity').hidden, false);
     assert.match(doc.getElementById('projectConnectivity').textContent, /left[\s\S]*Connected[\s\S]*right[\s\S]*Connected/);
-    assert.match(doc.getElementById('projectVerification').textContent, /demo\.power[\s\S]*left[\s\S]*right[\s\S]*140 ms/);
+    assert.match(doc.getElementById('projectApplication').textContent, /Application verified[\s\S]*demo\.power[\s\S]*left[\s\S]*right[\s\S]*140 ms/);
+    assert.match(doc.getElementById('projectApplication').textContent, /button\.pressed[\s\S]*90 ms/);
+    assert.equal(doc.getElementById('projectApplication').className, 'state success');
     assert.match(doc.getElementById('projectVerification').textContent, /found each other/);
+    assert.doesNotMatch(doc.getElementById('projectVerification').textContent, /demo\.power/, 'connectivity and application are reported apart');
     assert.equal(doc.getElementById('projectBadge').textContent, 'Verified');
     assert.equal(doc.getElementById('projectRetry').hidden, true);
     const polls = calls.filter(c => c.url === '/api/group-deployments/g1').length;
@@ -250,11 +286,94 @@ test('an existing project is listed and selectable; a failed group shows diagnos
   assert.deepEqual(errors, [], errors.join(' | '));
 });
 
+test('a failed application check is shown apart from a healthy connection', async () => {
+  const calls = [];
+  const assigned = project(1, {assignments: {left: A, right: B}});
+  const routes = {
+    '/api/devices': DEVICES(1),
+    '/api/projects': [assigned],
+    '/api/projects/p1': assigned,
+    '/api/projects/p1/revisions/1': revisionView(1, 'ready', 'ready', {assignments: {left: A, right: B}}),
+    '/api/projects/p1/revisions/1/deploy': {status: 202, body: {id: 'g1', group: groupView('queued', ['queued', 'queued'])}},
+    '/api/group-deployments/g1': groupView('failed', ['succeeded', 'succeeded'], {verification: APPLICATION_FAILED, failure: 'application',
+                                                                                 error: 'Deployed and connected, but the application check failed: event not seen'}),
+    '/api/group-deployments': [],
+  };
+  const {doc, errors} = await bootDashboard(1, {routes, calls});
+  doc.getElementById('projectList').querySelector('button').click();
+  await wait(100);
+  doc.getElementById('projectFlash').click();
+  await wait(150);
+  assert.equal(doc.getElementById('projectBadge').textContent, 'Failed');
+  assert.match(doc.getElementById('projectConnectivity').textContent, /left: Connected[\s\S]*right: Connected/, 'the boards talk');
+  assert.match(doc.getElementById('projectApplication').textContent, /Application check failed[\s\S]*button\.pressed/);
+  assert.equal(doc.getElementById('projectApplication').className, 'state error');
+  assert.match(doc.getElementById('projectVerification').textContent, /dashboard relay/);
+  assert.match(doc.getElementById('projectDiagLog').textContent, /Events: .*button\.pressed/);
+  assert.equal(doc.getElementById('projectRetry').hidden, false);
+  assert.deepEqual(errors, [], errors.join(' | '));
+});
+
 test('a backend without project routes keeps the panel hidden and says nothing', async () => {
   const calls = [];
   const {doc, errors} = await bootDashboard(2, {routes: {}, calls});
   assert.equal(doc.getElementById('projectsPanel').hidden, true);
   assert.ok(calls.some(c => c.url === '/api/projects'), 'the panel asked once');
   assert.doesNotMatch(doc.getElementById('log').textContent, /project/i, 'a missing feature is not an error to show');
+  assert.deepEqual(errors, [], errors.join(' | '));
+});
+
+test('a Wi-Fi LAN project: the choice reaches the planner, the preview names the connection, boards off Wi-Fi are marked, link facts are listed', async () => {
+  const calls = [];
+  const devices = DEVICES(1);
+  devices.devices[1].identity.wifi.connected = false;
+  devices.devices[1].identity.wifi.ip = '';
+  const wifi = manifest(1, 'wifi-lan');
+  const base = project(1, {transport: 'wifi-lan', plan: {prompt: PROMPT, manifest: wifi, model: 'm', plannedAt: 'now'}});
+  const assigned = project(1, {transport: 'wifi-lan', assignments: {left: A, right: B}});
+  const VERIFIED_WIFI = JSON.parse(JSON.stringify(VERIFIED));
+  VERIFIED_WIFI.connectivity.boards[A].link = {kind: 'wifi', ip: '10.0.0.5', channel: 0};
+  VERIFIED_WIFI.connectivity.boards[B].link = {kind: 'wifi', ip: '10.0.0.6', channel: 0};
+  const routes = {
+    '/api/transports': TRANSPORTS,
+    '/api/hardware-acceptance': {pending: false, runs: [{run: 'stock', ok: true, skipped: false, startedAt: '2026-12-10T10:00:00Z', passed: 11, failed: 0, boards: {A, B}},
+                                                     {run: 'wifi-lan', ok: false, skipped: false, startedAt: '2026-12-11T10:00:00Z', passed: 4, failed: 1, boards: {A, B}}]},
+    '/api/devices': devices,
+    '/api/projects': [],
+    '/api/projects/plan': (init, body) => (body && body.dryRun ? {manifest: wifi, model: 'm'} : {status: 202, body: {project: base, rev: 1, builds: {left: 'j1', right: 'j2'}, manifest: wifi}}),
+    '/api/projects/p1': base,
+    '/api/projects/p1/revisions/1': revisionView(1, 'ready', 'ready'),
+    '/api/projects/p1/assign': () => assigned,
+    '/api/projects/p1/revisions/1/deploy': {status: 202, body: {id: 'g1', group: groupView('queued', ['queued', 'queued'], {transport: 'wifi-lan', warnings: []})}},
+    '/api/group-deployments/g1': groupView('succeeded', ['succeeded', 'succeeded'], {transport: 'wifi-lan', warnings: [], verification: VERIFIED_WIFI}),
+    '/api/group-deployments': [],
+  };
+  const {doc, errors, window} = await bootDashboard(1, {routes, calls});
+  assert.match(doc.getElementById('projectHardwareStatus').textContent, /stock: pass[\s\S]*wifi-lan: fail/i);
+  const transport = doc.getElementById('projectTransport');
+  transport.value = 'wifi-lan';
+  transport.dispatchEvent(new window.Event('change'));
+  assert.match(doc.getElementById('projectTransportHint').textContent, /same Wi-Fi network/);
+  doc.getElementById('projectPrompt').value = PROMPT;
+  doc.getElementById('projectPlan').click();
+  await wait(60);
+  assert.equal(calls.find(c => c.url === '/api/projects/plan').body.transport, 'wifi-lan');
+  assert.match(doc.getElementById('projectPreviewBoards').textContent, /over Wi-Fi LAN/);
+  doc.getElementById('projectCreate').click();
+  await wait(150);
+  const selects = doc.querySelectorAll('#projectRoles select');
+  const labels = [...selects[0].options].map(o => o.textContent);
+  assert.ok(labels.some(l => /Board B.*not on Wi-Fi/.test(l)), labels.join(' | '));
+  assert.ok(labels.some(l => /Board A/.test(l) && !/not on Wi-Fi/.test(l)));
+  selects[0].value = A;
+  selects[0].dispatchEvent(new window.Event('change'));
+  await wait(60);
+  doc.getElementById('projectFlash').click();
+  await wait(200);
+  assert.equal(doc.getElementById('projectBadge').textContent, 'Verified');
+  const diag = doc.getElementById('projectLinkDiag').textContent;
+  assert.match(diag, /left[\s\S]*wifi[\s\S]*10\.0\.0\.5/);
+  assert.match(diag, /right[\s\S]*wifi[\s\S]*10\.0\.0\.6/);
+  assert.equal(doc.getElementById('projectDiagnostics').hidden, false, 'link facts open the diagnostics');
   assert.deepEqual(errors, [], errors.join(' | '));
 });

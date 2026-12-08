@@ -137,5 +137,8 @@ void appSetup() { atech::sync::onChange(onChange); atech::sync::onEvent(onEvent)
 void appLoop() { if (atech::sync::getBool("demo.power", false)) led.set(0, 40, 0); else led.off(); atech::sync::wait(200); }
 `;
 
+// The same doorbell over the boards' Wi-Fi network instead of ESP-NOW.
+const WIFI_MANIFEST = {...JSON.parse(JSON.stringify(DOORBELL_MANIFEST)), name: 'Wi-Fi doorbell', connection: 'wifi-lan'};
+
 module.exports = {tempConfig, syntheticFirmware, GOOD_CODE, BAD_PIN_CODE, fakeProvider, fakeWorkspace, PROJECT_CONTRACT, LEFT_ROLE_CODE, RIGHT_ROLE_CODE,
-                  DOORBELL_MANIFEST, DOORBELL_LEFT_CODE, DOORBELL_RIGHT_CODE};
+                  DOORBELL_MANIFEST, DOORBELL_LEFT_CODE, DOORBELL_RIGHT_CODE, WIFI_MANIFEST};

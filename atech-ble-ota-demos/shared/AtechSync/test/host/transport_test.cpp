@@ -581,6 +581,115 @@ static void a_manually_paired_pair_that_joins_a_project_learns_roles() {
   CHECK(a.discovery.complete() && b.discovery.complete());
 }
 
+// Release review 0.4: a frame recorded under a peer's previous boot salt must stay a replay after that
+// peer rebooted (the old guard took any unknown salt for a reboot and accepted it).
+static void a_frame_from_a_previous_boot_is_a_replay_after_the_reboot() {
+  LinkBus bus;
+  Stack a(bus, MAC_A, 11), b(bus, MAC_B, 22);
+  run({&a, &b}, 50);
+  pairStacks(a, b);
+  const size_t postedBefore = bus.posted.size();
+  CHECK(a.engine.set("demo.power", ValueType::Bool, "true", g_now));
+  run({&a, &b}, 500);
+  std::vector<uint8_t> oldBootFrame;
+  for (size_t i = postedBefore; i < bus.posted.size(); ++i) {
+    if (bus.posted[i].size() > 3 && bus.posted[i][3] == static_cast<uint8_t>(Type::State)) { oldBootFrame = bus.posted[i]; break; }
+  }
+  CHECK(!oldBootFrame.empty());
+  a.sealer.reboot();                     // A reboots: a new salt, the counter starts over
+  a.engine.forceHello();
+  run({&a, &b}, 1000);
+  CHECK(connectedTo(b, MAC_A));
+  const uint32_t received = b.engine.stats().received;
+  const uint32_t replays = b.session.counters().replays;
+  b.link.deliver(MAC_A, oldBootFrame);   // an attacker replays the frame from A's previous boot
+  run({&a, &b}, 100);
+  CHECK_EQ(b.session.counters().replays, replays + 1);
+  CHECK_EQ(b.engine.stats().received, received);
+  CHECK(a.engine.set("demo.power", ValueType::Bool, "false", g_now));   // live traffic still flows
+  run({&a, &b}, 1000);
+  const SyncEntry *e = b.engine.get("demo.power");
+  CHECK(e && std::strcmp(e->value, "false") == 0);
+}
+
+// Release review 0.3: the roster baked into a role image pins roles to boards; a member of the project
+// (it holds the group key) still cannot claim another member's role or join under an unlisted address.
+static ProjectMembership rosteredMember(const char *role, uint8_t members = 2) {
+  ProjectMembership m = member(role, 1, GROUP1, 0x1234ABCDu, members);
+  CHECK(ProjectMembership::parseRoster("left=A1B2C3D4E5F6;right=A1B2C3D4E5F7", m));
+  return m;
+}
+
+static void a_member_claiming_another_members_role_is_rejected() {
+  LinkBus bus;
+  Stack a(bus, MAC_A, 11), b(bus, MAC_B, 22), c(bus, MAC_C, 33);
+  a.join(rosteredMember("left"));
+  b.join(rosteredMember("right"));
+  c.join(rosteredMember("left"));        // C holds the key and claims A's role
+  run({&a, &b, &c}, 50);
+  run({&a, &b, &c}, 8000);
+  CHECK(connectedTo(a, MAC_B) && connectedTo(b, MAC_A));
+  CHECK(b.engine.peerFor(MAC_C) == nullptr);
+  CHECK(a.engine.peerFor(MAC_C) == nullptr);
+  CHECK_STR(b.directory.roleFor(MAC_C), "");
+  CHECK(b.discovery.rosterRejected() >= 1);
+  CHECK(a.discovery.rosterRejected() >= 1);
+  CHECK_STR(b.directory.roleFor(MAC_A), "left");
+}
+
+static void a_complete_roster_refuses_an_unlisted_address() {
+  LinkBus bus;
+  Stack b(bus, MAC_B, 22);
+  b.join(rosteredMember("right"));
+  uint8_t key[KEY_BYTES];
+  CHECK(!b.discovery.pairKeyFor(MAC_C, key));   // not in the roster of a two-member project
+  CHECK(b.discovery.pairKeyFor(MAC_A, key));
+  ProjectMembership open = member("right", 1, GROUP1, 0x1234ABCDu, 3);   // three members, roster names two: open
+  CHECK(ProjectMembership::parseRoster("left=A1B2C3D4E5F6;right=A1B2C3D4E5F7", open));
+  Stack d(bus, MAC_A, 44);
+  d.join(open);
+  CHECK(d.discovery.pairKeyFor(MAC_C, key));
+}
+
+// Review finding: the salt history treated any unknown salt as a reboot and made it current, so one
+// recorded frame from a boot that had left the history silenced the live peer until it rebooted again.
+// The guard keeps a high-water mark per salt instead; the live salt is never displaced.
+static void a_frame_from_an_evicted_boot_salt_never_silences_the_live_peer() {
+  LinkBus bus;
+  Stack a(bus, MAC_A, 11), b(bus, MAC_B, 22);
+  run({&a, &b}, 50);
+  pairStacks(a, b);
+  const size_t postedBefore = bus.posted.size();
+  CHECK(a.engine.set("demo.power", ValueType::Bool, "true", g_now));
+  run({&a, &b}, 500);
+  std::vector<uint8_t> oldBootFrame;
+  for (size_t i = postedBefore; i < bus.posted.size(); ++i) {
+    if (bus.posted[i].size() > 3 && bus.posted[i][3] == static_cast<uint8_t>(Type::State)) { oldBootFrame = bus.posted[i]; break; }
+  }
+  CHECK(!oldBootFrame.empty());
+  for (int boot = 0; boot < 6; ++boot) {   // six boots later the frame's salt has left any small history
+    a.sealer.reboot();
+    a.engine.forceHello();
+    run({&a, &b}, 1500);
+  }
+  CHECK(connectedTo(b, MAC_A));
+  b.link.deliver(MAC_A, oldBootFrame);     // an attacker replays the frame from A's first boot
+  run({&a, &b}, 100);
+  CHECK(a.engine.set("demo.power", ValueType::Bool, "false", g_now));   // the live peer must still be heard
+  run({&a, &b}, 2000);
+  const SyncEntry *e = b.engine.get("demo.power");
+  CHECK(e && std::strcmp(e->value, "false") == 0);
+  run({&a, &b}, 15000);
+  CHECK(connectedTo(b, MAC_A));            // and never counted as gone
+  CHECK(b.session.counters().replays <= 1u);
+  b.link.deliver(MAC_A, oldBootFrame);     // replaying it again changes nothing either
+  run({&a, &b}, 100);
+  CHECK(a.engine.set("demo.power", ValueType::Bool, "true", g_now));
+  run({&a, &b}, 2000);
+  e = b.engine.get("demo.power");
+  CHECK(e && std::strcmp(e->value, "true") == 0);
+}
+
 int main() {
   RUN(loopback_link_satisfies_the_link_contract);
   RUN(fake_sealer_satisfies_the_sealer_contract);
@@ -598,5 +707,9 @@ int main() {
   RUN(a_manual_code_keeps_working_on_a_role_image);
   RUN(a_replayed_discover_is_dropped);
   RUN(a_manually_paired_pair_that_joins_a_project_learns_roles);
+  RUN(a_frame_from_a_previous_boot_is_a_replay_after_the_reboot);
+  RUN(a_member_claiming_another_members_role_is_rejected);
+  RUN(a_complete_roster_refuses_an_unlisted_address);
+  RUN(a_frame_from_an_evicted_boot_salt_never_silences_the_live_peer);
   return report("transport_test");
 }

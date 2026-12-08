@@ -349,6 +349,24 @@ static void membership_parses_its_hex_fields_and_refuses_bad_ones() {
   CHECK(!m.valid);
 }
 
+static void membership_parses_a_roster_and_refuses_a_malformed_one() {
+  ProjectMembership m{};
+  CHECK(ProjectMembership::parse("A1B2C3D4E5F6", 3, "left", KEY1_HEX, "DEADBEEF", 2, m));
+  CHECK(ProjectMembership::parseRoster("left=A1B2C3D4E5F6;right=a1b2c3d4e5f7", m));
+  CHECK_EQ(m.rosterCount, 2u);
+  CHECK_STR(m.roster[0].role, "left");
+  CHECK_EQ(m.roster[1].mac[5], 0xF7);
+  CHECK(m.rosterComplete());
+  CHECK(ProjectMembership::parseRoster("", m));          // no roster: nothing pinned
+  CHECK_EQ(m.rosterCount, 0u);
+  CHECK(!m.rosterComplete());
+  CHECK(!ProjectMembership::parseRoster("left=A1B2", m));                  // short address
+  CHECK(!ProjectMembership::parseRoster("=A1B2C3D4E5F6", m));             // no role
+  CHECK(!ProjectMembership::parseRoster("left=A1B2C3D4E5F6;left=A1B2C3D4E5F7", m));   // a role twice
+  CHECK(!ProjectMembership::parseRoster("a=A1B2C3D4E5F6;b=A1B2C3D4E5F7;c=A1B2C3D4E5F8;d=A1B2C3D4E5F9;e=A1B2C3D4E5FA", m));   // more than MAX_PEERS
+  CHECK_EQ(m.rosterCount, 0u);   // a refused roster leaves nothing pinned
+}
+
 static void discover_body_round_trips_and_keeps_its_limits() {
   ProjectMembership m;
   CHECK(ProjectMembership::parse("A1B2C3D4E5F6", 3, "left", KEY1_HEX, "DEADBEEF", 2, m));
@@ -425,6 +443,7 @@ int main() {
   RUN(sha256_and_hmac_known_answers);
   RUN(derive_pair_key_is_symmetric_and_bound_to_the_group_key);
   RUN(membership_parses_its_hex_fields_and_refuses_bad_ones);
+  RUN(membership_parses_a_roster_and_refuses_a_malformed_one);
   RUN(discover_body_round_trips_and_keeps_its_limits);
   RUN(directory_binds_roles_beside_ids);
   RUN(persistence_project_record_round_trip);

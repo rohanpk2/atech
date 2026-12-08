@@ -14,6 +14,7 @@ const path = require('node:path');
 const crypto = require('node:crypto');
 const {loadConfig} = require('./config');
 const {DEFAULT_PORT} = require('./devices');
+const {transportById, firmwareIdFor} = require('./transports');
 
 const DEFAULTS = Object.freeze({stepTimeoutMs: 300000, discoveryWaitMs: 60000, pairAssistAfterMs: 20000, propagationTimeoutMs: 15000, pollMs: 250,
                                 attempts: 3, retryDelaysMs: [2000, 5000], keep: 50});
@@ -144,6 +145,11 @@ class GroupDeploymentStore {
     if (job.deviceId !== deviceId) {   // the image's ATECH-TARGET names another board: the board would refuse it
       throw new Error(`The build of role "${role.role}" was built for ${job.deviceId || 'no board'}, not ${deviceId}; rebuild the revision after reassigning`);
     }
+    const expectedTransport = revision.transport || project.transport || 'esp-now';
+    const builtTransport = job.project && job.project.transport ? job.project.transport : 'esp-now';
+    if (builtTransport !== expectedTransport) {
+      throw new Error(`Role "${role.role}" build uses ${builtTransport}, the revision uses ${expectedTransport}; rebuild the revision`);
+    }
     const record = this.devices.get(deviceId);
     if (!record) throw new Error(`Role "${role.role}" is assigned to ${deviceId}, which this backend does not know; find and pair it first`);
     if (!record.secret) throw new Error(`${deviceId} (role "${role.role}") is not paired; enter its OTA authorization code first`);
@@ -170,13 +176,42 @@ class GroupDeploymentStore {
       return {...checked, transport: null, deploymentId: null, state: 'queued', stage: 'Queued', attempts: 0, error: null, lastError: null,
               identityVerified: false, percent: 0, startedAt: null, finishedAt: null};
     });
+    const transport = revision.transport || project.transport || 'esp-now';
+    const warnings = this.checkNetwork(steps, transport);
     const now = this.iso();
-    const group = {id: crypto.randomBytes(5).toString('hex'), projectId: project.id, projectName: project.name, rev: revision.rev,
-                   ownerId: ownerId == null ? null : String(ownerId), state: 'queued', stage: 'Queued', steps, verification: null, error: null,
+    const group = {id: crypto.randomBytes(5).toString('hex'), projectId: project.id, projectName: project.name, rev: revision.rev, transport,
+                   ownerId: ownerId == null ? null : String(ownerId), state: 'queued', stage: 'Queued', steps, warnings, verification: null, failure: null, error: null,
                    abortRequested: false, createdAt: now, updatedAt: now, startedAt: null, finishedAt: null};
     this.groups.set(group.id, group);
     this.persist();
     return this.snapshot(group);
+  }
+
+  // What a transport needs of the boards before a flash. Wi-Fi LAN: every board reports a joined
+  // station, and boards whose addresses are known share one /24 network; a board whose address is not
+  // known (it only reports to the cloud) passes with a warning, since the network cannot be compared.
+  checkNetwork(steps, transport) {
+    const spec = transportById(transport);
+    const warnings = [];
+    if (!spec || !spec.requiresWifi) return warnings;
+    const known = [];
+    for (const step of steps) {
+      const described = this.devices.describe(step.deviceId);
+      const wifi = described && described.identity && described.identity.wifi ? described.identity.wifi : null;
+      if (!wifi || !wifi.connected) {
+        throw new Error(`${step.deviceId} (role "${step.role}") is not on a Wi-Fi network; join it in step 1 before a ${spec.name} deployment`);
+      }
+      const ip = String(wifi.ip || '');
+      if (/^\d+\.\d+\.\d+\.\d+$/.test(ip)) known.push({deviceId: step.deviceId, ip});
+      else warnings.push(`${step.deviceId} (role "${step.role}") reports no address, so its network could not be compared with the other boards'`);
+    }
+    for (const other of known.slice(1)) {
+      const first = known[0];
+      if (first.ip.split('.').slice(0, 3).join('.') !== other.ip.split('.').slice(0, 3).join('.')) {
+        throw new Error(`${first.deviceId} (${first.ip}) and ${other.deviceId} (${other.ip}) are on different networks; a ${spec.name} project needs one network`);
+      }
+    }
+    return warnings;
   }
 
   run(id) {
@@ -204,7 +239,7 @@ class GroupDeploymentStore {
                              identityVerified: false, percent: 0, startedAt: null, finishedAt: null});
       }
     }
-    this.update(group, {state: 'queued', stage: 'Queued for retry', error: null, abortRequested: false, verification: null, finishedAt: null});
+    this.update(group, {state: 'queued', stage: 'Queued for retry', error: null, abortRequested: false, verification: null, failure: null, finishedAt: null});
     return this.run(group.id);
   }
 
@@ -259,13 +294,13 @@ class GroupDeploymentStore {
     this.update(group, {state: 'verifying', stage: 'Verifying that the boards talk to each other'});
     const verification = await this.verify(group, revision);
     if (group.abortRequested) { this.cancelRemaining(group); return; }
-    if (verification.connectivity.ok && (verification.propagation.ok || verification.propagation.skipped)) {
-      this.projects.recordActive(project.id, {rev: group.rev, groupId: group.id});
-      this.finish(group, 'succeeded', null, {verification});
+    if (!verification.connectivity.ok) {
+      this.finish(group, 'failed', `Deployed, but the boards did not pair: ${verification.connectivity.error}`, {verification, failure: 'connectivity', stage: 'Connectivity check failed'});
+    } else if (!verification.application.ok) {
+      this.finish(group, 'failed', `Deployed and connected, but the application check failed: ${verification.application.error}`, {verification, failure: 'application', stage: 'Application check failed'});
     } else {
-      const why = verification.connectivity.ok ? `state did not propagate (${verification.propagation.error})`
-                                               : `the boards did not pair (${verification.connectivity.error})`;
-      this.finish(group, 'failed', `Deployed, but ${why}`, {verification, stage: 'Verification failed'});
+      this.projects.recordActive(project.id, {rev: group.rev, groupId: group.id});
+      this.finish(group, 'succeeded', null, {verification, failure: null});
     }
   }
 
@@ -281,6 +316,7 @@ class GroupDeploymentStore {
         if (fresh.deviceId !== step.deviceId || fresh.jobId !== step.jobId) {
           throw new Error(`Role "${step.role}" was reassigned or rebuilt after this deployment was created; create a new one`);
         }
+        this.checkNetwork([step], group.transport || revision.transport || project.transport || 'esp-now');
         const reach = await this.reach(step);
         if (!reach.identity || reach.identity.id !== step.deviceId) throw new Error(`${step.deviceId} answered as ${reach.identity ? reach.identity.id : 'nobody'}`);
         if (Number(reach.identity.demo) !== Number(step.demo)) throw new Error(`This build is for Demo ${step.demo}; ${step.deviceId} runs Demo ${reach.identity.demo}`);
@@ -386,7 +422,7 @@ class GroupDeploymentStore {
   // A board's sync report, normalized: from a live probe when it is on the LAN, else its last
   // cloud report. State values are strings whatever form the report used.
   async syncStatus(deviceId) {
-    const none = error => ({paired: false, connected: false, peer: '', peers: null, rev: null, state: {}, error});
+    const none = error => ({paired: false, connected: false, peer: '', peers: null, project: null, link: null, lastEvent: null, lastEvents: [], state: {}, error});
     try {
       const record = this.devices.get(deviceId);
       let sync = null;
@@ -401,25 +437,53 @@ class GroupDeploymentStore {
       }
       const state = {};
       for (const [key, entry] of Object.entries(sync.state || {})) state[key] = entry && typeof entry === 'object' ? String(entry.v) : String(entry);
-      const rev = sync.project && typeof sync.project === 'object' ? Number(sync.project.rev) || null : Number(sync.rev) || null;
+      const project = sync.project && typeof sync.project === 'object' && sync.project.id
+        ? {id: String(sync.project.id).toUpperCase(), rev: Number(sync.project.rev) || 0, role: String(sync.project.role || '')} : null;
+      const toEvent = e => (e && typeof e === 'object' ? {name: String(e.name || ''), payload: String(e.payload || ''), from: String(e.from || ''), agoMs: Number(e.agoMs) || 0} : null);
+      const lastEvent = toEvent(sync.lastEvent);
+      // The recent events, newest first: older firmware reports only the last one.
+      const lastEvents = Array.isArray(sync.lastEvents) ? sync.lastEvents.map(toEvent).filter(Boolean) : (lastEvent ? [lastEvent] : []);
+      const link = sync.link && typeof sync.link === 'object'
+        ? {kind: String(sync.link.kind || ''), ip: sync.link.ip ? String(sync.link.ip) : '', channel: Number(sync.link.channel) || 0} : null;
       return {paired: Boolean(sync.paired), connected: Boolean(sync.connected), peer: String(sync.peer || ''),
               peers: Array.isArray(sync.peers) ? sync.peers.map(p => ({id: String(p.id || ''), state: String(p.state || ''), confirmed: Boolean(p.confirmed)})) : null,
-              rev, state, error: null};
+              project, link, lastEvent, lastEvents, state, error: null};
     } catch (error) { return none(error.message); }
   }
 
-  // Every board paired and connected to another member (and, when it reports one, at this revision)
-  // within discoveryWaitMs; the relay pairs them after pairAssistAfterMs when they have not paired by
-  // themselves. Then one contract key must travel from a writer role to a reader role.
+  // Whether a board's report says it runs this group's project at this revision.
+  isMember(status, group) {
+    return Boolean(status.project) && status.project.id === String(group.projectId).toUpperCase() && status.project.rev === group.rev;
+  }
+
+  // Why a board is not yet a connected member, in words.
+  describeMissing(status, group, members, deviceId) {
+    if (status.error) return status.error;
+    if (!status.project) return `reports no project (a stock image), not project ${String(group.projectId).toUpperCase()} revision ${group.rev}`;
+    if (status.project.id !== String(group.projectId).toUpperCase()) return `runs project ${status.project.id}, not ${String(group.projectId).toUpperCase()}`;
+    if (status.project.rev !== group.rev) return `runs revision ${status.project.rev}, not ${group.rev}`;
+    if (!status.paired) return 'not paired';
+    if (!status.connected) return 'paired but not connected';
+    if (!status.peer || status.peer === deviceId || !members.includes(status.peer)) return `peer ${status.peer || 'none'} is not a member`;
+    return 'not ready';
+  }
+
+  // Connectivity: every board reports this project at this revision, paired and connected to another
+  // member, within discoveryWaitMs; the relay pairs them after pairAssistAfterMs only when every board
+  // is a member (a board outside the project is never pulled in). Application: one contract key from a
+  // writer to a reader, and one contract event from an emitter to a receiver, each when the contract
+  // has one. The two are reported apart.
   async verify(group, revision) {
     const members = group.steps.map(s => s.deviceId);
     const roleOf = Object.fromEntries(group.steps.map(s => [s.deviceId, s.role]));
     const deviceOf = Object.fromEntries(group.steps.map(s => [s.role, s.deviceId]));
-    const verification = {connectivity: {ok: false, boards: {}, error: null, ms: 0}, propagation: {ok: false, skipped: false, key: null, from: null, to: null, ms: null, error: null},
+    const pending = () => ({ok: false, skipped: false, error: null});
+    const verification = {connectivity: {ok: false, boards: {}, error: null, ms: 0}, application: {ok: false, propagation: pending(), events: pending(), error: null},
                           assistedPairing: false, verifiedAt: null};
     if (members.length < 2) {
       verification.connectivity = {ok: true, boards: {}, error: null, ms: 0};
-      verification.propagation = {ok: true, skipped: true, reason: 'a single board has no peer to talk to', key: null, from: null, to: null, ms: null, error: null};
+      verification.application = {ok: true, propagation: {ok: true, skipped: true, reason: 'a single board has no peer to talk to', key: null, from: null, to: null, ms: null, error: null},
+                                  events: {ok: true, skipped: true, reason: 'a single board has no peer to talk to', name: null, from: null, to: null, ms: null, error: null}, error: null};
       verification.verifiedAt = this.iso();
       return verification;
     }
@@ -428,23 +492,27 @@ class GroupDeploymentStore {
       if (group.abortRequested) { verification.connectivity.error = 'Aborted'; return verification; }
       const boards = {};
       const missing = [];
+      let allMembers = true;
       for (const deviceId of members) {
         const status = await this.syncStatus(deviceId);
+        const member = this.isMember(status, group);
+        if (!member) allMembers = false;
         const peerIsMember = Boolean(status.peer) && status.peer !== deviceId && members.includes(status.peer);
-        const revOk = status.rev == null || status.rev === group.rev;
-        const ok = status.paired && status.connected && peerIsMember && revOk;
-        boards[deviceId] = {role: roleOf[deviceId], ok, paired: status.paired, connected: status.connected, peer: status.peer,
-                            peerRole: roleOf[status.peer] || null, peers: status.peers, rev: status.rev, error: status.error};
+        const expectedLink = firmwareIdFor(group.transport || 'esp-now');
+        const linkOk = !status.link || !status.link.kind || !expectedLink || status.link.kind === expectedLink;
+        const ok = member && linkOk && status.paired && status.connected && peerIsMember;
+        boards[deviceId] = {role: roleOf[deviceId], ok, member, paired: status.paired, connected: status.connected, peer: status.peer,
+                            peerRole: roleOf[status.peer] || null, peers: status.peers, project: status.project, link: status.link,
+                            rev: status.project ? status.project.rev : null, error: status.error};
         if (!ok) {
-          missing.push(`${deviceId} (${roleOf[deviceId]}): ${status.error ? status.error : !status.paired ? 'not paired' : !status.connected ? 'paired but not connected'
-                        : !peerIsMember ? `peer ${status.peer || 'none'} is not a member` : `runs revision ${status.rev}, not ${group.rev}`}`);
+          missing.push(`${deviceId} (${roleOf[deviceId]}): ${!linkOk ? `runs the ${status.link.kind} link, not ${expectedLink}` : this.describeMissing(status, group, members, deviceId)}`);
         }
       }
       const elapsed = this.now() - started;
       verification.connectivity = {ok: missing.length === 0, boards, error: null, ms: elapsed};
-      this.update(group, {verification: clone(verification), stage: missing.length ? `Waiting for the boards to pair (${Math.round(elapsed / 1000)} s)` : 'Boards paired; checking that state propagates'}, {persist: false});
+      this.update(group, {verification: clone(verification), stage: missing.length ? `Waiting for the boards to pair (${Math.round(elapsed / 1000)} s)` : 'Boards paired; checking the application'}, {persist: false});
       if (!missing.length) break;
-      if (!verification.assistedPairing && elapsed >= this.options.pairAssistAfterMs) {
+      if (!verification.assistedPairing && allMembers && elapsed >= this.options.pairAssistAfterMs) {
         verification.assistedPairing = true;
         try { await this.assistPairing(members); }
         catch (error) { verification.connectivity.assistError = error.message; this.log(`group deployment ${group.id}: assisted pairing failed: ${error.message}`); }
@@ -455,7 +523,10 @@ class GroupDeploymentStore {
       }
       await this.deps.delay(this.options.pollMs);
     }
-    verification.propagation = await this.checkPropagation(group, revision, deviceOf);
+    const propagation = await this.checkPropagation(group, revision, deviceOf);
+    const events = group.abortRequested ? {ok: false, skipped: false, error: 'Aborted'} : await this.checkEvents(group, revision, deviceOf);
+    const ok = (propagation.ok || propagation.skipped) && (events.ok || events.skipped);
+    verification.application = {ok, propagation, events, error: ok ? null : (propagation.error || events.error)};
     verification.verifiedAt = this.iso();
     return verification;
   }
@@ -495,6 +566,33 @@ class GroupDeploymentStore {
       await this.deps.delay(this.options.pollMs);
     }
     return {...base, value, ms: this.now() - started, error: `${reader} did not see ${pick.key.key}=${value} within ${this.options.propagationTimeoutMs} ms`};
+  }
+
+  // One contract event from an emitting role to a receiving role: sent through the relay with a fresh
+  // payload, awaited in the receiver's lastEvent report.
+  async checkEvents(group, revision, deviceOf) {
+    const events = revision.contract && Array.isArray(revision.contract.events) ? revision.contract.events : [];
+    let pick = null;
+    for (const event of events) {
+      const from = (event.from || []).find(r => deviceOf[r]);
+      const to = (event.to || []).find(r => deviceOf[r] && r !== from);
+      if (from && to) { pick = {event, from, to}; break; }
+    }
+    const base = {ok: false, skipped: false, name: pick ? pick.event.name : null, from: pick ? pick.from : null, to: pick ? pick.to : null, ms: null, payload: null, error: null};
+    if (!pick) return {...base, ok: true, skipped: true, reason: 'the contract has no event sent by one role and received by another'};
+    const emitter = deviceOf[pick.from];
+    const receiver = deviceOf[pick.to];
+    const payload = `verify-${Date.now() % 100000}`;
+    const started = this.now();
+    const sent = await this.devices.sync(emitter, `op=event&name=${encodeURIComponent(pick.event.name)}&payload=${encodeURIComponent(payload)}`);
+    if (!sent || !sent.ok) return {...base, payload, error: `${emitter} refused to send ${pick.event.name}${sent && sent.error ? ` (${sent.error})` : ''}`};
+    while (this.now() - started < this.options.propagationTimeoutMs) {
+      if (group.abortRequested) return {...base, payload, error: 'Aborted'};
+      const status = await this.syncStatus(receiver);
+      if (status.lastEvents.some(e => e.name === pick.event.name && e.payload === payload)) return {...base, ok: true, payload, ms: this.now() - started};
+      await this.deps.delay(this.options.pollMs);
+    }
+    return {...base, payload, ms: this.now() - started, error: `${receiver} did not report event ${pick.event.name} from ${pick.from} within ${this.options.propagationTimeoutMs} ms`};
   }
 }
 

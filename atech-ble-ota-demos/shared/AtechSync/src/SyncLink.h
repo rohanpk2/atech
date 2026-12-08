@@ -67,6 +67,15 @@ public:
   virtual void localAddress(uint8_t out[6]) const = 0;
   virtual LinkStatus status() const = 0;
   virtual void end() = 0;
+  // The sync layer authenticated a frame from this address (it unsealed and was not a replay). A link
+  // that learns where addresses live from traffic (UDP endpoints) confirms what it saw; others ignore it.
+  virtual void noteAuthenticated(const uint8_t from[6]) { (void)from; }
+  // Link facts for the status as one JSON object; the number of bytes written, 0 when cap is too small.
+  virtual size_t diagnostics(char *out, size_t cap) const {
+    if (cap < 3) return 0;
+    out[0] = '{'; out[1] = '}'; out[2] = 0;
+    return 2;
+  }
 };
 
 }  // namespace syncproto

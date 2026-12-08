@@ -23,6 +23,12 @@ namespace syncproto {
 constexpr uint32_t DISCOVER_INTERVAL_MS = 3000;
 extern const uint8_t BROADCAST_ADDRESS[6];
 
+// One seat of the roster: the board assigned to a role when the image was built.
+struct RosterEntry {
+  uint8_t mac[6];
+  char role[PEER_ID_CAP];
+};
+
 struct ProjectMembership {
   bool valid;
   uint8_t id[6];
@@ -31,11 +37,21 @@ struct ProjectMembership {
   uint8_t members;
   char role[PEER_ID_CAP];
   uint8_t key[KEY_BYTES];
+  // The roster pins roles to boards: a member (it holds the group key) still cannot claim another
+  // member's role, and when every seat is named no other address may join.
+  uint8_t rosterCount;
+  RosterEntry roster[MAX_PEERS];
 
   // From the build constants: id as 12 hex digits, key as 32, hash as 8; role 1 to 23 characters.
   // False (and out.valid false) for a stock image with empty constants or for malformed ones.
   static bool parse(const char *idHex, uint16_t rev, const char *role, const char *keyHex, const char *hashHex,
                     uint8_t members, ProjectMembership &out);
+  // "role=MAC12HEX;role=MAC12HEX" (at most MAX_PEERS seats, each role and address once); "" clears the
+  // roster. False (and no roster) when malformed.
+  static bool parseRoster(const char *text, ProjectMembership &out);
+  bool rosterComplete() const { return rosterCount > 0 && rosterCount >= members; }
+  const RosterEntry *rosterByRole(const char *role) const;
+  const RosterEntry *rosterByAddress(const uint8_t mac[6]) const;
 };
 
 // The DISCOVER body (little-endian): id[6] rev:u16 contractHash:u32 members:u8 channel:u8 nonce[8]
@@ -84,6 +100,7 @@ public:
   size_t discovered() const { return _discovered; }
   uint32_t broadcasts() const { return _broadcasts; }
   uint32_t rejected() const { return _rejected; }   // malformed or foreign bodies that still unsealed
+  uint32_t rosterRejected() const { return _rosterRejected; }   // a member claiming a seat the roster gives to another board
 
   static size_t encode(const ProjectMembership &m, uint8_t channel, const uint8_t nonce[8], uint8_t *out, size_t cap);
   static bool decode(const uint8_t *body, size_t len, DiscoverMessage &out);
@@ -100,7 +117,10 @@ private:
   uint32_t _broadcasts;
   size_t _discovered;
   uint32_t _rejected;
+  uint32_t _rosterRejected;
   Incompatible _incompatible;
+  bool rosterAllows(const uint8_t from[6], const char *role) const;
+  bool rosterAllowsAddress(const uint8_t from[6]) const;
 };
 
 }  // namespace syncproto

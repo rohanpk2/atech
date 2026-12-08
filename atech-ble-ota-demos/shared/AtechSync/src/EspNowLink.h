@@ -35,6 +35,7 @@ public:
   size_t maxFrame() const override { return atech::syncproto::MAX_FRAME; }
   void localAddress(uint8_t out[6]) const override;
   atech::syncproto::LinkStatus status() const override;
+  size_t diagnostics(char *out, size_t cap) const override;
   void end() override;
 
   // Moves the station to another channel (1..13) and tells the sync layer the link changed.

@@ -39,9 +39,12 @@ function parseSyncReport(text) {
   if (!parsed || typeof parsed !== 'object') return null;
   const project = parsed.project && typeof parsed.project === 'object' && !Array.isArray(parsed.project)
     ? {id: String(parsed.project.id || ''), rev: Number(parsed.project.rev) || 0, role: String(parsed.project.role || '')} : null;
+  const lastEvent = parsed.lastEvent && typeof parsed.lastEvent === 'object' && !Array.isArray(parsed.lastEvent)
+    ? {name: String(parsed.lastEvent.name || ''), payload: String(parsed.lastEvent.payload || ''), from: String(parsed.lastEvent.from || ''), agoMs: Number(parsed.lastEvent.agoMs) || 0} : null;
+  const link = parsed.link && typeof parsed.link === 'object' && !Array.isArray(parsed.link) ? {kind: String(parsed.link.kind || '')} : null;
   return {paired: Boolean(parsed.paired), connected: Boolean(parsed.connected), peer: String(parsed.peer || ''),
           peerState: String(parsed.peerState || 'none'), code: String(parsed.code || ''),
-          state: parsed.state && typeof parsed.state === 'object' ? parsed.state : {}, project};
+          state: parsed.state && typeof parsed.state === 'object' ? parsed.state : {}, project, lastEvent, link};
 }
 
 // Fields a board sends with login and poll, as strings from a form body, normalized once.

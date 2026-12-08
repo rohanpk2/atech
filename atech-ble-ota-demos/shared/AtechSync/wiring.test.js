@@ -27,7 +27,7 @@ const lanHeader = readRoot('shared', 'AtechWifiLan', 'src', 'AtechWifiLan.h');
 const lan = readRoot('shared', 'AtechWifiLan', 'src', 'AtechWifiLan.cpp');
 
 assert.equal(library.name, 'AtechSync');
-assert.equal(library.version, '1.2.0');
+assert.equal(library.version, '1.3.0');
 
 // GATT status service shared with web-shared/atech-sync.js.
 for (const suffix of ['0300', '0301', '0302']) {
@@ -181,7 +181,7 @@ assert.doesNotMatch(session, /addPeer\(/, 'the session never adds link peers (se
 // runs discovery under the engine lock, forgets the peers of a previous project at boot, and reports
 // the project in its status. The group key never reaches a JSON line or a Serial line.
 for (const needle of ['ProjectDiscovery discovery', 'ProjectMembership membership', 'discovery.tick(', 'session.setDiscovery(',
-                      'discovery.begin(', 'const bool forget = membership.valid ? !same : stored;', 'persistence.loadProject(', 'persistence.saveProject(', 'ProjectDiscovery::forgetProject(',
+                      'discovery.begin(', 'const bool forget = membership.valid ? !same : stored;', 'parseRoster(', 'projectRoster', '\\"lastEvent\\":', '\\"lastEvents\\":', '\\"eventsRx\\":', '\\"heap\\":', '\\"minHeap\\":', '\\"link\\":', '\\"rosterRejected\\":', 'persistence.loadProject(', 'persistence.saveProject(', 'ProjectDiscovery::forgetProject(',
                       '\\"project\\":', '\\"role\\":', '\\"incompatible\\":']) {
   assert.ok(wrapper.includes(needle), `AtechSync.cpp must contain ${needle}`);
 }
@@ -196,14 +196,42 @@ for (const field of ['const char *projectId;', 'uint16_t projectRev;', 'const ch
 }
 assert.match(appApi, /const char \*role\(\);/, 'the app can ask its own role');
 assert.match(appApi, /const char \*peerRoleAt\(size_t index\);/, 'the app can ask a peer\'s role');
+// The Wi-Fi LAN link (V4): WifiLink wraps the portable UdpLink over WiFiUDP and the station facts of
+// AtechWifiLan; it never owns Wi-Fi mode, credentials, the hotspot or the ESP-NOW radio hold. The
+// wrapper picks the link from the image's transport constant; stock images stay on ESP-NOW.
+const wifiLink = read('src/WifiLink.cpp');
+const wifiLinkHeader = read('src/WifiLink.h');
+for (const forbidden of ['WiFi.mode(', 'WiFi.begin(', 'WiFi.disconnect(', 'setRadioHold(', 'setSoftApActive(', 'saveCredentials(', 'saveProfile(', 'esp_now_']) {
+  assert.ok(!wifiLink.includes(forbidden) && !wifiLinkHeader.includes(forbidden), `WifiLink must not call ${forbidden}`);
+}
+assert.ok(wifiLinkHeader.includes('class WifiLink : public atech::syncproto::UdpLink'), 'WifiLink is the UDP link core over an Arduino socket');
+assert.ok(wifiLinkHeader.includes('WiFiUDP _udp;'), 'the ESP32 socket is WiFiUDP');
+assert.ok(wifiLink.includes('isTransferring()'), 'the link stays quiet while a LAN update owns the board');
+assert.ok(wrapper.includes('new WifiLink('), 'the wrapper can construct the Wi-Fi link');
+assert.ok(wrapper.includes('new EspNowLink('), 'the wrapper still constructs the ESP-NOW link');
+assert.ok(/strcmp\(config\.transport, "wifi"\) == 0/.test(wrapper), 'the image transport constant selects the link');
+assert.ok(wrapper.includes('link->diagnostics('), 'the status carries the link diagnostics');
 for (const [name, main] of Object.entries(mains)) {
-  for (const macro of ['ATECH_PROJECT_ID', 'ATECH_PROJECT_REV', 'ATECH_PROJECT_ROLE', 'ATECH_PROJECT_KEY', 'ATECH_CONTRACT_HASH', 'ATECH_PROJECT_MEMBERS']) {
-    assert.ok(main.includes(`= ${macro};`), `${name} main.cpp passes ${macro} into the sync config`);
-  }
+  assert.ok(main.includes('syncConfig.transport = ATECH_PROJECT_TRANSPORT;'), `${name} main.cpp passes the transport constant`);
+  assert.ok(main.includes('constexpr char TRANSPORT_MARKER[] = "ATECH-TRANSPORT:" ATECH_PROJECT_TRANSPORT;'), `${name} main.cpp embeds the transport marker`);
+  assert.ok(main.includes('syncConfig.transportMarker = TRANSPORT_MARKER;'), `${name} main.cpp keeps the transport marker referenced`);
 }
 for (const demo of ['demo1-custom-gatt', 'demo2-bleota-library']) {
   const build = readRoot(demo, 'src', 'app', 'app_build.h');
-  for (const macro of ['ATECH_PROJECT_ID', 'ATECH_PROJECT_REV', 'ATECH_PROJECT_ROLE', 'ATECH_PROJECT_KEY', 'ATECH_CONTRACT_HASH', 'ATECH_PROJECT_MEMBERS']) {
+  assert.match(build, /#ifndef ATECH_PROJECT_TRANSPORT\n#define ATECH_PROJECT_TRANSPORT "espnow"/, `${demo} app_build.h defaults the transport to ESP-NOW`);
+}
+
+for (const [name, main] of Object.entries(mains)) {
+  for (const macro of ['ATECH_PROJECT_ID', 'ATECH_PROJECT_REV', 'ATECH_PROJECT_ROLE', 'ATECH_PROJECT_KEY', 'ATECH_CONTRACT_HASH', 'ATECH_PROJECT_MEMBERS', 'ATECH_PROJECT_ROSTER']) {
+    assert.ok(main.includes(`= ${macro};`), `${name} main.cpp passes ${macro} into the sync config`);
+  }
+  // The image names its project so a flashing tool (and the simulated board) can read membership off the binary.
+  assert.ok(main.includes('constexpr char PROJECT_MARKER[] = "ATECH-PROJECT:" ATECH_PROJECT_ID ":" ATECH_STR(ATECH_PROJECT_REV) ":" ATECH_PROJECT_ROLE;'), `${name} main.cpp embeds the project marker`);
+  assert.ok(main.includes('syncConfig.projectMarker = PROJECT_MARKER;'), `${name} main.cpp keeps the marker referenced`);
+}
+for (const demo of ['demo1-custom-gatt', 'demo2-bleota-library']) {
+  const build = readRoot(demo, 'src', 'app', 'app_build.h');
+  for (const macro of ['ATECH_PROJECT_ID', 'ATECH_PROJECT_REV', 'ATECH_PROJECT_ROLE', 'ATECH_PROJECT_KEY', 'ATECH_CONTRACT_HASH', 'ATECH_PROJECT_MEMBERS', 'ATECH_PROJECT_ROSTER']) {
     assert.match(build, new RegExp(`#ifndef ${macro}\\n#define ${macro} `), `${demo} app_build.h defaults ${macro}`);
   }
 }

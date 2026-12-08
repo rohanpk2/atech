@@ -12,7 +12,9 @@ const {loadConfig, loadDotEnv} = require('./lib/config');
 const gpio = require('./lib/gpio-policy');
 const {JobStore} = require('./lib/jobs');
 const {ProjectStore} = require('./lib/projects');
-const {planProject} = require('./lib/planner');
+const {planProject, validateManifest, checkTransportPreference} = require('./lib/planner');
+const {publicTransports} = require('./lib/transports');
+const {readHardwareStatus} = require('./lib/hardware-status');
 const {GroupDeploymentStore, groupFinished} = require('./lib/group-deploy');
 const {DeviceRegistry} = require('./lib/devices');
 const {DeploymentStore} = require('./lib/lan-ota');
@@ -405,12 +407,36 @@ function createServer({config, jobs, devices = null, deployments = null, cloud =
 
   // One prompt to a planned project: dryRun answers the manifest only; otherwise the project and its
   // first revision are created and every role's build starts.
+  // What boards can be connected with, for the dashboard's transport choice and its requirements.
+  route('GET', /^\/api\/transports$/, async (req, res) => { sendJson(res, 200, publicTransports()); });
+
+  // The hardware acceptance status: the latest two-board harness report per run (pending when none).
+  route('GET', /^\/api\/hardware-acceptance$/, async (req, res) => {
+    const dir = config.hardwareReportsDir || path.join(config.rootDir, 'reports', 'hardware');
+    sendJson(res, 200, readHardwareStatus(dir));
+  });
+
   route('POST', /^\/api\/projects\/plan$/, async (req, res) => {
     const body = await readJson(req);
     const prompt = String(body.prompt || '').trim();
+    let transport = null;
+    try { transport = checkTransportPreference(body.transport); } catch (error) { sendJson(res, 400, {error: error.message}); return; }
+    // An approved manifest (the one the user previewed) is built as it is: validated, never re-planned.
+    if (body.manifest && typeof body.manifest === 'object') {
+      const check = validateManifest(body.manifest, {config});
+      if (!check.ok) {
+        sendJson(res, 400, {error: `The plan cannot be built: ${check.errors.map(e => e.message).join('; ')}`, errors: check.errors, manifest: body.manifest});
+        return;
+      }
+      try {
+        const {project, revision, builds} = projects.createFromManifest(body.manifest, {ownerId: principalOf(req, config), prompt: prompt || body.manifest.summary, model: 'approved'});
+        sendJson(res, 202, {project, rev: revision.rev, builds, manifest: body.manifest});
+      } catch (error) { sendJson(res, 400, {error: redactSecrets(error.message)}); }
+      return;
+    }
     if (!prompt) { sendJson(res, 400, {error: 'A prompt is required'}); return; }
     let planned;
-    try { planned = await planProject({prompt, provider: jobs.provider, config}); }
+    try { planned = await planProject({prompt, provider: jobs.provider, config, transport}); }
     catch (error) { sendJson(res, 502, {error: redactSecrets(error.message)}); return; }
     if (!planned.ok) {
       sendJson(res, 400, {error: `The plan cannot be built: ${planned.errors.map(e => e.message).join('; ')}`, errors: planned.errors, manifest: planned.manifest});

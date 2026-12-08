@@ -14,18 +14,39 @@ const NONCE_TTL_MS = 90000;
 const CHUNK_MAX = 256 * 1024;
 const SESSION_TIMEOUT_MS = 20000;
 
-function syntheticFirmware({demo = 1, build = 'stock', target = '', size = 64 * 1024, chipId = 9, flashCode = 4, appDesc = true} = {}) {
+// project: {id, rev, role} writes the ATECH-PROJECT marker a role image carries (the real one comes from
+// app_build.h); transport: 'espnow' | 'wifi' writes ATECH-TRANSPORT. Null leaves the marker out.
+function syntheticFirmware({demo = 1, build = 'stock', target = '', size = 64 * 1024, chipId = 9, flashCode = 4, appDesc = true, project = null, transport = null} = {}) {
   const buf = Buffer.alloc(size);
   buf[0] = 0xE9; buf[1] = 4; buf[3] = (flashCode << 4) & 0xF0;
   buf.writeUInt16LE(chipId, 12);
   if (appDesc) buf.writeUInt32LE(0xABCD5432, 32);
   let offset = 1024;
-  for (const marker of [`ATECH-OTA-APP-DEMO${demo}\0`, `ATECH-BUILD:${build}\0`, `ATECH-TARGET:${target}\0`, 'ATECH-CLOUD-AGENT:1\0', 'ATECH-PROV:1\0', 'ATECH-FWSIGN:1\0']) {
+  const extra = [];
+  if (project && project.id) extra.push(`ATECH-PROJECT:${String(project.id).toUpperCase()}:${Number(project.rev) || 0}:${project.role || ''}\0`);
+  if (transport) extra.push(`ATECH-TRANSPORT:${transport}\0`);
+  for (const marker of [`ATECH-OTA-APP-DEMO${demo}\0`, `ATECH-BUILD:${build}\0`, `ATECH-TARGET:${target}\0`, 'ATECH-CLOUD-AGENT:1\0', 'ATECH-PROV:1\0', 'ATECH-FWSIGN:1\0', ...extra]) {
     buf.write(marker, offset, 'latin1');
     offset += marker.length + 3;
   }
   crypto.randomFillSync(buf, 2048, Math.min(size - 2048, 8192));
   return buf;
+}
+
+// The text after a marker prefix in an image, up to its terminating zero; null when absent.
+function readMarker(data, prefix) {
+  const at = data.indexOf(prefix, 0, 'latin1');
+  if (at < 0) return null;
+  const end = data.indexOf(0, at + prefix.length);
+  return data.subarray(at + prefix.length, end < 0 ? at + prefix.length + 64 : end).toString('latin1');
+}
+
+// "ID:rev:role" -> {id, rev, role}; null when the image carries no project.
+function parseProjectMarker(text) {
+  if (!text) return null;
+  const [id, rev, role] = text.split(':');
+  if (!/^[0-9A-F]{12}$/i.test(id || '')) return null;
+  return {id: id.toUpperCase(), rev: Number(rev) || 0, role: role || ''};
 }
 
 function createFakeDevice({
@@ -51,7 +72,10 @@ function createFakeDevice({
       fw: state.fw, build: state.build, app: state.app, ver: state.ver, slot: 'ota_0', slotSize: state.slotSize,
       pending: state.pending, canRollback: state.canRollback, safe: state.safe, crashes: 0, target: '', paired: true,
       appState: state.safe ? 'disabled' : 'running', otaOwner: state.otaOwner, loops: state.loops, up,
-      net: {enabled: true, configured_ssid: 'SimulatedNet', connected: true, ssid: 'SimulatedNet', ip: state.ip, rssi: -51,
+      // faults.wifiDown: the station is not joined; faults.reportIp: the address the board claims (''
+      // for a board that reports none, like one that only reports to the cloud).
+      net: {enabled: true, configured_ssid: 'SimulatedNet', connected: !state.faults.wifiDown, ssid: state.faults.wifiDown ? '' : 'SimulatedNet',
+            ip: state.faults.wifiDown ? '' : (state.faults.reportIp !== undefined ? state.faults.reportIp : state.ip), rssi: -51,
             hostname: `atech-${state.suffix.toLowerCase()}`, mdns: `atech-${state.suffix.toLowerCase()}.local`, port: state.port, proto: 1,
             service: true, transferring: Boolean(state.session), ap_active: false, last_disconnect_reason: 0,
             last_transfer_error: state.lastTransferError, last_transfer_ms: state.lastTransferMs},
@@ -111,7 +135,17 @@ function createFakeDevice({
     return null;
   }
 
-  function simulateReboot({newBuild, rollback = false}) {
+  // What the image the board just received says about itself, applied once the board boots into it.
+  function adoptImage({project, transport}) {
+    state.project = project || null;
+    state.transport = transport || 'espnow';
+    if (state.sync) {
+      if (state.sync.setProject) state.sync.setProject(state.project);
+      if (state.sync.setLink) state.sync.setLink(state.transport);
+    }
+  }
+
+  function simulateReboot({newBuild, rollback = false, project, transport}) {
     state.rebooting = true;
     note(`rebooting (${rollback ? 'rollback' : 'new image'})`);
     server.closeAllConnections();
@@ -131,6 +165,7 @@ function createFakeDevice({
           state.app = `app ${newBuild}`;
           state.ver += 1;
           state.safe = Boolean(state.faults.safeModeAfterReboot);
+          adoptImage({project, transport});
         } else {
           state.pending = false;
         }
@@ -236,9 +271,11 @@ function createFakeDevice({
       state.lastTransferMs = transferMs;
       state.session = null;
       const newBuild = session.buildId;
-      note(`verified ${session.size} bytes in ${transferMs} ms`);
+      const imageProject = parseProjectMarker(readMarker(data, 'ATECH-PROJECT:'));
+      const imageTransport = readMarker(data, 'ATECH-TRANSPORT:');
+      note(`verified ${session.size} bytes in ${transferMs} ms${imageProject ? ` (project ${imageProject.id} rev ${imageProject.rev} role ${imageProject.role})` : ''}`);
       json(res, 200, {ok: true, stage: 'verified', bytes: session.size, sha256: digest, transfer_ms: transferMs, verify_ms: 30, partition: 'ota_1', reboot_in_ms: 200}, true);
-      if (!state.faults.noReboot) setTimeout(() => simulateReboot({newBuild, rollback: Boolean(state.faults.rollbackOnReboot)}), 200);
+      if (!state.faults.noReboot) setTimeout(() => simulateReboot({newBuild, rollback: Boolean(state.faults.rollbackOnReboot), project: imageProject, transport: imageTransport}), 200);
       return;
     }
     if (req.method === 'POST' && path === '/api/ota/abort') {

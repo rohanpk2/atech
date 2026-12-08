@@ -29,20 +29,29 @@ struct LinkBus {
   bool failSends = false;
   uint32_t latencyMs = 1;
   uint32_t now = 0;
+  // Faults of the medium (the conformance suite turns them on): loss and duplication rates, a reorder
+  // jitter added to the latency, and addresses cut off from the bus. Deterministic PRNG.
+  double lossRate = 0.0;
+  double duplicateRate = 0.0;
+  uint32_t reorderMs = 0;
+  std::vector<std::array<uint8_t, 6>> partitioned;
+  uint32_t seed = 0x2545F491u;
+  uint32_t lost = 0;
+  uint32_t duplicated = 0;
+  double random() {
+    seed ^= seed << 13; seed ^= seed >> 17; seed ^= seed << 5;
+    return double(seed % 10000) / 10000.0;
+  }
+  bool isPartitioned(const uint8_t *addr) const {
+    for (const auto &a : partitioned) if (std::memcmp(a.data(), addr, 6) == 0) return true;
+    return false;
+  }
 
   void attach(LoopbackLink *link) { links.push_back(link); }
   void detach(LoopbackLink *link) {
     for (size_t i = 0; i < links.size(); ++i) if (links[i] == link) { links.erase(links.begin() + i); return; }
   }
-  void post(LoopbackLink *from, const uint8_t to[6], const uint8_t *frame, size_t len) {
-    Pending p;
-    p.from = from;
-    std::memcpy(p.to, to, 6);
-    p.frame.assign(frame, frame + len);
-    p.deliverAt = now + latencyMs;
-    inFlight.push_back(p);
-    posted.push_back(p.frame);
-  }
+  void post(LoopbackLink *from, const uint8_t to[6], const uint8_t *frame, size_t len);
   int count(atech::syncproto::Type type) const {
     int n = 0;
     for (const auto &f : posted) if (f.size() > 3 && f[3] == static_cast<uint8_t>(type)) ++n;
@@ -132,18 +141,36 @@ private:
   std::vector<std::array<uint8_t, 6>> _peers;
 };
 
+inline void LinkBus::post(LoopbackLink *from, const uint8_t to[6], const uint8_t *frame, size_t len) {
+  posted.push_back(std::vector<uint8_t>(frame, frame + len));
+  if (isPartitioned(from->address())) { lost++; return; }
+  if (lossRate > 0 && random() < lossRate) { lost++; return; }
+  const int copies = (duplicateRate > 0 && random() < duplicateRate) ? 2 : 1;
+  if (copies == 2) duplicated++;
+  for (int c = 0; c < copies; ++c) {
+    Pending p;
+    p.from = from;
+    std::memcpy(p.to, to, 6);
+    p.frame.assign(frame, frame + len);
+    p.deliverAt = now + latencyMs + (reorderMs ? uint32_t(random() * reorderMs) : 0);
+    inFlight.push_back(p);
+  }
+}
+
 inline void LinkBus::pump(uint32_t nowMs) {
   now = nowMs;
-  while (!inFlight.empty() && inFlight.front().deliverAt <= nowMs) {
-    Pending p = inFlight.front();
-    inFlight.pop_front();
-    static const uint8_t BROADCAST[6] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
+  static const uint8_t BROADCAST[6] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
+  for (size_t i = 0; i < inFlight.size();) {   // reordered frames are not in delivery order
+    if (inFlight[i].deliverAt > nowMs) { ++i; continue; }
+    Pending p = inFlight[i];
+    inFlight.erase(inFlight.begin() + i);
     if (std::memcmp(p.to, BROADCAST, 6) == 0) {   // every other link hears a broadcast
-      for (LoopbackLink *link : links) if (link != p.from) link->deliver(p.from->address(), p.frame);
+      for (LoopbackLink *link : links) if (link != p.from && !isPartitioned(link->address())) link->deliver(p.from->address(), p.frame);
       continue;
     }
     LoopbackLink *target = nullptr;
     for (LoopbackLink *link : links) if (std::memcmp(link->address(), p.to, 6) == 0) target = link;
+    if (target && isPartitioned(target->address())) continue;   // cut off: the frame is lost, the sender hears nothing
     if (target) target->deliver(p.from->address(), p.frame);
     else p.from->failed(p.to);
   }

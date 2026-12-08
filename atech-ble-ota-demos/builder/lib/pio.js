@@ -16,7 +16,8 @@ function stripAnsi(text) {
   return text.replace(ANSI, '');
 }
 
-function runPio(args, {cwd, env = {}, timeoutMs = 600000, onLine, pioBin, jobs} = {}) {
+// onStart(pid): the compiler process id, as soon as it is spawned (the workspace lock records it).
+function runPio(args, {cwd, env = {}, timeoutMs = 600000, onLine, onStart, pioBin, jobs} = {}) {
   const config = pioBin && jobs !== undefined ? null : loadConfig();
   const bin = pioBin || config.pio;
   // `pio run -j N` bounds the parallel compiles; other subcommands do not accept it.
@@ -28,6 +29,7 @@ function runPio(args, {cwd, env = {}, timeoutMs = 600000, onLine, pioBin, jobs} 
       env: {...process.env, PLATFORMIO_DISABLE_PROGRESSBAR: 'true', PLATFORMIO_NO_ANSI: 'true', ...env},
       stdio: ['ignore', 'pipe', 'pipe'],
     });
+    if (onStart && child.pid) { try { onStart(child.pid); } catch { /* a reporting hook never breaks the build */ } }
     let log = '';
     let remainder = '';
     let timedOut = false;

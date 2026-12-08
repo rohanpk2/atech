@@ -22,9 +22,15 @@ const ROLES = [{role: 'left', demo: 1, description: 'the button board'}, {role: 
 const fastDelay = ms => new Promise(resolve => setTimeout(resolve, Math.min(ms, 20)));
 
 // A ready job whose synthetic image carries the markers the simulated board checks, bound to one board.
-function readyJob(jobs, {demo, deviceId, code, project, ownerId = 'alice'}) {
+// imageProject: the ATECH-PROJECT marker the image carries (default: the job's project and revision);
+// null for an image without membership.
+function readyJob(jobs, {demo, deviceId, code, project, ownerId = 'alice', imageProject}) {
   const job = jobs.create({demo, prompt: `the ${project.role} app`, deviceId, ownerId, project});
-  const image = syntheticFirmware({demo, build: job.buildId, target: deviceId, size: 200 * 1024});
+  const marker = imageProject === undefined ? {id: project.id, rev: project.rev, role: project.role}
+    : imageProject === null ? null
+    : {id: imageProject.id || project.id, rev: imageProject.rev ?? project.rev, role: imageProject.role || project.role};
+  const image = syntheticFirmware({demo, build: job.buildId, target: deviceId, size: 200 * 1024, project: marker,
+                                   transport: project.transport === 'wifi-lan' ? 'wifi' : 'espnow'});
   fs.writeFileSync(path.join(jobs.jobsDir, job.id, 'firmware.bin'), image);
   jobs.update(jobs.jobs.get(job.id), {state: 'ready', stage: 'Ready', appName: `${project.role} app`, summary: 's', code,
                                      firmware: {size: image.length, crc32: '0', sha256: sha256Hex(image), path: 'x'}});
@@ -32,14 +38,21 @@ function readyJob(jobs, {demo, deviceId, code, project, ownerId = 'alice'}) {
 }
 
 // ownerId: who owns the boards, the project and the builds ('alice'; null for a backend without
-// dashboard users, where every route runs as 'local').
-async function bootGroupFixture({faultsA = {}, faultsB = {}, groupOptions = {}, groupDelay = fastDelay, ownerId = 'alice'} = {}) {
+// dashboard users, where every route runs as 'local'). contract: the project's contract. syncA/syncB:
+// options for the simulated sync nodes (dropEvents: true makes a board ignore remote events).
+// imageProject: {left, right} overrides of the ATECH-PROJECT marker each role image carries.
+// transport: the project's transport ('esp-now' | 'wifi-lan'); busOptions: faults of the simulated radio
+// or network ({kind, lossRate, duplicateRate, reorderMs}); jobTransport: {left, right} overrides of the
+// transport a role build was made for (a stale build).
+async function bootGroupFixture({faultsA = {}, faultsB = {}, groupOptions = {}, groupDelay = fastDelay, ownerId = 'alice', contract = PROJECT_CONTRACT,
+                                 syncA: syncOptionsA = {}, syncB: syncOptionsB = {}, imageProject = {}, transport = 'esp-now', busOptions = {},
+                                 jobTransport = {}} = {}) {
   const config = {...tempConfig(), lanChunkBytes: 64 * 1024, lanRebootWaitMs: 4000, lanLoopWaitMs: 1500,
                   group: {stepTimeoutMs: 20000, discoveryWaitMs: 1500, pairAssistAfterMs: 100, propagationTimeoutMs: 3000, pollMs: 25,
                           retryDelaysMs: [10, 10], ...groupOptions}};
-  const bus = createSyncBus({delayMs: 2});
-  const syncA = createFakeSync({id: A, bus, tickMs: 10});
-  const syncB = createFakeSync({id: B, bus, tickMs: 10});
+  const bus = createSyncBus({delayMs: 2, kind: transport === 'wifi-lan' ? 'wifi' : 'espnow', ...busOptions});
+  const syncA = createFakeSync({id: A, bus, tickMs: 10, ...syncOptionsA});
+  const syncB = createFakeSync({id: B, bus, tickMs: 10, ...syncOptionsB});
   syncA.start();
   syncB.start();
   const devA = createFakeDevice({id: A, demo: 1, build: 'stock', secret: SECRET_A, rebootMs: 100, faults: faultsA, sync: syncA});
@@ -51,20 +64,21 @@ async function bootGroupFixture({faultsA = {}, faultsB = {}, groupOptions = {}, 
   await devices.pair({host: '127.0.0.1', port: devB.port, token: SECRET_B, ownerId});
   const jobs = new JobStore({config, provider: fakeProvider([]), deps: {readApiHeader: () => '//'}});
   const projects = new ProjectStore({config, jobs, devices});
-  const project = projects.create({name: 'Doorbell', ownerId, roles: ROLES, contract: PROJECT_CONTRACT});
+  const project = projects.create({name: 'Doorbell', ownerId, roles: ROLES, contract, transport});
   projects.assign(project.id, 'left', A);
   projects.assign(project.id, 'right', B);
   projects.addRevision(project.id, {prompt: 'doorbell'});
   const roles = ROLES.map(r => ({role: r.role, demo: r.demo}));
-  const context = role => ({id: project.id, name: 'Doorbell', rev: 1, role, roles, contract: PROJECT_CONTRACT});
-  const jobA = readyJob(jobs, {demo: 1, deviceId: A, code: LEFT_ROLE_CODE, project: context('left'), ownerId});
-  const jobB = readyJob(jobs, {demo: 1, deviceId: B, code: RIGHT_ROLE_CODE, project: context('right'), ownerId});
+  const context = role => ({id: project.id, name: 'Doorbell', rev: 1, role, roles, contract, transport: jobTransport[role] || transport});
+  const jobA = readyJob(jobs, {demo: 1, deviceId: A, code: LEFT_ROLE_CODE, project: context('left'), ownerId, imageProject: imageProject.left});
+  const jobB = readyJob(jobs, {demo: 1, deviceId: B, code: RIGHT_ROLE_CODE, project: context('right'), ownerId, imageProject: imageProject.right});
   projects.recordBuild(project.id, 1, 'left', jobA.id);
   projects.recordBuild(project.id, 1, 'right', jobB.id);
   const deployments = new DeploymentStore({config, jobs, devices, deps: {delay: fastDelay}});
-  const groups = new GroupDeploymentStore({config, projects, jobs, devices, deployments, deps: {delay: groupDelay}});
+  const logs = [];
+  const groups = new GroupDeploymentStore({config, projects, jobs, devices, deployments, log: line => logs.push(String(line)), deps: {delay: groupDelay}});
   const stop = async () => { syncA.stop(); syncB.stop(); await devA.stop(); await devB.stop(); };
-  return {config, devices, jobs, projects, project, jobA, jobB, deployments, groups, devA, devB, syncA, syncB, stop, A, B};
+  return {config, devices, jobs, projects, project, jobA, jobB, deployments, groups, devA, devB, syncA, syncB, stop, A, B, logs};
 }
 
 module.exports = {bootGroupFixture, readyJob, A, B, SECRET_A, SECRET_B, ROLES, fastDelay};
