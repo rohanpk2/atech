@@ -235,3 +235,58 @@ test('abort cancels a running group', async () => {
     assert.equal(f.projects.get(f.project.id).active, null);
   } finally { await f.stop(); }
 });
+
+test('a Wi-Fi LAN project deploys and verifies over the boards\' network, loss and all', async () => {
+  // Loss means retries: the pairing request repeats every second, so the windows are generous here.
+  const f = await bootGroupFixture({transport: 'wifi-lan', busOptions: {lossRate: 0.1, reorderMs: 4}, groupOptions: {discoveryWaitMs: 10000, propagationTimeoutMs: 10000}});
+  try {
+    const done = await f.groups.run(f.groups.create({projectId: f.project.id, rev: 1, ownerId: 'alice'}).id);
+    assert.equal(done.state, 'succeeded', JSON.stringify(done.verification) + ' ' + JSON.stringify(done.steps.map(s => s.error)));
+    assert.equal(done.transport, 'wifi-lan');
+    assert.equal(done.verification.connectivity.boards[A].link.kind, 'wifi');
+    assert.equal(done.verification.connectivity.boards[B].link.kind, 'wifi');
+    assert.deepEqual(done.warnings, []);
+    assert.equal(f.devA.state.transport, 'wifi', 'the image told the board which link to use');
+  } finally { await f.stop(); }
+});
+
+test('a Wi-Fi LAN project refuses a board that is not on a Wi-Fi network before any flash', async () => {
+  const f = await bootGroupFixture({transport: 'wifi-lan', faultsB: {wifiDown: true}});
+  try {
+    await f.devices.refresh();
+    assert.throws(() => f.groups.create({projectId: f.project.id, rev: 1, ownerId: 'alice'}), new RegExp(`${B}.*not on a Wi-Fi network`));
+    assert.equal(f.devB.state.build, 'stock', 'nothing was flashed');
+  } finally { await f.stop(); }
+});
+
+test('a Wi-Fi LAN project refuses boards on different networks, and warns when a network cannot be compared', async () => {
+  const apart = await bootGroupFixture({transport: 'wifi-lan', faultsB: {reportIp: '10.0.1.5'}});
+  try {
+    await apart.devices.refresh();
+    assert.throws(() => apart.groups.create({projectId: apart.project.id, rev: 1, ownerId: 'alice'}), /different networks/);
+  } finally { await apart.stop(); }
+  const unknown = await bootGroupFixture({transport: 'wifi-lan', faultsB: {reportIp: ''}});
+  try {
+    await unknown.devices.refresh();
+    const group = unknown.groups.create({projectId: unknown.project.id, rev: 1, ownerId: 'alice'});
+    assert.equal(group.warnings.length, 1);
+    assert.match(group.warnings[0], new RegExp(`${B}.*network could not be compared`));
+  } finally { await unknown.stop(); }
+});
+
+test('a role build made for another transport than the revision is refused with the rebuild message', async () => {
+  const f = await bootGroupFixture({transport: 'wifi-lan', jobTransport: {right: 'esp-now'}});
+  try {
+    assert.throws(() => f.groups.create({projectId: f.project.id, rev: 1, ownerId: 'alice'}), /"right".*uses esp-now, the revision uses wifi-lan; rebuild/);
+  } finally { await f.stop(); }
+});
+
+test('an ESP-NOW project is unchanged: its boards report the espnow link', async () => {
+  const f = await bootGroupFixture();
+  try {
+    const done = await f.groups.run(f.groups.create({projectId: f.project.id, rev: 1, ownerId: 'alice'}).id);
+    assert.equal(done.state, 'succeeded');
+    assert.equal(done.transport, 'esp-now');
+    assert.equal(done.verification.connectivity.boards[A].link.kind, 'espnow');
+  } finally { await f.stop(); }
+});

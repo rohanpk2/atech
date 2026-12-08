@@ -259,7 +259,7 @@ test('a role build bakes its project membership into the workspace but never int
   assert.equal(done.state, 'ready', done.error);
   const meta = workspace.prepared[0].meta;
   assert.deepEqual(meta.project, {id: 'a1b2c3d4e5f6', rev: 2, role: 'left', members: 2, contractHash: 'DEADBEEF', groupKey: secrets.groupKey,
-                                   roster: {left: 'ATECH-A1B2C3D4E5F6', right: 'ATECH-A1B2C3D4E5F7'}});
+                                   roster: {left: 'ATECH-A1B2C3D4E5F6', right: 'ATECH-A1B2C3D4E5F7'}, transport: 'esp-now'});
   const record = fs.readFileSync(path.join(config.buildsDir, 'jobs', job.id, 'meta.json'), 'utf8');
   assert.ok(!record.includes(secrets.groupKey), 'the persisted job record never holds the group key');
   assert.equal(JSON.stringify(store.get(job.id)).includes(secrets.groupKey), false);

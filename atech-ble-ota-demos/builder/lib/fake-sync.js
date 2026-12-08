@@ -16,18 +16,25 @@ const LIMITS = Object.freeze({maxValue: 96, maxName: 32, maxPayload: 96, maxKeys
 const PAIRING_OPS = new Set(['code', 'pair', 'unpair']);
 const OPS = new Set(['code', 'pair', 'unpair', 'set', 'toggle', 'event', 'status']);
 
-function createSyncBus({delayMs = 3, lossRate = 0} = {}) {
+// kind: what the simulated medium stands for ('espnow' | 'wifi'); lossRate, duplicateRate and reorderMs
+// inject the faults a real medium has.
+function createSyncBus({delayMs = 3, lossRate = 0, duplicateRate = 0, reorderMs = 0, kind = 'espnow'} = {}) {
   const nodes = new Map();
   const bus = {
-    nodes, partition: false, delayMs, lossRate, delivered: 0, dropped: 0,
+    nodes, kind, partition: false, delayMs, lossRate, duplicateRate, reorderMs, delivered: 0, dropped: 0, duplicated: 0,
     attach(mac, node) { nodes.set(mac, node); },
     detach(mac) { nodes.delete(mac); },
     send(from, to, message) {
       if (bus.partition || (bus.lossRate && Math.random() < bus.lossRate)) { bus.dropped++; return; }
       const target = nodes.get(to);
       if (!target) return;
-      const copy = JSON.parse(JSON.stringify(message));
-      setTimeout(() => { if (nodes.get(to) === target) { bus.delivered++; target.receive(from, copy); } }, bus.delayMs);
+      const copies = bus.duplicateRate && Math.random() < bus.duplicateRate ? 2 : 1;
+      if (copies === 2) bus.duplicated++;
+      for (let c = 0; c < copies; c++) {
+        const copy = JSON.parse(JSON.stringify(message));
+        const delay = bus.delayMs + (bus.reorderMs ? Math.floor(Math.random() * bus.reorderMs) : 0);
+        setTimeout(() => { if (nodes.get(to) === target) { bus.delivered++; target.receive(from, copy); } }, delay);
+      }
     },
   };
   return bus;

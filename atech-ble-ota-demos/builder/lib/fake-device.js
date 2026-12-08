@@ -72,7 +72,10 @@ function createFakeDevice({
       fw: state.fw, build: state.build, app: state.app, ver: state.ver, slot: 'ota_0', slotSize: state.slotSize,
       pending: state.pending, canRollback: state.canRollback, safe: state.safe, crashes: 0, target: '', paired: true,
       appState: state.safe ? 'disabled' : 'running', otaOwner: state.otaOwner, loops: state.loops, up,
-      net: {enabled: true, configured_ssid: 'SimulatedNet', connected: true, ssid: 'SimulatedNet', ip: state.ip, rssi: -51,
+      // faults.wifiDown: the station is not joined; faults.reportIp: the address the board claims (''
+      // for a board that reports none, like one that only reports to the cloud).
+      net: {enabled: true, configured_ssid: 'SimulatedNet', connected: !state.faults.wifiDown, ssid: state.faults.wifiDown ? '' : 'SimulatedNet',
+            ip: state.faults.wifiDown ? '' : (state.faults.reportIp !== undefined ? state.faults.reportIp : state.ip), rssi: -51,
             hostname: `atech-${state.suffix.toLowerCase()}`, mdns: `atech-${state.suffix.toLowerCase()}.local`, port: state.port, proto: 1,
             service: true, transferring: Boolean(state.session), ap_active: false, last_disconnect_reason: 0,
             last_transfer_error: state.lastTransferError, last_transfer_ms: state.lastTransferMs},

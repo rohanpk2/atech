@@ -12,7 +12,8 @@ const {loadConfig, loadDotEnv} = require('./lib/config');
 const gpio = require('./lib/gpio-policy');
 const {JobStore} = require('./lib/jobs');
 const {ProjectStore} = require('./lib/projects');
-const {planProject, validateManifest} = require('./lib/planner');
+const {planProject, validateManifest, checkTransportPreference} = require('./lib/planner');
+const {publicTransports} = require('./lib/transports');
 const {GroupDeploymentStore, groupFinished} = require('./lib/group-deploy');
 const {DeviceRegistry} = require('./lib/devices');
 const {DeploymentStore} = require('./lib/lan-ota');
@@ -405,9 +406,14 @@ function createServer({config, jobs, devices = null, deployments = null, cloud =
 
   // One prompt to a planned project: dryRun answers the manifest only; otherwise the project and its
   // first revision are created and every role's build starts.
+  // What boards can be connected with, for the dashboard's transport choice and its requirements.
+  route('GET', /^\/api\/transports$/, async (req, res) => { sendJson(res, 200, publicTransports()); });
+
   route('POST', /^\/api\/projects\/plan$/, async (req, res) => {
     const body = await readJson(req);
     const prompt = String(body.prompt || '').trim();
+    let transport = null;
+    try { transport = checkTransportPreference(body.transport); } catch (error) { sendJson(res, 400, {error: error.message}); return; }
     // An approved manifest (the one the user previewed) is built as it is: validated, never re-planned.
     if (body.manifest && typeof body.manifest === 'object') {
       const check = validateManifest(body.manifest, {config});
@@ -423,7 +429,7 @@ function createServer({config, jobs, devices = null, deployments = null, cloud =
     }
     if (!prompt) { sendJson(res, 400, {error: 'A prompt is required'}); return; }
     let planned;
-    try { planned = await planProject({prompt, provider: jobs.provider, config}); }
+    try { planned = await planProject({prompt, provider: jobs.provider, config, transport}); }
     catch (error) { sendJson(res, 502, {error: redactSecrets(error.message)}); return; }
     if (!planned.ok) {
       sendJson(res, 400, {error: `The plan cannot be built: ${planned.errors.map(e => e.message).join('; ')}`, errors: planned.errors, manifest: planned.manifest});

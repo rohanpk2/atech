@@ -11,6 +11,7 @@ const path = require('node:path');
 const {loadConfig} = require('./config');
 const {ROLE_PATTERN, LIMITS, normalizeContract, validateContract, crossBoardReport} = require('./contracts');
 const {validateManifest} = require('./planner');
+const {transportById, transportIds} = require('./transports');
 const {DEVICE_ID} = require('./devices');
 
 const MAX_NAME = 80;
@@ -69,10 +70,14 @@ class ProjectStore {
         const project = JSON.parse(fs.readFileSync(file, 'utf8'));
         if (!project || project.id !== id) continue;
         this.projects.set(id, project);
+        let upgraded = false;
         if (!/^[0-9a-f]{32}$/.test(String(project.groupKey || ''))) {   // a project from before group keys existed
           project.groupKey = newGroupKey();
-          this.persist(project);
+          upgraded = true;
         }
+        if (!transportById(project.transport)) { project.transport = 'esp-now'; upgraded = true; }   // before transports existed: ESP-NOW
+        for (const revision of project.revisions || []) if (!transportById(revision.transport)) { revision.transport = project.transport; upgraded = true; }
+        if (upgraded) this.persist(project);
       } catch { /* ignore an unreadable project */ }
     }
   }
@@ -118,7 +123,9 @@ class ProjectStore {
     return normalizeContract(contract);
   }
 
-  create({name, ownerId = null, roles, contract = null}) {
+  // transport: a registry id (builder/lib/transports.js); ESP-NOW when not given.
+  create({name, ownerId = null, roles, contract = null, transport = 'esp-now'}) {
+    if (!transportById(transport)) throw new Error(`Unknown transport "${transport}"; one of ${transportIds().join(', ')}`);
     const text = String(name ?? '').trim();
     if (!text || text.length > MAX_NAME) throw new Error(`A project name of 1 to ${MAX_NAME} characters is required`);
     const normalizedRoles = this.normalizeRoles(roles);
@@ -127,6 +134,7 @@ class ProjectStore {
     const project = {
       id: crypto.randomBytes(6).toString('hex'), name: text, ownerId: ownerId == null ? null : String(ownerId),
       roles: normalizedRoles, contract: normalizedContract, assignments: {}, revisions: [], createdAt: now, updatedAt: now,
+      transport: String(transport),
       // The project's group key: the secret its role images share so its boards find and pair with
       // each other and no other project can join. Baked into each role build; never served.
       groupKey: newGroupKey(),
@@ -190,7 +198,7 @@ class ProjectStore {
     });
     const revisionContract = contract == null ? project.contract : this.validateContractFor(contract, project.roles);
     return {rev: project.revisions.length + 1, prompt: text, roles: revisionRoles, contract: revisionContract,
-            contractHash: contractHashOf(revisionContract), builds: {}, createdAt: new Date().toISOString()};
+            contractHash: contractHashOf(revisionContract), transport: project.transport || 'esp-now', builds: {}, createdAt: new Date().toISOString()};
   }
 
   // Appends a revision without building it (buildRevision() builds it later).
@@ -231,6 +239,7 @@ class ProjectStore {
       name: manifest.name, ownerId,
       roles: manifest.boards.map(b => ({role: b.role, demo: b.demo, description: b.description})),
       contract: manifest.contract,
+      transport: manifest.connection,
     });
     const project = this.lookup(created.id);
     project.plan = {prompt: String(prompt ?? '').trim(), manifest: clone(manifest), model, plannedAt: new Date().toISOString()};
@@ -267,9 +276,10 @@ class ProjectStore {
     for (const role of revision.roles) {
       const job = this.jobs.create({
         demo: role.demo, prompt: role.prompt, deviceId: role.deviceId, ownerId: project.ownerId,
-        project: {id: project.id, name: project.name, rev: revision.rev, role: role.role, roles, contract: revision.contract},
+        project: {id: project.id, name: project.name, rev: revision.rev, role: role.role, roles, contract: revision.contract,
+                  transport: revision.transport || project.transport || 'esp-now'},
         buildSecrets: {groupKey: project.groupKey, contractHash: revision.contractHash, members: project.roles.length,
-                       roster: Object.fromEntries(revision.roles.map(r => [r.role, r.deviceId || '']))},
+                       roster: Object.fromEntries(revision.roles.map(r => [r.role, r.deviceId || ''])), transport: revision.transport || project.transport || 'esp-now'},
       });
       jobIds[role.role] = job.id;
     }

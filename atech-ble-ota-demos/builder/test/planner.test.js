@@ -12,10 +12,22 @@ test('the doorbell manifest is valid', () => {
   assert.deepEqual(validateManifest(DOORBELL_MANIFEST, {config}), {ok: true, errors: []});
 });
 
-test('anything but ESP-NOW is refused as the connection', () => {
+test('only the registry transports are accepted as the connection', () => {
   for (const connection of ['wifi', 'ble', 'matter', 'mesh', 'other', '']) {
     assert.ok(rules(manifest({connection})).includes('connection'), connection);
   }
+  assert.equal(validateManifest(manifest({connection: 'wifi-lan'}), {config}).ok, true, 'Wi-Fi LAN is a transport');
+  assert.equal(validateManifest(manifest({connection: 'esp-now'}), {config}).ok, true);
+});
+
+test('a requested transport is enforced: a plan that picks another is refused', () => {
+  const result = validateManifest(manifest({connection: 'wifi-lan'}), {config, transport: 'esp-now'});
+  assert.equal(result.ok, false);
+  assert.ok(result.errors.some(e => e.rule === 'connection' && /esp-now/.test(e.message) && /wifi-lan/.test(e.message)));
+  assert.equal(validateManifest(manifest({connection: 'wifi-lan'}), {config, transport: 'wifi-lan'}).ok, true);
+  assert.equal(validateManifest(manifest(), {config, transport: null}).ok, true, 'no preference: any transport');
+  assert.ok(rules(manifest({connection: 'wifi-lan'})).length === 0);
+  assert.throws(() => validateManifest(manifest(), {config, transport: 'ble'}), /transport/i, 'an unknown preference is a caller error');
 });
 
 test('hardware outside the vocabulary or on a reserved pin is refused with its name', () => {
@@ -68,6 +80,9 @@ test('planProject asks the model for a manifest with the platform facts and retu
   assert.equal(result.model, 'fake-model');
   const {system, messages} = provider.planCalls[0];
   assert.match(system, /ESP-NOW/);
+  assert.match(system, /Wi-Fi LAN/);
+  assert.match(system, /same Wi-Fi network/);
+  assert.doesNotMatch(system, /over ESP-NOW only/);
   assert.match(system, /1, 2, 4/);           // the GPIO policy
   assert.match(system, /16/);                // the key limit
   assert.match(system, /unsupported/);
@@ -75,6 +90,19 @@ test('planProject asks the model for a manifest with the platform facts and retu
   assert.match(messages[0].content, /Pressing the button on Board A/);
   assert.doesNotMatch(buildPlannerPrompt({config}), /—/);
   assert.equal(buildPlannerMessages({prompt: 'x'})[0].role, 'user');
+});
+
+test('planProject passes the chosen transport to the model and enforces it on the answer', async () => {
+  const wifi = {...JSON.parse(JSON.stringify(DOORBELL_MANIFEST)), connection: 'wifi-lan'};
+  const provider = fakeProvider([], {plans: [wifi, DOORBELL_MANIFEST]});
+  const chosen = await planProject({prompt: 'Two boards over the house Wi-Fi', provider, config, transport: 'wifi-lan'});
+  assert.equal(chosen.ok, true);
+  assert.equal(chosen.manifest.connection, 'wifi-lan');
+  assert.match(provider.planCalls[0].messages[0].content, /wifi-lan/);
+  assert.match(provider.planCalls[0].messages[0].content, /Wi-Fi LAN/);
+  const ignored = await planProject({prompt: 'Two boards', provider, config, transport: 'wifi-lan'});   // the model answered esp-now
+  assert.equal(ignored.ok, false);
+  assert.ok(ignored.errors.some(e => e.rule === 'connection'));
 });
 
 test('planProject reports a manifest the platform cannot build instead of creating anything', async () => {

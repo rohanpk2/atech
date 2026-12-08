@@ -14,6 +14,7 @@ const path = require('node:path');
 const crypto = require('node:crypto');
 const {loadConfig} = require('./config');
 const {DEFAULT_PORT} = require('./devices');
+const {transportById, firmwareIdFor} = require('./transports');
 
 const DEFAULTS = Object.freeze({stepTimeoutMs: 300000, discoveryWaitMs: 60000, pairAssistAfterMs: 20000, propagationTimeoutMs: 15000, pollMs: 250,
                                 attempts: 3, retryDelaysMs: [2000, 5000], keep: 50});
@@ -144,6 +145,11 @@ class GroupDeploymentStore {
     if (job.deviceId !== deviceId) {   // the image's ATECH-TARGET names another board: the board would refuse it
       throw new Error(`The build of role "${role.role}" was built for ${job.deviceId || 'no board'}, not ${deviceId}; rebuild the revision after reassigning`);
     }
+    const expectedTransport = revision.transport || project.transport || 'esp-now';
+    const builtTransport = job.project && job.project.transport ? job.project.transport : 'esp-now';
+    if (builtTransport !== expectedTransport) {
+      throw new Error(`Role "${role.role}" build uses ${builtTransport}, the revision uses ${expectedTransport}; rebuild the revision`);
+    }
     const record = this.devices.get(deviceId);
     if (!record) throw new Error(`Role "${role.role}" is assigned to ${deviceId}, which this backend does not know; find and pair it first`);
     if (!record.secret) throw new Error(`${deviceId} (role "${role.role}") is not paired; enter its OTA authorization code first`);
@@ -170,13 +176,42 @@ class GroupDeploymentStore {
       return {...checked, transport: null, deploymentId: null, state: 'queued', stage: 'Queued', attempts: 0, error: null, lastError: null,
               identityVerified: false, percent: 0, startedAt: null, finishedAt: null};
     });
+    const transport = revision.transport || project.transport || 'esp-now';
+    const warnings = this.checkNetwork(steps, transport);
     const now = this.iso();
-    const group = {id: crypto.randomBytes(5).toString('hex'), projectId: project.id, projectName: project.name, rev: revision.rev,
-                   ownerId: ownerId == null ? null : String(ownerId), state: 'queued', stage: 'Queued', steps, verification: null, failure: null, error: null,
+    const group = {id: crypto.randomBytes(5).toString('hex'), projectId: project.id, projectName: project.name, rev: revision.rev, transport,
+                   ownerId: ownerId == null ? null : String(ownerId), state: 'queued', stage: 'Queued', steps, warnings, verification: null, failure: null, error: null,
                    abortRequested: false, createdAt: now, updatedAt: now, startedAt: null, finishedAt: null};
     this.groups.set(group.id, group);
     this.persist();
     return this.snapshot(group);
+  }
+
+  // What a transport needs of the boards before a flash. Wi-Fi LAN: every board reports a joined
+  // station, and boards whose addresses are known share one /24 network; a board whose address is not
+  // known (it only reports to the cloud) passes with a warning, since the network cannot be compared.
+  checkNetwork(steps, transport) {
+    const spec = transportById(transport);
+    const warnings = [];
+    if (!spec || !spec.requiresWifi) return warnings;
+    const known = [];
+    for (const step of steps) {
+      const described = this.devices.describe(step.deviceId);
+      const wifi = described && described.identity && described.identity.wifi ? described.identity.wifi : null;
+      if (!wifi || !wifi.connected) {
+        throw new Error(`${step.deviceId} (role "${step.role}") is not on a Wi-Fi network; join it in step 1 before a ${spec.name} deployment`);
+      }
+      const ip = String(wifi.ip || '');
+      if (/^\d+\.\d+\.\d+\.\d+$/.test(ip)) known.push({deviceId: step.deviceId, ip});
+      else warnings.push(`${step.deviceId} (role "${step.role}") reports no address, so its network could not be compared with the other boards'`);
+    }
+    for (const other of known.slice(1)) {
+      const first = known[0];
+      if (first.ip.split('.').slice(0, 3).join('.') !== other.ip.split('.').slice(0, 3).join('.')) {
+        throw new Error(`${first.deviceId} (${first.ip}) and ${other.deviceId} (${other.ip}) are on different networks; a ${spec.name} project needs one network`);
+      }
+    }
+    return warnings;
   }
 
   run(id) {
@@ -281,6 +316,7 @@ class GroupDeploymentStore {
         if (fresh.deviceId !== step.deviceId || fresh.jobId !== step.jobId) {
           throw new Error(`Role "${step.role}" was reassigned or rebuilt after this deployment was created; create a new one`);
         }
+        this.checkNetwork([step], group.transport || revision.transport || project.transport || 'esp-now');
         const reach = await this.reach(step);
         if (!reach.identity || reach.identity.id !== step.deviceId) throw new Error(`${step.deviceId} answered as ${reach.identity ? reach.identity.id : 'nobody'}`);
         if (Number(reach.identity.demo) !== Number(step.demo)) throw new Error(`This build is for Demo ${step.demo}; ${step.deviceId} runs Demo ${reach.identity.demo}`);
@@ -459,11 +495,15 @@ class GroupDeploymentStore {
         const member = this.isMember(status, group);
         if (!member) allMembers = false;
         const peerIsMember = Boolean(status.peer) && status.peer !== deviceId && members.includes(status.peer);
-        const ok = member && status.paired && status.connected && peerIsMember;
+        const expectedLink = firmwareIdFor(group.transport || 'esp-now');
+        const linkOk = !status.link || !status.link.kind || !expectedLink || status.link.kind === expectedLink;
+        const ok = member && linkOk && status.paired && status.connected && peerIsMember;
         boards[deviceId] = {role: roleOf[deviceId], ok, member, paired: status.paired, connected: status.connected, peer: status.peer,
                             peerRole: roleOf[status.peer] || null, peers: status.peers, project: status.project, link: status.link,
                             rev: status.project ? status.project.rev : null, error: status.error};
-        if (!ok) missing.push(`${deviceId} (${roleOf[deviceId]}): ${this.describeMissing(status, group, members, deviceId)}`);
+        if (!ok) {
+          missing.push(`${deviceId} (${roleOf[deviceId]}): ${!linkOk ? `runs the ${status.link.kind} link, not ${expectedLink}` : this.describeMissing(status, group, members, deviceId)}`);
+        }
       }
       const elapsed = this.now() - started;
       verification.connectivity = {ok: missing.length === 0, boards, error: null, ms: elapsed};
