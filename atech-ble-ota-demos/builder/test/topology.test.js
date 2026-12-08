@@ -56,3 +56,38 @@ test('a plan whose boards share nothing has no arrows and says so', () => {
   assert.deepEqual(m.arrows, []);
   assert.equal(m.description, 'Topology: left and right over Wi-Fi LAN; nothing travels between them');
 });
+
+// Geometry: labels never sit under a node, nodes never overlap, one board is centred, long roles are cut.
+function mesh(roles) {
+  const m = manifest();
+  m.boards = roles.map(role => ({role, demo: 1, description: role, hardware: []}));
+  m.contract = {keys: [], events: []};
+  for (const a of roles) for (const b of roles) if (a !== b) m.contract.events.push({name: `${a}.to.${b}`, from: [a], to: [b]});
+  return m;
+}
+const inside = (x, y, node, w, h, margin = 4) => x > node.x - w / 2 - margin && x < node.x + w / 2 + margin && y > node.y - h / 2 - margin && y < node.y + h / 2 + margin;
+
+test('with two, three and four boards no arrow label and no transport label sits under a node, and nodes never overlap', () => {
+  for (const roles of [['left', 'right'], ['hub', 'left', 'right'], ['north', 'east', 'south', 'west']]) {
+    const m = topologyModel(mesh(roles));
+    assert.equal(m.arrows.length, roles.length * (roles.length - 1), `${roles.length} boards: every ordered pair has an arrow`);
+    for (const arrow of m.arrows) {
+      for (const node of m.nodes) assert.ok(!inside(arrow.lx, arrow.ly, node, m.nodeWidth, m.nodeHeight), `${roles.length} boards: label ${arrow.labels[0]} at (${arrow.lx},${arrow.ly}) is under ${node.role}`);
+    }
+    for (const node of m.nodes) assert.ok(!inside(m.transportLabel.x, m.transportLabel.y, node, m.nodeWidth, m.nodeHeight), `${roles.length} boards: the transport label is under ${node.role}`);
+    for (let i = 0; i < m.nodes.length; i++) for (let j = i + 1; j < m.nodes.length; j++) {
+      const a = m.nodes[i], b = m.nodes[j];
+      assert.ok(Math.abs(a.x - b.x) >= m.nodeWidth + 20 || Math.abs(a.y - b.y) >= m.nodeHeight + 20, `${roles.length} boards: ${a.role} and ${b.role} overlap`);
+    }
+    for (const node of m.nodes) assert.ok(node.x - m.nodeWidth / 2 >= 0 && node.x + m.nodeWidth / 2 <= m.width && node.y - m.nodeHeight / 2 >= 0 && node.y + m.nodeHeight / 2 <= m.height, 'nodes stay inside the drawing');
+  }
+});
+
+test('one board is centred and a long role is cut to fit its node', () => {
+  const one = manifest();
+  one.boards = [{role: 'thermostat-controller-x', demo: 1, description: 'x', hardware: []}];
+  const m = topologyModel(one);
+  assert.equal(m.nodes[0].x, 320);
+  assert.ok(m.nodes[0].label.length <= 19 && m.nodes[0].label.endsWith('...'), m.nodes[0].label);
+  assert.equal(m.nodes[0].role, 'thermostat-controller-x', 'the role itself is untouched');
+});

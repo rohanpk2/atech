@@ -34,7 +34,7 @@
   // The plan as a picture: the boards as nodes (two side by side, more on a ring), one link per pair
   // carrying the connection's name once, and one arrow per direction the contract uses, labelled with
   // what travels. Pure: the SVG is drawn from this by renderTopology. Coordinates are in a 640-wide box.
-  const TOPO_WIDTH = 640, NODE_W = 150, NODE_H = 56, RING_R = 100, ARROW_GAP = 10;
+  const TOPO_WIDTH = 640, NODE_W = 170, NODE_H = 56, RING_RX = 230, RING_RY = 100, ARROW_GAP = 10, LABEL_MAX = 19;
 
   // The point on a's box edge in the direction of b.
   function edgePoint(a, b) {
@@ -49,12 +49,15 @@
     const n = boards.length;
     const height = n <= 2 ? 200 : 300;
     const cx = TOPO_WIDTH / 2, cy = height / 2;
+    // One board sits in the middle, two side by side, more on an ellipse wide enough for the boxes.
     const nodes = boards.map((b, i) => {
       let x, y;
-      if (n <= 2) { x = i === 0 ? 120 : 520; y = cy; }
-      else { const angle = -Math.PI / 2 + (2 * Math.PI * i) / n; x = Math.round(cx + RING_R * Math.cos(angle)); y = Math.round(cy + RING_R * Math.sin(angle)); }
+      if (n === 1) { x = cx; y = cy; }
+      else if (n === 2) { x = i === 0 ? 120 : 520; y = cy; }
+      else { const angle = -Math.PI / 2 + (2 * Math.PI * i) / n; x = Math.round(cx + RING_RX * Math.cos(angle)); y = Math.round(cy + RING_RY * Math.sin(angle)); }
       const assigned = assignments && assignments[b.role];
-      return {role: b.role, demo: b.demo, label: b.role, sub: assigned ? (names[assigned] || assigned) : `Demo ${b.demo || '?'}`, x, y};
+      const label = b.role.length > LABEL_MAX ? `${b.role.slice(0, LABEL_MAX - 3)}...` : b.role;
+      return {role: b.role, demo: b.demo, label, sub: assigned ? (names[assigned] || assigned) : `Demo ${b.demo || '?'}`, x, y};
     });
     const byRole = new Map(nodes.map(node => [node.role, node]));
     const transport = transportName || KNOWN_TRANSPORT_NAMES[manifest && manifest.connection] || String((manifest && manifest.connection) || 'ESP-NOW');
@@ -92,11 +95,10 @@
       arrows.push({from: arrow.from, to: arrow.to, labels: arrow.labels, x1, y1, x2, y2,
                    lx: (x1 + x2) / 2 + nx * 14 * side, ly: (y1 + y2) / 2 + ny * 14 * side + 4});
     }
-    const first = links[0] || null;
-    const transportLabel = first ? {x: (first.x1 + first.x2) / 2, y: (first.y1 + first.y2) / 2 + (arrows.some(a => a.ly > (first.y1 + first.y2) / 2) ? 44 : 20)} : {x: cx, y: height - 12};
+    const transportLabel = {x: cx, y: height - 10};   // beneath the drawing, clear of every box and arrow
     const travel = arrows.map(a => `${words(a.labels)} travel${a.labels.length === 1 ? 's' : ''} from ${a.from} to ${a.to}`);
     const description = `Topology: ${words(nodes.map(node => node.role))} over ${transport}; ${travel.length ? travel.join('; ') : 'nothing travels between them'}`;
-    return {nodes, links, arrows, transport, transportLabel, width: TOPO_WIDTH, height, description};
+    return {nodes, links, arrows, transport, transportLabel, width: TOPO_WIDTH, height, nodeWidth: NODE_W, nodeHeight: NODE_H, description};
   }
 
   // The intro line under the heading, per mode.
@@ -105,13 +107,13 @@
     multi: 'Describe what two or more boards should do together. The planner proposes the boards, each one gets its own application, and you deploy to all of them at once.',
   };
 
-  function mount({doc, win, api, log = () => {}, devices = () => [], refreshDevices = null, demo, pollMs = DEFAULT_POLL_MS}) {
+  function mount({doc, win, api, log = () => {}, devices = () => [], demo, pollMs = DEFAULT_POLL_MS}) {
     const $ = id => doc.getElementById(id);
     const panel = $('projectsPanel');
     if (!panel || typeof api !== 'function') return null;
     const timers = win || root;
     const state = {projects: [], project: null, rev: null, revision: null, manifest: null, prompt: '', group: null, busy: false,
-                   revisionTimer: null, groupTimer: null, rows: new Map(), transports: [], registryOk: false, transport: '', mode: 'single', boardsSignature: null, boardsTimer: null};
+                   revisionTimer: null, groupTimer: null, rows: new Map(), transports: [], registryOk: false, transport: '', mode: 'single', boardsSignature: null, boardsTimer: null, revisionGeneration: 0, groupGeneration: 0};
     const MODE_KEY = `atechMode${demo}`;
     const json = body => ({method: 'POST', headers: {'content-type': 'application/json'}, body: JSON.stringify(body)});
     const el = (tag, className, text) => {
@@ -135,7 +137,7 @@
     function setBusy(flag) {
       state.busy = flag;
       $('projectPlan').disabled = flag;
-      $('projectCreate').disabled = flag || !state.manifest;
+      $('projectCreate').disabled = flag || !state.manifest || Boolean(state.project);   // one project per plan
     }
 
     async function readJson(response) {
@@ -239,9 +241,9 @@
     function renderSdkTransports() {
       const list = $('sdkTransports');
       list.replaceChildren();
-      if (!state.registryOk) { list.hidden = true; return; }
-      for (const t of state.transports) list.append(el('li', '', `${t.name}, up to ${t.maxBoards} boards`));
-      list.hidden = false;
+      for (const t of state.registryOk ? state.transports : []) list.append(el('li', '', `${t.name}, up to ${t.maxBoards} boards`));
+      list.hidden = !state.registryOk;
+      list.parentElement.hidden = !state.registryOk;   // no heading over an empty column
     }
 
     // "Validated on hardware" in the Developer SDK card: the physical two-board runs' record, never a
@@ -260,6 +262,7 @@
         const parts = status.runs.map(r => `${r.run}: ${r.skipped ? 'skipped' : r.ok ? 'pass' : 'fail'}${r.startedAt ? ` (${String(r.startedAt).slice(0, 10)})` : ''}`);
         node.textContent = `Runs on two boards: ${parts.join('; ')}.`;
       } catch (_) { node.hidden = true; }
+      finally { node.parentElement.hidden = node.hidden; }   // no heading over an empty column
     }
 
     // ---------------------------------------------------------------- the plan
@@ -289,17 +292,16 @@
       marker.append(svgEl('path', {class: 'arrowhead', d: 'M 0 0 L 10 5 L 0 10 z'}));
       defs.append(marker);
       svg.append(defs);
+      // Lines first, boxes over them, words last so nothing covers a label.
       for (const link of model.links) svg.append(svgEl('line', {class: 'link', x1: link.x1, y1: link.y1, x2: link.x2, y2: link.y2}));
-      svg.append(svgEl('text', {class: 'transport', x: model.transportLabel.x, y: model.transportLabel.y, 'text-anchor': 'middle'}, model.transport));
-      for (const arrow of model.arrows) {
-        svg.append(svgEl('line', {class: 'arrow', x1: arrow.x1, y1: arrow.y1, x2: arrow.x2, y2: arrow.y2, 'marker-end': 'url(#arrowhead)'}));
-        svg.append(svgEl('text', {class: 'arrow-label', x: arrow.lx, y: arrow.ly, 'text-anchor': 'middle'}, arrow.labels.join(', ')));
-      }
+      for (const arrow of model.arrows) svg.append(svgEl('line', {class: 'arrow', x1: arrow.x1, y1: arrow.y1, x2: arrow.x2, y2: arrow.y2, 'marker-end': 'url(#arrowhead)'}));
       for (const node of model.nodes) {
         svg.append(svgEl('rect', {class: 'node', x: node.x - NODE_W / 2, y: node.y - NODE_H / 2, width: NODE_W, height: NODE_H, rx: 10}));
         svg.append(svgEl('text', {class: 'node-label', x: node.x, y: node.y - 4, 'text-anchor': 'middle'}, node.label));
         svg.append(svgEl('text', {class: 'node-sub', x: node.x, y: node.y + 16, 'text-anchor': 'middle'}, node.sub));
       }
+      for (const arrow of model.arrows) svg.append(svgEl('text', {class: 'arrow-label', x: arrow.lx, y: arrow.ly, 'text-anchor': 'middle'}, arrow.labels.join(', ')));
+      svg.append(svgEl('text', {class: 'transport', x: model.transportLabel.x, y: model.transportLabel.y, 'text-anchor': 'middle'}, model.transport));
       host.append(svg);
       host.hidden = false;
       note.textContent = `Boards talk over ${model.transport}. Arrows show what travels and in which direction.`;
@@ -400,8 +402,19 @@
         const response = await api('/api/projects/plan', json(chosenTransport ? {prompt, dryRun: true, transport: chosenTransport} : {prompt, dryRun: true}));
         const body = await readJson(response);
         if (response.ok && body.manifest) {
+          // A new plan is a new project: whatever was on screen steps aside.
+          stopTimers();
+          state.project = null;
+          state.rev = null;
+          state.revision = null;
+          state.group = null;
+          state.rows.clear();
           state.manifest = body.manifest;
           state.prompt = prompt;
+          renderRoles();
+          renderGroup();
+          renderBoards(true);
+          renderList();
           renderPreview(body.manifest);
           setBadge('Plan ready', 'neutral');
           const count = (body.manifest.boards || []).length;
@@ -464,12 +477,14 @@
       state.group = null;
       state.manifest = manifest || (project.plan && project.plan.manifest) || null;
       state.rows.clear();
-      $('projectPrompt').value = (project.plan && project.plan.prompt) || $('projectPrompt').value;
+      state.prompt = (project.plan && project.plan.prompt) || '';
+      $('projectPrompt').value = state.prompt || $('projectPrompt').value;
       renderPreview(state.manifest);
       renderRoles();
       renderBoards(true);
       renderGroup();
       renderList();
+      setBusy(false);
     }
 
     function buildOf(role) {
@@ -513,26 +528,46 @@
       return line;
     }
 
-    // Everything a card shows, so a poll re-renders only on a change and never tears down an open picker.
+    // What shapes a card (not the clock: a cloud board's "seen" time changes every report), so a poll
+    // rebuilds the cards only on a real change and never tears down a picker the user is in.
     function boardsSignature(boards) {
       const project = state.project;
       return JSON.stringify([(project.roles || []).map(r => [r.role, r.demo]), project.assignments || {}, project.transport, boards.map(b => {
         const wifi = (b.identity && b.identity.wifi) || {};
-        return [b.id, b.name, b.online, b.simulated, b.via, b.missing, b.demo, wifi.connected, wifi.ip, b.cloud && b.cloud.lastSeenAt, b.cloud && b.cloud.registered, b.host];
+        return [b.id, b.name, b.online, b.simulated, b.via, b.missing, b.demo, wifi.connected, wifi.ip, b.cloud && b.cloud.registered, b.host];
       })]);
+    }
+
+    function cardOf(deviceId) {
+      return [...$('projectBoards').querySelectorAll('.board-card')].find(card => card.dataset.id === deviceId) || null;
+    }
+
+    function focusBoard(deviceId) {
+      const card = cardOf(deviceId);
+      const select = card ? card.querySelector('select') : null;
+      if (select) select.focus();
     }
 
     function renderBoards(force = false) {
       const container = $('projectBoards');
       if (!state.project) { container.replaceChildren(); state.boardsSignature = null; renderAssignHint([]); return; }
       const boards = boardsForDemo();
+      const wifiProject = state.project.transport === 'wifi-lan';
       const signature = boardsSignature(boards);
-      if (!force && signature === state.boardsSignature) return;
+      const inUse = doc.activeElement && doc.activeElement !== doc.body && container.contains(doc.activeElement);
+      if (signature === state.boardsSignature || (!force && inUse)) {
+        // The words follow the registry in place; a structural change waits until the picker is left.
+        for (const board of boards) {
+          const card = cardOf(board.id);
+          if (card) card.querySelector('.presence').textContent = presenceLine(board, wifiProject);
+        }
+        return;
+      }
       state.boardsSignature = signature;
       container.replaceChildren();
-      const wifiProject = state.project.transport === 'wifi-lan';
       for (const board of boards) {
         const card = el('div', `board-card${board.missing ? ' missing' : ''}`);
+        card.dataset.id = board.id;
         const head = el('div', 'board-name');
         const dot = el('span', `dot ${board.missing ? 'unknown' : board.online ? 'online' : 'offline'}`);
         dot.setAttribute('aria-hidden', 'true');
@@ -555,7 +590,7 @@
           select.append(option);
         }
         select.value = current;
-        select.addEventListener('change', () => { assignBoard(board.id, select.value); });
+        select.addEventListener('change', () => { select.disabled = true; assignBoard(board.id, select.value); });
         pick.append(select);
         card.append(head, el('span', 'mono', board.id), el('span', 'presence', presenceLine(board, wifiProject)), pick);
         container.append(card);
@@ -581,29 +616,41 @@
 
     // A board moves to a role: its previous role is cleared first, then the role is taken (a role held
     // by another board moves to this one; the backend overwrites). "No role" clears the board's role.
+    // Whatever the backend ended up holding is what the screen shows, even when the second step failed.
     async function assignBoard(deviceId, role) {
       if (!state.project) return;
       const previous = roleOf(deviceId);
+      const name = boardLabel(deviceId);
       const post = body => api(`/api/projects/${state.project.id}/assign`, json(body));
+      let changed = false;
+      let cleared = '';
       try {
         if (previous && previous !== role) {
-          const cleared = await post({role: previous, deviceId: null});
-          const clearedBody = await readJson(cleared);
-          if (!cleared.ok) { setStatus(clearedBody.error || `The board could not be moved (HTTP ${cleared.status}).`, 'error'); renderBoards(true); return; }
-          state.project = clearedBody;
+          const response = await post({role: previous, deviceId: null});
+          const body = await readJson(response);
+          if (!response.ok) { setStatus(body.error || `The board could not be moved (HTTP ${response.status}).`, 'error'); return; }
+          state.project = body;
+          changed = true;
+          cleared = `${name} no longer runs "${previous}"`;
         }
         if (role) {
           const response = await post({role, deviceId});
           const body = await readJson(response);
-          if (!response.ok) { setStatus(body.error || `The board could not be assigned (HTTP ${response.status}).`, 'error'); renderBoards(true); return; }
+          if (!response.ok) {
+            setStatus(`${cleared ? `${cleared} and ` : `${name} `}could not take "${role}": ${body.error || `HTTP ${response.status}`}.`, 'error');
+            return;
+          }
           state.project = body;
-        }
-        renderRoles();
-        renderList();
-        renderPreview(state.manifest);
+          changed = true;
+          setStatus(`${name} will run the "${role}" application.`, 'neutral');
+        } else setStatus(`${name} has no role.`, 'neutral');
+      } catch (error) {
+        setStatus(`${cleared ? `${cleared}; ` : ''}the board could not be assigned: ${error.message}`, 'error');
+      } finally {
+        if (changed) { renderRoles(); renderList(); renderPreview(state.manifest); }
         renderBoards(true);
-        setStatus(role ? `${deviceId} will run the "${role}" application.` : `${deviceId} has no role.`, 'neutral');
-      } catch (error) { setStatus(`The board could not be assigned: ${error.message}`, 'error'); renderBoards(true); }
+        focusBoard(deviceId);
+      }
     }
 
     function startBoardsPolling() {
@@ -683,8 +730,9 @@
         parts.bar.firstChild.style.width = `${percent}%`;
         parts.bar.setAttribute('aria-valuenow', String(percent));
         parts.stage.textContent = build
-          ? (buildState === 'failed' ? `Build failed: ${build.error || 'unknown error'}` : buildState === 'ready' ? `${build.appName || 'Application'} ready (build ${build.buildId || ''}).` : `${build.stage || BUILD_BADGES[buildState]}.`)
+          ? (buildState === 'failed' ? `Build failed: ${build.error || 'unknown error'}` : buildState === 'ready' ? `${build.appName || 'Application'} ready.` : `${build.stage || BUILD_BADGES[buildState]}.`)
           : 'Waiting for the build to start.';
+        if (build && build.buildId) parts.stage.title = `build ${build.buildId}`; else parts.stage.removeAttribute('title');
       }
       const overall = roles.length ? Math.round(total / roles.length) : 0;
       const progress = $('projectProgress');
@@ -729,28 +777,28 @@
 
     function startRevisionPolling() {
       if (state.revisionTimer) timers.clearTimeout(state.revisionTimer);
-      const project = state.project;
+      const projectId = state.project.id;
       const rev = state.rev;
+      const generation = ++state.revisionGeneration;   // a newer loop retires this one
+      const live = () => generation === state.revisionGeneration && state.project && state.project.id === projectId && state.rev === rev;
       const tick = async () => {
-        if (state.project !== project) return;
+        if (!live()) return;
         try {
-          const response = await api(`/api/projects/${project.id}/revisions/${rev}`);
+          const response = await api(`/api/projects/${projectId}/revisions/${rev}`);
+          if (!live()) return;
           if (response.ok) {
             state.revision = await readJson(response);
             renderRoles();
             const builds = Object.values(state.revision.builds || {});
             if (builds.length && builds.every(b => BUILD_FINAL.includes(b.state))) {
               state.revisionTimer = null;
-              if (builds.every(b => b.state === 'ready')) {
-                setStatus(unassignedRoles().length ? 'Every application is ready. Give every role a board in step 3, then deploy.' : 'Every application is ready. Deploy when the boards are online.', 'success');
-              } else {
-                setStatus('A build failed. Read its row above; a new prompt starts a new revision.', 'error');
-              }
+              if (!builds.every(b => b.state === 'ready')) setStatus('A build failed. Read its row above, then plan again.', 'error');
+              else if (!state.group) setStatus(unassignedRoles().length ? 'Every application is ready. Give every role a board in step 3, then deploy.' : 'Every application is ready. Deploy when the boards are online.', 'success');
               return;
             }
           }
         } catch (_) { /* one failed poll never stops the loop */ }
-        state.revisionTimer = timers.setTimeout(tick, pollMs);
+        if (live()) state.revisionTimer = timers.setTimeout(tick, pollMs);
       };
       tick();
     }
@@ -798,10 +846,12 @@
     function startGroupPolling() {
       if (state.groupTimer) timers.clearTimeout(state.groupTimer);
       const group = state.group;
+      const generation = ++state.groupGeneration;
       const tick = async () => {
-        if (!state.group || state.group.id !== group.id) return;
+        if (generation !== state.groupGeneration || !state.group || state.group.id !== group.id) return;
         try {
           const response = await api(`/api/group-deployments/${group.id}`);
+          if (generation !== state.groupGeneration) return;
           if (response.ok) {
             state.group = await readJson(response);
             renderGroup();
@@ -812,7 +862,7 @@
             }
           }
         } catch (_) { /* one failed poll never stops the loop */ }
-        state.groupTimer = timers.setTimeout(tick, pollMs);
+        if (generation === state.groupGeneration) state.groupTimer = timers.setTimeout(tick, pollMs);
       };
       tick();
     }
@@ -981,8 +1031,8 @@
     // ---------------------------------------------------------------- existing projects
     function describeProject(project) {
       const revisions = (project.revisions || []).length;
-      const where = project.active ? `revision ${project.active.rev} on the boards` : project.mixed ? 'partly deployed' : 'not deployed yet';
-      return `${project.name}: ${revisions} revision${revisions === 1 ? '' : 's'}, ${where}`;
+      const where = project.active ? `version ${project.active.rev} on the boards` : project.mixed ? 'partly deployed' : 'not deployed yet';
+      return `${project.name}: ${revisions} version${revisions === 1 ? '' : 's'}, ${where}`;
     }
 
     function renderList() {
@@ -1008,8 +1058,9 @@
         if (response.ok) {
           const groups = await readJson(response);
           const latest = Array.isArray(groups) && groups.length ? groups[0] : null;
-          if (latest && latest.rev === state.rev) {
+          if (latest && latest.rev === state.rev && (!latest.projectId || latest.projectId === project.id)) {
             state.group = latest;
+            setStatus('', 'neutral');   // the deployment's own line says where things stand
             renderGroup();
             if (GROUP_RUNNING.includes(latest.state)) startGroupPolling();
           }
@@ -1032,7 +1083,7 @@
     // answers 404, the switch disappears and the dashboard says nothing about a feature it lacks.
     async function start() {
       const status = await refreshList();
-      if (status === 404) { $('modeSwitch').hidden = true; panel.hidden = true; doc.body.dataset.mode = 'single'; return false; }
+      if (status === 404) { $('modeSwitch').hidden = true; panel.hidden = true; doc.body.dataset.mode = 'single'; renderSdkTransports(); return false; }
       $('modeMulti').disabled = false;
       setMode(initialMode());
       if (status !== 200 && status !== 0) setStatus(`The project service answered HTTP ${status}.`, 'error');
@@ -1047,12 +1098,14 @@
     $('projectFlash').addEventListener('click', () => { flash(); });
     $('projectRetry').addEventListener('click', () => { retry(); });
     $('projectPrompt').addEventListener('input', () => {
-      if (state.manifest && $('projectPrompt').value.trim() !== state.prompt) { state.manifest = null; $('projectCreate').disabled = true; setBadge('Idle', 'neutral'); renderTitle(); renderSteps(); }
+      if (state.manifest && $('projectPrompt').value.trim() !== state.prompt) { state.manifest = null; $('projectCreate').disabled = true; setBadge('Idle', 'neutral'); renderPreview(null); }
     });
     setBadge('Idle', 'neutral');
     setStatus('', 'neutral');
     doc.body.dataset.mode = 'single';
     renderGroup();
+    renderSdkTransports();                                   // the SDK card's data columns wait for the backend
+    $('projectHardwareStatus').parentElement.hidden = true;
     start().then(ok => { if (ok) { loadTransports(); loadHardwareStatus(); } });
     return {state, refresh: refreshList, select, plan, create, flash, retry, setMode};
   }

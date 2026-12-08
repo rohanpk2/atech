@@ -174,5 +174,12 @@ for (const cls of ['.modes', '.methods.four', '.project-flow', '.project-head', 
   assert.ok(builderCss.includes(cls), `builder.css must style ${cls}`);
 }
 assert.deepEqual((builderCss.match(/#[0-9a-f]{3,8}\b/gi) || []).filter(c => c.toLowerCase() !== '#fff'), [], 'no new colour literals: the tokens of styles.css only');
+assert.match(builderCss, /\.methods\.four \.method strong::before \{ display: none; \}/, 'the connection cards carry no decorative dot');
+assert.match(builderCss, /\.topology \{[^}]*overflow-x: auto/, 'a narrow screen scrolls the drawing inside its box');
+assert.match(builderCss, /\.topology svg \{[^}]*min-width: 480px/, 'the drawing never shrinks below a readable width');
+assert.match(builderCss, /\.phases span, \.cell-state \{[^}]*color: var\(--muted\)/, 'resting chips read at AA contrast');
+assert.match(builderCss, /\.cell::before \{ content: attr\(data-label\); color: var\(--muted\)/, 'the row cells name themselves at every width');
+assert.match(builderCss, /\.cell \{[^}]*overflow-wrap: anywhere/, 'long stage text wraps inside its cell');
+assert.match(builderCss, /\.topology \.arrow-label \{[^}]*paint-order: stroke/, 'arrow labels keep a halo over the lines');
 
 console.log('Atech builder UI structure tests passed');

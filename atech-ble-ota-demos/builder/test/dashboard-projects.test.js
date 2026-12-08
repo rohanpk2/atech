@@ -237,6 +237,9 @@ for (const demo of [1, 2]) {
     assert.ok(calls.filter(c => c.url === '/api/projects/p1/revisions/1').length >= 3, 'the revision is polled');
     assert.deepEqual(rows().map(r => cell(r, 'build').textContent), ['Ready', 'Ready']);
     assert.ok(rows().every(r => cell(r, 'build').classList.contains('done')));
+    assert.match(rows()[0].querySelector('.cell-build').textContent, /left app ready\.$/, 'the stage line is plain');
+    assert.doesNotMatch(rows()[0].querySelector('.cell-build').textContent, /b-left/, 'the build id is not copy');
+    assert.equal(doc.getElementById('projectCreate').disabled, true, 'the plan became a project: no second project from the same button');
     assert.deepEqual(rows().map(r => cell(r, 'deploy').textContent), ['Not deployed', 'Not deployed']);
     assert.deepEqual(rows().map(r => cell(r, 'link').textContent), ['Not checked', 'Not checked']);
     assert.match(rows()[0].querySelector('.cell-role').textContent, /left[\s\S]*no board yet/);
@@ -315,7 +318,7 @@ test('an existing project is listed and selectable; a failed group shows diagnos
   const {doc, errors} = await bootDashboard(1, {routes, calls, hash: '#multi-board'});
   const list = doc.getElementById('projectList');
   assert.equal(list.querySelectorAll('button').length, 1, 'the existing project is listed');
-  assert.match(list.textContent, /Doorbell/);
+  assert.match(list.textContent, /Doorbell: 1 version, not deployed yet/, 'versions, never revisions');
   list.querySelector('button').click();
   await wait(100);
   assert.equal(doc.querySelectorAll('#projectRoles .board-row').length, 2);
@@ -706,5 +709,160 @@ test('the Developer SDK card lists the links, the connections this backend offer
   for (const id of ['sdkReadme', 'sdkApi', 'sdkHeaders', 'sdkExampleEspNow', 'sdkExampleWifi', 'sdkExampleBle']) {
     assert.ok(doc.getElementById(id).href.startsWith('https://github.com/rohanpk2/atech/'), `${id} links into the repository`);
   }
+  assert.deepEqual(errors, [], errors.join(' | '));
+});
+
+// ---------------- the review's fix pass
+test('fix: assigning a board while the builds run keeps the revision polling, and reselecting runs one loop', async () => {
+  const calls = [];
+  let current = project(1);
+  let revisionAnswer = sequence([...Array(6).fill(revisionView(1, 'compiling', 'queued')), revisionView(1, 'ready', 'ready')]);
+  const routes = {
+    ...MODE_ROUTES, '/api/devices': DEVICES(1), '/api/projects': () => [current], '/api/projects/p1': () => current,
+    '/api/projects/p1/revisions/1': () => revisionAnswer(),
+    '/api/projects/p1/assign': (init, body) => { current = {...current, assignments: {...current.assignments, [body.role]: body.deviceId}}; return current; },
+    '/api/group-deployments': [],
+  };
+  const {doc, errors, window} = await bootDashboard(1, {routes, calls, hash: '#multi-board'});
+  doc.getElementById('projectList').querySelector('button').click();
+  await wait(40);
+  const runs = doc.querySelector('#projectBoards .board-card select');
+  runs.value = 'left';
+  runs.dispatchEvent(new window.Event('change'));
+  await wait(400);
+  assert.deepEqual([...doc.querySelectorAll('#projectRoles .cell-build .cell-state')].map(c => c.textContent), ['Ready', 'Ready'], 'the builds were followed to the end');
+  assert.ok(calls.filter(c => c.url === '/api/projects/p1/revisions/1').length >= 7, 'the revision kept being polled after the assignment');
+  // reselecting the project while a loop runs does not double the polling
+  current = project(1);
+  revisionAnswer = () => revisionView(1, 'compiling', 'queued');
+  doc.getElementById('projectList').querySelector('button').click();
+  await wait(10);
+  doc.getElementById('projectList').querySelector('button').click();
+  const before = calls.filter(c => c.url === '/api/projects/p1/revisions/1').length;
+  await wait(160);
+  const polled = calls.filter(c => c.url === '/api/projects/p1/revisions/1').length - before;
+  assert.ok(polled >= 3 && polled <= 7, `one loop polls about five times in 160 ms at 30 ms; saw ${polled}`);
+  assert.deepEqual(errors, [], errors.join(' | '));
+});
+
+test('fix: cloud boards that report every poll keep their cards, the picker keeps focus, presence updates in place', async () => {
+  let seen = 0;
+  let online = true;
+  const cloudBoard = () => {
+    const b = boardRecord(A, 'Board A', 1, '');
+    b.via = 'cloud'; b.host = ''; b.online = online;
+    b.cloud = {registered: true, online, lastSeenAt: new Date(Date.now() - (seen++) * 1000).toISOString()};
+    return {devices: [b]};
+  };
+  const routes = {...listedProject(), '/api/devices': cloudBoard, '/api/projects/p1/assign': () => project(1, {assignments: {left: A}})};
+  const {doc, errors, window} = await bootDashboard(1, {routes, hash: '#multi-board'});
+  doc.getElementById('projectList').querySelector('button').click();
+  await wait(100);
+  const select = doc.querySelector('#projectBoards .board-card select');
+  assert.match(doc.querySelector('#projectBoards .presence').textContent, /Online via the cloud, seen/);
+  select.focus();
+  assert.equal(doc.activeElement, select);
+  await wait(150);
+  assert.ok(doc.contains(select), 'a changing lastSeenAt does not rebuild the cards');
+  assert.equal(doc.activeElement, select, 'focus stays on the picker');
+  select.value = 'left';
+  select.dispatchEvent(new window.Event('change'));
+  await wait(80);
+  const after = doc.querySelector('#projectBoards .board-card select');
+  assert.equal(after.value, 'left');
+  assert.equal(doc.activeElement, after, 'focus returns to the picker after an assignment');
+  online = false;
+  await wait(150);
+  assert.ok(doc.contains(after), 'a real change waits while the picker has focus');
+  after.blur();
+  await wait(150);
+  assert.ok(doc.querySelector('#projectBoards .board-card .dot.offline'), 'once focus leaves, the cards follow the registry');
+  assert.deepEqual(errors, [], errors.join(' | '));
+});
+
+test('fix: a move whose second step fails says both facts and shows the cleared state', async () => {
+  let current = project(1, {assignments: {left: A}});
+  const routes = {...listedProject({assignments: {left: A}}), '/api/projects/p1': () => current,
+    '/api/projects/p1/assign': (init, body) => {
+      if (body.deviceId === null) { current = {...current, assignments: {}}; return current; }
+      return {status: 409, body: {error: 'role busy'}};
+    }};
+  const {doc, errors, window} = await bootDashboard(1, {routes, hash: '#multi-board'});
+  doc.getElementById('projectList').querySelector('button').click();
+  await wait(100);
+  const select = doc.querySelector('#projectBoards .board-card select');
+  select.value = 'right';
+  select.dispatchEvent(new window.Event('change'));
+  await wait(100);
+  assert.match(doc.getElementById('projectStatus').textContent, /Board A no longer runs "left" and could not take "right": role busy/);
+  assert.equal(doc.querySelector('#projectBoards .board-card select').value, '', 'the card shows what the backend holds');
+  assert.match(doc.querySelector('#projectRoles .board-row .cell-role').textContent, /no board yet/, 'the row shows the cleared role');
+  assert.match(doc.getElementById('projectAssignHint').textContent, /Give a board to "left" and "right"/);
+  assert.deepEqual(errors, [], errors.join(' | '));
+});
+
+test('fix: the SDK card hides a column whose data the backend does not report', async () => {
+  const a = await bootDashboard(2, {routes: {}});
+  assert.equal(a.doc.getElementById('sdkTransports').parentElement.hidden, true, 'no heading over an empty list');
+  assert.equal(a.doc.getElementById('projectHardwareStatus').parentElement.hidden, true);
+  const b = await bootDashboard(1, {routes: MODE_ROUTES});
+  assert.equal(b.doc.getElementById('sdkTransports').parentElement.hidden, false);
+  assert.equal(b.doc.getElementById('projectHardwareStatus').parentElement.hidden, false);
+  const c = await bootDashboard(1, {routes: {...MODE_ROUTES, '/api/hardware-acceptance': {status: 500, body: {}}}});
+  assert.equal(c.doc.getElementById('projectHardwareStatus').parentElement.hidden, true);
+  assert.deepEqual(a.errors.concat(b.errors, c.errors), []);
+});
+
+test('fix: a selected project keeps its plan when the prompt box is touched; a changed prompt hides the stale plan', async () => {
+  const {doc, errors, window} = await bootDashboard(1, {routes: listedProject(), hash: '#multi-board'});
+  doc.getElementById('projectList').querySelector('button').click();
+  await wait(100);
+  assert.equal(doc.getElementById('projectPreview').hidden, false);
+  const prompt = doc.getElementById('projectPrompt');
+  assert.equal(prompt.value, PROMPT, 'the prompt box shows the project\'s brief');
+  prompt.dispatchEvent(new window.Event('input'));
+  assert.equal(doc.getElementById('projectPreview').hidden, false, 'an unchanged prompt keeps the plan');
+  prompt.value = `${PROMPT} And a buzzer.`;
+  prompt.dispatchEvent(new window.Event('input'));
+  assert.equal(doc.getElementById('projectPreview').hidden, true, 'a new brief is a new plan');
+  assert.equal(doc.getElementById('projectTopology').hidden, true);
+  assert.equal(doc.getElementById('projectCreate').disabled, true);
+  assert.deepEqual(errors, [], errors.join(' | '));
+});
+
+test('fix: planning again after a project exists starts over, and Create makes one project per plan', async () => {
+  const calls = [];
+  const base = project(1);
+  const routes = {...MODE_ROUTES, '/api/devices': DEVICES(1), '/api/projects': [], '/api/projects/p1': base,
+    '/api/projects/plan': (init, body) => (body && body.dryRun ? {manifest: manifest(1), model: 'm'} : {status: 202, body: {project: base, rev: 1, builds: {left: 'j1', right: 'j2'}, manifest: manifest(1)}}),
+    '/api/projects/p1/revisions/1': revisionView(1, 'ready', 'ready'), '/api/group-deployments': []};
+  const {doc, errors} = await bootDashboard(1, {routes, calls, hash: '#multi-board'});
+  doc.getElementById('projectPrompt').value = PROMPT;
+  doc.getElementById('projectPlan').click();
+  await wait(60);
+  doc.getElementById('projectCreate').click();
+  await wait(120);
+  assert.equal(doc.querySelectorAll('#projectRoles .board-row').length, 2);
+  assert.equal(doc.getElementById('projectCreate').disabled, true);
+  doc.getElementById('projectCreate').click();
+  await wait(60);
+  assert.equal(calls.filter(c => c.url === '/api/projects/plan' && !(c.body && c.body.dryRun)).length, 1, 'a disabled button creates nothing');
+  doc.getElementById('projectPlan').click();
+  await wait(60);
+  assert.equal(doc.querySelectorAll('#projectRoles .board-row').length, 0, 'a new plan is a new project: the old rows go');
+  assert.equal(doc.getElementById('projectCreate').disabled, false);
+  assert.equal(doc.getElementById('projectStepPlan').dataset.state, 'active');
+  assert.deepEqual(errors, [], errors.join(' | '));
+});
+
+test('fix: a selected project never adopts another project\'s deployment', async () => {
+  const stray = groupView('succeeded', ['succeeded', 'succeeded'], {verification: VERIFIED, projectId: 'p9', projectName: 'Other'});
+  const routes = {...listedProject(), '/api/group-deployments': [stray]};
+  const {doc, errors} = await bootDashboard(1, {routes, hash: '#multi-board'});
+  doc.getElementById('projectList').querySelector('button').click();
+  await wait(100);
+  assert.equal(doc.getElementById('projectBadge').textContent, 'Built');
+  assert.deepEqual([...doc.querySelectorAll('#projectRoles .cell-deploy .cell-state')].map(c => c.textContent), ['Not deployed', 'Not deployed']);
+  assert.equal(doc.getElementById('projectStepDeploy').dataset.state, 'todo');
   assert.deepEqual(errors, [], errors.join(' | '));
 });

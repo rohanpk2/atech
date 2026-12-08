@@ -162,7 +162,7 @@
 .method:disabled { cursor: not-allowed; }
 .phases { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 12px; }
 .phases:empty { display: none; }
-.phases span, .cell-state { padding: 3px 9px; border: 1px solid var(--border); border-radius: 999px; background: var(--bg); color: var(--faint); font-size: 12px; }
+.phases span, .cell-state { padding: 3px 9px; border: 1px solid var(--border); border-radius: 999px; background: var(--bg); color: var(--muted); font-size: 12px; }
 .phases span.active, .cell-state.active { border-color: var(--working-line); background: var(--working-soft); color: var(--working); }
 .phases span.done, .cell-state.done { border-color: var(--green-line); background: var(--green-soft); color: var(--green-text); }
 .phases span.failed, .cell-state.failed { border-color: var(--red-line); background: var(--red-soft); color: var(--red-text); }
@@ -214,11 +214,13 @@
 .project-flow > .project-list { margin: 0 0 20px; }
 .project-flow > .project-list:empty { display: none; }
 .methods.four { grid-template-columns: repeat(4, minmax(0, 1fr)); margin-top: 12px; }
-.topology { margin-top: 12px; padding: 12px; border: 1px solid var(--border); border-radius: 10px; background: var(--surface); }
-.topology svg { display: block; width: 100%; height: auto; }
+.methods.four .method strong::before { display: none; }
+.topology { margin-top: 12px; padding: 12px; border: 1px solid var(--border); border-radius: 10px; background: var(--surface); overflow-x: auto; }
+.topology svg { display: block; width: 100%; min-width: 480px; height: auto; }
 .topology .node { fill: var(--bg); stroke: var(--border-strong); }
 .topology .node-label { fill: var(--text); font-size: 14px; font-weight: 600; }
 .topology .node-sub, .topology .transport, .topology .arrow-label { fill: var(--muted); font-size: 12px; }
+.topology .arrow-label { paint-order: stroke; stroke: var(--surface); stroke-width: 4px; stroke-linejoin: round; }
 .topology .link { stroke: var(--border); stroke-width: 1; }
 .topology .arrow { stroke: var(--text); stroke-width: 1.5; }
 .topology .arrowhead { fill: var(--text); }
@@ -237,10 +239,12 @@
 .board-rows { display: grid; gap: 8px; margin-top: 12px; }
 .board-rows:empty { display: none; }
 .board-row { display: grid; grid-template-columns: minmax(0, 1.2fr) repeat(3, minmax(0, 1fr)); gap: 12px; padding: 10px 12px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface); }
-.cell { display: grid; gap: 6px; align-content: start; min-width: 0; color: var(--muted); font-size: 12px; }
+.cell { display: grid; gap: 6px; align-content: start; min-width: 0; color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
+.cell::before { content: attr(data-label); color: var(--muted); font-size: 11px; }
+.cell-role::before { display: none; }
 .cell strong { color: var(--text); font-size: 14px; }
 .cell .progress { margin: 0; }
-.cell-state { justify-self: start; }
+.cell-state { justify-self: start; border-radius: var(--radius-sm); }
 
 /* ---- Developer SDK card ---- */
 .sdk { margin-top: 20px; }
@@ -259,8 +263,6 @@
 @media (max-width: 600px) {
   .methods.four, .board-cards, .sdk-grid, .verification { grid-template-columns: minmax(0, 1fr); }
   .board-row { grid-template-columns: minmax(0, 1fr); gap: 8px; }
-  .cell::before { content: attr(data-label); color: var(--faint); font-size: 11px; }
-  .cell-role::before { display: none; }
 }
 
 /* Plan preview, role rows and the project list (atech-projects.js). */
