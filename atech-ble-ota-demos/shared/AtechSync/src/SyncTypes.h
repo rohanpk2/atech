@@ -43,6 +43,7 @@ constexpr uint32_t PERSIST_DEBOUNCE_MS = 2000;
 enum class Type : uint8_t {
   Hello = 1, HelloAck = 2, State = 3, StateAck = 4, Event = 5, EventAck = 6,
   SyncReq = 7, PairReq = 8, PairAck = 9, Unpair = 10,
+  Discover = 11,   // project discovery (ProjectDiscovery.h); handled by the session, never by the engine
 };
 
 enum class ValueType : uint8_t { Bool = 1, Int = 2, Float = 3, String = 4, Json = 5 };

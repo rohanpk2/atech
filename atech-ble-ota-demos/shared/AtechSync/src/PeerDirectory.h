@@ -27,7 +27,10 @@ public:
   // Gives an address a logical id (1 to 23 characters); rebinding an address replaces its id.
   // False when the id is invalid or every slot is taken.
   bool bind(const char *id, const uint8_t addr[6]);
-  void unbind(const uint8_t addr[6]);
+  // Gives an address a project role (1 to 23 characters), beside its id; rebinding replaces it.
+  bool bindRole(const uint8_t addr[6], const char *role);
+  const char *roleFor(const uint8_t addr[6]) const;   // "" when none
+  void unbind(const uint8_t addr[6]);                 // forgets the id and the role
 
   // The bound id when there is one, else the default id; always returns `out`.
   const char *idFor(const uint8_t addr[6], char out[PEER_ID_CAP]) const;
@@ -40,9 +43,11 @@ private:
   struct Binding {
     bool used;
     uint8_t addr[6];
-    char id[PEER_ID_CAP];
+    char id[PEER_ID_CAP];     // empty: the default id applies
+    char role[PEER_ID_CAP];   // empty: no role known
   };
   int indexOf(const uint8_t addr[6]) const;
+  int slotFor(const uint8_t addr[6]);   // existing or a free slot, -1 when full
 
   Binding _bindings[PEER_DIRECTORY_SLOTS];
 };

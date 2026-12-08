@@ -8,7 +8,7 @@ namespace syncproto {
 
 namespace {
 bool validMessageType(uint8_t raw) {
-  return raw >= static_cast<uint8_t>(Type::Hello) && raw <= static_cast<uint8_t>(Type::Unpair);
+  return raw >= static_cast<uint8_t>(Type::Hello) && raw <= static_cast<uint8_t>(Type::Discover);
 }
 }  // namespace
 

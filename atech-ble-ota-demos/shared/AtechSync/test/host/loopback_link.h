@@ -137,6 +137,11 @@ inline void LinkBus::pump(uint32_t nowMs) {
   while (!inFlight.empty() && inFlight.front().deliverAt <= nowMs) {
     Pending p = inFlight.front();
     inFlight.pop_front();
+    static const uint8_t BROADCAST[6] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
+    if (std::memcmp(p.to, BROADCAST, 6) == 0) {   // every other link hears a broadcast
+      for (LoopbackLink *link : links) if (link != p.from) link->deliver(p.from->address(), p.frame);
+      continue;
+    }
     LoopbackLink *target = nullptr;
     for (LoopbackLink *link : links) if (std::memcmp(link->address(), p.to, 6) == 0) target = link;
     if (target) target->deliver(p.from->address(), p.frame);

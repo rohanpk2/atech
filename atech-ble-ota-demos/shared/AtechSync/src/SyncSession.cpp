@@ -7,8 +7,36 @@ namespace atech {
 namespace syncproto {
 
 SyncSession::SyncSession(SyncEngine &engine)
-    : _engine(engine), _sealer(nullptr), _link(nullptr), _clock(nullptr), _lastNowMs(0) {
+    : _engine(engine), _sealer(nullptr), _link(nullptr), _clock(nullptr), _lastNowMs(0), _hasDiscovery(false), _discovery(nullptr), _seenNext(0) {
   memset(&_counters, 0, sizeof _counters);
+  memset(_groupKey, 0, sizeof _groupKey);
+  memset(_seen, 0, sizeof _seen);
+}
+
+void SyncSession::setDiscovery(const uint8_t groupKey[KEY_BYTES], DiscoverySink *sink) {
+  memcpy(_groupKey, groupKey, KEY_BYTES);
+  _discovery = sink;
+  _hasDiscovery = sink != nullptr;
+}
+
+bool SyncSession::acceptIv(const uint8_t from[6], const uint8_t *iv) {
+  uint64_t counter = 0;
+  for (int i = 0; i < 8; ++i) counter |= uint64_t(iv[4 + i]) << (8 * i);
+  for (size_t i = 0; i < MAX_PEERS + 2; ++i) {
+    SeenIv &s = _seen[i];
+    if (!s.used || memcmp(s.mac, from, 6) != 0) continue;
+    if (memcmp(s.salt, iv, 4) == 0 && counter <= s.counter) return false;   // replayed, or older than one already accepted
+    memcpy(s.salt, iv, 4);
+    s.counter = counter;
+    return true;
+  }
+  SeenIv &s = _seen[_seenNext];   // a new sender takes the next slot (round robin)
+  _seenNext = (_seenNext + 1) % (MAX_PEERS + 2);
+  s.used = true;
+  memcpy(s.mac, from, 6);
+  memcpy(s.salt, iv, 4);
+  s.counter = counter;
+  return true;
 }
 
 void SyncSession::attach(FrameSealer &sealer, SyncLink &link) {
@@ -17,6 +45,7 @@ void SyncSession::attach(FrameSealer &sealer, SyncLink &link) {
 }
 
 const uint8_t *SyncSession::keyFor(const uint8_t to[6], Type type, uint32_t nowMs) const {
+  if (type == Type::Discover) return _hasDiscovery ? _groupKey : nullptr;
   const SyncPeer *peer = _engine.peerFor(to);
   if (peer) return peer->key;
   if (type == Type::PairReq && _engine.pairingOpen(nowMs)) return _engine.pairingKey();
@@ -45,6 +74,14 @@ void SyncSession::onFrame(const uint8_t from[6], const uint8_t *frame, size_t le
   size_t bodyLen = 0;
   if (!parseFrameHeader(frame, len, type, bodyLen)) { _counters.malformedFrames++; return; }
   const SyncPeer *peer = _engine.peerFor(from);
+  if (type == Type::Discover) {
+    // Project discovery: authenticated by the group key, routed to the discovery unit, never to the engine.
+    uint8_t body[MAX_BODY];
+    size_t decoded = 0;
+    if (!_hasDiscovery || !_discovery || !_sealer->unseal(_groupKey, frame, len, body, decoded)) { _counters.discoverRejected++; return; }
+    _discovery->onDiscover(from, body, decoded, nowMs);
+    return;
+  }
   const uint8_t *key = peer ? peer->key : nullptr;
   if (!key && type == Type::PairReq && _engine.pairingOpen(nowMs)) key = _engine.pairingKey();
   if (!key) { _counters.unknownSenders++; return; }
@@ -57,6 +94,7 @@ void SyncSession::onFrame(const uint8_t from[6], const uint8_t *frame, size_t le
                            _sealer->unseal(_engine.pairingKey(), frame, len, body, decoded);
     if (!rePairing) { _counters.authFailures++; return; }
   }
+  if (!acceptIv(from, frame + 5)) { _counters.replays++; return; }
   _engine.receive(from, type, body, decoded, nowMs);
 }
 

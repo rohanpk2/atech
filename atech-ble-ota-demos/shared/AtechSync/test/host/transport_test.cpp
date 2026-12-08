@@ -6,6 +6,8 @@
 #include "check.h"
 #include "fake_sealer.h"
 #include "loopback_link.h"
+#include "PeerDirectory.h"
+#include "ProjectDiscovery.h"
 #include "SyncEngine.h"
 #include "SyncSession.h"
 
@@ -159,19 +161,33 @@ struct RecordingListener : public SyncListener {
   }
 };
 
+static uint32_t testRandom() {
+  static uint32_t x = 2463534242u;
+  x ^= x << 13; x ^= x >> 17; x ^= x << 5;
+  return x;
+}
+
 struct Stack {
   LoopbackLink link;
   FakeSealer sealer;
   RecordingListener listener;
   SyncSession session;
   SyncEngine engine;
+  PeerDirectory directory;
+  ProjectDiscovery discovery;
 
-  Stack(LinkBus &bus, const uint8_t *mac, uint32_t seed) : link(bus, mac), session(engine), engine(session, listener) {
+  Stack(LinkBus &bus, const uint8_t *mac, uint32_t seed)
+      : link(bus, mac), session(engine), engine(session, listener), discovery(engine, session, directory) {
     listener.link = &link;
     session.attach(sealer, link);
     session.setClock(clockNow);
     engine.begin(mac, g_now, seed);
     link.begin(session, g_now);
+  }
+  // Becomes a member of a project: discovery frames seal under the group key and the discovery runs.
+  void join(const ProjectMembership &m) {
+    session.setDiscovery(m.key, &discovery);
+    discovery.begin(m, testRandom, g_now);
   }
   LinkPeerHint hint() const {
     LinkPeerHint h = {};
@@ -189,8 +205,30 @@ struct Stack {
   void service(uint32_t now) {
     link.service(now, hint());
     engine.tick(now);
+    discovery.tick(now, 1);
   }
 };
+
+static const uint8_t PROJECT_ID[6] = {0x50, 0x52, 0x4F, 0x4A, 0x00, 0x01};
+static const uint8_t GROUP1[16] = {0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5, 0xA6, 0xA7, 0xA8, 0xA9, 0xAA, 0xAB, 0xAC, 0xAD, 0xAE, 0xAF};
+static const uint8_t GROUP2[16] = {0xB0, 0xB1, 0xB2, 0xB3, 0xB4, 0xB5, 0xB6, 0xB7, 0xB8, 0xB9, 0xBA, 0xBB, 0xBC, 0xBD, 0xBE, 0xBF};
+
+static ProjectMembership member(const char *role, uint16_t rev = 1, const uint8_t *key = GROUP1, uint32_t hash = 0x1234ABCDu, uint8_t members = 2) {
+  ProjectMembership m{};
+  m.valid = true;
+  std::memcpy(m.id, PROJECT_ID, 6);
+  m.rev = rev;
+  m.contractHash = hash;
+  m.members = members;
+  std::strncpy(m.role, role, PEER_ID_CAP - 1);
+  std::memcpy(m.key, key, KEY_BYTES);
+  return m;
+}
+
+static bool connectedTo(const Stack &s, const uint8_t *mac) {
+  const SyncPeer *p = s.engine.peerFor(mac);
+  return p && p->state == PeerState::Connected;
+}
 
 static void run(std::vector<Stack *> stacks, uint32_t durationMs) {
   const uint32_t until = g_now + durationMs;
@@ -312,6 +350,151 @@ static void send_failure_is_counted_and_reported_to_engine() {
   (void)retriesBefore;
 }
 
+static void two_members_discover_and_pair_without_a_code() {
+  LinkBus bus;
+  Stack a(bus, MAC_A, 11), b(bus, MAC_B, 22);
+  a.join(member("left"));
+  b.join(member("right"));
+  run({&a, &b}, 50);
+  run({&a, &b}, 8000);
+  CHECK(connectedTo(a, MAC_B));
+  CHECK(connectedTo(b, MAC_A));
+  CHECK_STR(a.directory.roleFor(MAC_B), "right");
+  CHECK_STR(b.directory.roleFor(MAC_A), "left");
+  CHECK(a.discovery.broadcasts() >= 1);
+  CHECK(bus.count(Type::Discover) >= 2);
+  CHECK(bus.count(Type::PairReq) >= 1);
+  CHECK_EQ(bus.count(Type::PairAck), 1);
+  CHECK_EQ(a.session.counters().discoverRejected, 0u);
+  CHECK_EQ(a.engine.stats().rejected, 0u);   // the engine never saw a DISCOVER
+  const uint32_t before = a.discovery.broadcasts() + b.discovery.broadcasts();
+  run({&a, &b}, 7000);
+  CHECK_EQ(a.discovery.broadcasts() + b.discovery.broadcasts(), before);   // paired: no more broadcasts
+  CHECK(a.engine.set("demo.power", ValueType::Bool, "true", g_now));
+  run({&a, &b}, 1000);
+  const SyncEntry *e = b.engine.get("demo.power");
+  CHECK(e && std::strcmp(e->value, "true") == 0);
+}
+
+static void a_stranger_project_cannot_pair() {
+  LinkBus bus;
+  Stack a(bus, MAC_A, 11), c(bus, MAC_C, 33);
+  a.join(member("left"));
+  ProjectMembership other = member("left", 1, GROUP2);
+  other.id[5] = 0x02;
+  c.join(other);
+  run({&a, &c}, 50);
+  run({&a, &c}, 6000);
+  CHECK(a.engine.peerFor(MAC_C) == nullptr);
+  CHECK(c.engine.peerFor(MAC_A) == nullptr);
+  CHECK(a.session.counters().discoverRejected >= 1);   // sealed under a key A does not hold
+  CHECK(c.session.counters().discoverRejected >= 1);
+  CHECK_EQ(a.discovery.discovered(), 0u);
+  CHECK_EQ(bus.count(Type::PairReq), 0);
+}
+
+static void an_incompatible_revision_is_reported_and_never_paired() {
+  LinkBus bus;
+  Stack a(bus, MAC_A, 11), c(bus, MAC_C, 33);
+  a.join(member("left", 1));
+  c.join(member("right", 2));   // same project and key, next revision
+  run({&a, &c}, 50);
+  run({&a, &c}, 6000);
+  CHECK(a.engine.peerFor(MAC_C) == nullptr);
+  CHECK(a.discovery.incompatible().present);
+  CHECK_EQ(a.discovery.incompatible().rev, 2u);
+  CHECK_STR(a.discovery.incompatible().role, "right");
+  CHECK(std::memcmp(a.discovery.incompatible().mac, MAC_C, 6) == 0);
+  CHECK(c.discovery.incompatible().present);
+  CHECK_EQ(c.discovery.incompatible().rev, 1u);
+  CHECK_EQ(bus.count(Type::PairReq), 0);
+  CHECK_EQ(a.session.counters().discoverRejected, 0u);   // authenticated, just incompatible
+}
+
+static void a_known_peer_announcing_another_revision_is_unpaired() {
+  LinkBus bus;
+  Stack a(bus, MAC_A, 11), b(bus, MAC_B, 22);
+  a.join(member("left"));
+  b.join(member("right"));
+  run({&a, &b}, 50);
+  run({&a, &b}, 8000);
+  CHECK(connectedTo(a, MAC_B));
+  // A stale announcement: a DISCOVER from the known peer B naming revision 2 (B updated but its UNPAIR
+  // never reached A). A drops B at once; two revisions never operate together.
+  uint8_t nonce[8] = {9, 9, 9, 9, 9, 9, 9, 9};
+  uint8_t body[64], frame[MAX_FRAME];
+  size_t frameLen = 0;
+  const size_t n = ProjectDiscovery::encode(member("right", 2), 1, nonce, body, sizeof body);
+  CHECK(b.sealer.seal(GROUP1, Type::Discover, body, n, frame, sizeof frame, frameLen));
+  CHECK(b.link.send(BROADCAST_ADDRESS, frame, frameLen));
+  run({&a, &b}, 10);
+  CHECK(a.engine.peerFor(MAC_B) == nullptr);
+  CHECK(a.discovery.incompatible().present);
+  CHECK_EQ(a.discovery.incompatible().rev, 2u);
+  CHECK(std::memcmp(a.discovery.incompatible().mac, MAC_B, 6) == 0);
+}
+
+static void a_member_reflashed_to_another_revision_forgets_its_peers_and_stays_apart() {
+  LinkBus bus;
+  Stack a(bus, MAC_A, 11), b(bus, MAC_B, 22);
+  a.join(member("left"));
+  b.join(member("right"));
+  run({&a, &b}, 50);
+  run({&a, &b}, 8000);
+  CHECK(connectedTo(a, MAC_B));
+  CHECK(b.engine.set("demo.power", ValueType::Bool, "true", g_now));
+  run({&a, &b}, 500);
+  CHECK_EQ(b.engine.store().count(), 1u);
+  // B boots revision 2 of the project: it forgets its revision-1 peers and state before it announces.
+  b.join(member("right", 2));
+  CHECK(b.engine.peerFor(MAC_A) == nullptr);
+  CHECK_EQ(b.engine.store().count(), 0u);
+  run({&a, &b}, 4000);
+  CHECK(a.engine.peerFor(MAC_B) == nullptr);
+  CHECK(b.engine.peerFor(MAC_A) == nullptr);
+  CHECK(a.discovery.incompatible().present);
+  CHECK_EQ(a.discovery.incompatible().rev, 2u);
+  CHECK(b.discovery.incompatible().present);
+  CHECK_EQ(b.discovery.incompatible().rev, 1u);
+  CHECK_EQ(bus.count(Type::PairAck), 1);   // no re-pairing across revisions
+  // The same membership again is not a change: nothing is forgotten.
+  const size_t before = a.engine.store().count();
+  CHECK(a.engine.set("x.y", ValueType::Int, "1", g_now));
+  a.join(member("left"));
+  CHECK_EQ(a.engine.store().count(), before + 1);
+}
+
+static void a_replayed_frame_is_dropped_and_a_rebooted_peer_is_accepted() {
+  LinkBus bus;
+  Stack a(bus, MAC_A, 11), b(bus, MAC_B, 22);
+  run({&a, &b}, 50);
+  pairStacks(a, b);
+  const size_t postedBefore = bus.posted.size();
+  CHECK(a.engine.set("demo.power", ValueType::Bool, "true", g_now));
+  run({&a, &b}, 500);
+  std::vector<uint8_t> stateFrame;
+  for (size_t i = postedBefore; i < bus.posted.size(); ++i) {
+    if (bus.posted[i].size() > 3 && bus.posted[i][3] == static_cast<uint8_t>(Type::State)) { stateFrame = bus.posted[i]; break; }
+  }
+  CHECK(!stateFrame.empty());
+  run({&a, &b}, 1000);
+  const uint32_t received = b.engine.stats().received, duplicates = b.engine.stats().duplicates;
+  b.link.deliver(MAC_A, stateFrame);   // an attacker replays A's frame
+  run({&a, &b}, 100);
+  CHECK_EQ(b.session.counters().replays, 1u);
+  CHECK_EQ(b.engine.stats().received, received);     // the engine never saw it
+  CHECK_EQ(b.engine.stats().duplicates, duplicates);
+  // A reboots: a new salt and a counter that starts over must be accepted.
+  a.sealer.reboot();
+  a.engine.forceHello();
+  run({&a, &b}, 500);
+  CHECK_EQ(b.session.counters().replays, 1u);
+  CHECK(a.engine.set("demo.power", ValueType::Bool, "false", g_now));
+  run({&a, &b}, 1000);
+  const SyncEntry *e = b.engine.get("demo.power");
+  CHECK(e && std::strcmp(e->value, "false") == 0);
+}
+
 int main() {
   RUN(loopback_link_satisfies_the_link_contract);
   RUN(fake_sealer_satisfies_the_sealer_contract);
@@ -319,5 +502,11 @@ int main() {
   RUN(unpair_forgets_the_peer_on_both_links);
   RUN(link_changed_forces_hello);
   RUN(send_failure_is_counted_and_reported_to_engine);
+  RUN(two_members_discover_and_pair_without_a_code);
+  RUN(a_stranger_project_cannot_pair);
+  RUN(an_incompatible_revision_is_reported_and_never_paired);
+  RUN(a_known_peer_announcing_another_revision_is_unpaired);
+  RUN(a_member_reflashed_to_another_revision_forgets_its_peers_and_stays_apart);
+  RUN(a_replayed_frame_is_dropped_and_a_rebooted_peer_is_accepted);
   return report("transport_test");
 }

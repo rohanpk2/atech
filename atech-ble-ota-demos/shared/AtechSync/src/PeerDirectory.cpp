@@ -42,22 +42,44 @@ int PeerDirectory::indexOf(const uint8_t addr[6]) const {
   return -1;
 }
 
+int PeerDirectory::slotFor(const uint8_t addr[6]) {
+  int index = indexOf(addr);
+  if (index >= 0) return index;
+  for (size_t i = 0; i < PEER_DIRECTORY_SLOTS; ++i) {
+    if (!_bindings[i].used) return int(i);
+  }
+  return -1;
+}
+
 bool PeerDirectory::bind(const char *id, const uint8_t addr[6]) {
   if (!id || !addr) return false;
   const size_t length = strlen(id);
   if (length == 0 || length >= PEER_ID_CAP) return false;
-  int index = indexOf(addr);
-  if (index < 0) {
-    for (size_t i = 0; i < PEER_DIRECTORY_SLOTS; ++i) {
-      if (!_bindings[i].used) { index = int(i); break; }
-    }
-  }
+  const int index = slotFor(addr);
   if (index < 0) return false;
   Binding &binding = _bindings[index];
   binding.used = true;
   memcpy(binding.addr, addr, 6);
   memcpy(binding.id, id, length + 1);
   return true;
+}
+
+bool PeerDirectory::bindRole(const uint8_t addr[6], const char *role) {
+  if (!role || !addr) return false;
+  const size_t length = strlen(role);
+  if (length == 0 || length >= PEER_ID_CAP) return false;
+  const int index = slotFor(addr);
+  if (index < 0) return false;
+  Binding &binding = _bindings[index];
+  binding.used = true;
+  memcpy(binding.addr, addr, 6);
+  memcpy(binding.role, role, length + 1);
+  return true;
+}
+
+const char *PeerDirectory::roleFor(const uint8_t addr[6]) const {
+  const int index = indexOf(addr);
+  return index >= 0 ? _bindings[index].role : "";
 }
 
 void PeerDirectory::unbind(const uint8_t addr[6]) {
@@ -67,7 +89,7 @@ void PeerDirectory::unbind(const uint8_t addr[6]) {
 
 const char *PeerDirectory::idFor(const uint8_t addr[6], char out[PEER_ID_CAP]) const {
   const int index = indexOf(addr);
-  if (index >= 0) memcpy(out, _bindings[index].id, PEER_ID_CAP);
+  if (index >= 0 && _bindings[index].id[0]) memcpy(out, _bindings[index].id, PEER_ID_CAP);
   else defaultId(addr, out);
   return out;
 }
@@ -75,7 +97,7 @@ const char *PeerDirectory::idFor(const uint8_t addr[6], char out[PEER_ID_CAP]) c
 bool PeerDirectory::addressFor(const char *id, uint8_t out[6]) const {
   if (!id) return false;
   for (size_t i = 0; i < PEER_DIRECTORY_SLOTS; ++i) {
-    if (_bindings[i].used && strcmp(_bindings[i].id, id) == 0) { memcpy(out, _bindings[i].addr, 6); return true; }
+    if (_bindings[i].used && _bindings[i].id[0] && strcmp(_bindings[i].id, id) == 0) { memcpy(out, _bindings[i].addr, 6); return true; }
   }
   return parseDefaultId(id, out);
 }
