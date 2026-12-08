@@ -42,8 +42,14 @@ function fakeWorkspace(compileResults) {
   const prepared = [];
   const compiled = [];
   const released = [];
+  const held = [];
+  const stopped = [];
   return {
-    prepared, compiled, released,
+    prepared, compiled, released, held, stopped,
+    holdWorkspaceLock(lock) {
+      held.push(lock);
+      return {stop() { stopped.push(lock); }};
+    },
     async prepareWorkspace(demo, {code, meta}, {config, slot = null}) {
       const dir = path.join(config.buildsDir, 'workspaces', `demo${demo}`);
       fs.mkdirSync(path.join(dir, '.pio', 'build', 'ai'), {recursive: true});

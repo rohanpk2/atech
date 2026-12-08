@@ -65,6 +65,7 @@ class JobStore {
       prepareWorkspace: workspace.prepareWorkspace,
       compileWorkspace: workspace.compileWorkspace,
       releaseWorkspace: workspace.releaseWorkspace,
+      holdWorkspaceLock: workspace.holdWorkspaceLock,
       readApiHeader: () => defaultReadApiHeader(config),
       ...deps,
     };
@@ -235,6 +236,7 @@ class JobStore {
     // The job holds the demo's compile workspace (slot = job id) until it is done; the attempt directories
     // keep its sources and build logs, the job directory its firmware.
     let workspaceHeld = false;
+    let heartbeat = null;
 
     try {
       for (let attempt = 1; attempt <= maxAttempts; attempt++) {
@@ -269,8 +271,9 @@ class JobStore {
         this.update(job, {state: 'compiling', stage: 'Compiling with PlatformIO', violations: [], diagnostics: [], logTail: ''});
         const meta = {buildId: job.buildId, appName: generated.name, appVersion: job.appVersion,
                       targetDeviceId: job.deviceId};
-        const {dir} = await deps.prepareWorkspace(job.demo, {code: generated.code, meta}, {config, slot: job.id});
+        const {dir, lock} = await deps.prepareWorkspace(job.demo, {code: generated.code, meta}, {config, slot: job.id});
         workspaceHeld = true;
+        if (lock && !heartbeat) heartbeat = deps.holdWorkspaceLock(lock);
         const tail = [];
         let lastPush = 0;
         const compiled = await deps.compileWorkspace(job.demo, dir, {config, onLine: line => {
@@ -312,6 +315,7 @@ class JobStore {
     } catch (error) {
       this.update(job, {state: 'failed', stage: 'Failed', error: redactSecrets(error.message || String(error)), firmware: null});
     } finally {
+      if (heartbeat) heartbeat.stop();
       if (workspaceHeld) {
         await deps.releaseWorkspace(job.demo, {config, slot: job.id})
           .catch(error => this.log(redactSecrets(`job ${job.id} could not release the demo${job.demo} workspace: ${error.message}`)));

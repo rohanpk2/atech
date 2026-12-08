@@ -6,7 +6,8 @@ const os = require('node:os');
 const path = require('node:path');
 const {loadConfig} = require('../lib/config');
 const {rewritePlatformioIni, renderAppBuildHeader, prepareWorkspace, compileWorkspace, workspaceDir, releaseWorkspace, readWorkspaceLock,
-       LOCK_MAX_AGE_MS} = require('../lib/workspace');
+       holdWorkspaceLock, LOCK_STALE_MS} = require('../lib/workspace');
+const {execFile} = require('node:child_process');
 const {buildFlagsEnv} = require('../lib/installer');
 
 const baseConfig = loadConfig({});
@@ -46,7 +47,7 @@ test('prepareWorkspace copies the core sources and writes the generated app', as
   const config = tempConfig();
   const code = '#include <AtechApp.h>\nvoid appSetup() {}\nvoid appLoop() { delay(10); }\n';
   const meta = {buildId: 'deadbeef', appName: 'Test', appVersion: 3, targetDeviceId: ''};
-  const {dir} = await prepareWorkspace(1, {code, meta}, {config});
+  const {dir} = await prepareWorkspace(1, {code, meta}, {config, slot: 'test-copy'});
   assert.equal(dir, path.join(config.buildsDir, 'workspaces', 'demo1'));
   assert.ok(fs.existsSync(path.join(dir, 'platformio.ini')));
   assert.ok(fs.existsSync(path.join(dir, 'partitions.csv')));
@@ -56,7 +57,7 @@ test('prepareWorkspace copies the core sources and writes the generated app', as
   assert.match(fs.readFileSync(path.join(dir, 'platformio.ini'), 'utf8'),
                new RegExp(`lib_extra_dirs = ${config.sharedDir.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`));
   // A second job overwrites the generated file in the persistent workspace.
-  const second = await prepareWorkspace(1, {code: code + '// v2\n', meta}, {config});
+  const second = await prepareWorkspace(1, {code: code + '// v2\n', meta}, {config, slot: 'test-copy'});
   assert.equal(second.dir, dir);
   assert.match(fs.readFileSync(path.join(dir, 'src', 'app', 'user_app.cpp'), 'utf8'), /\/\/ v2/);
   fs.rmSync(config.buildsDir, {recursive: true, force: true});
@@ -66,7 +67,7 @@ test('compileWorkspace builds the stock app for real', {skip: !process.env.ATECH
   const config = tempConfig();
   const code = fs.readFileSync(path.join(config.demos[1].dir, 'src', 'app', 'user_app.cpp'), 'utf8');
   const meta = {buildId: 'realtest', appName: 'Real build test', appVersion: 3, targetDeviceId: ''};
-  const {dir} = await prepareWorkspace(1, {code, meta}, {config});
+  const {dir} = await prepareWorkspace(1, {code, meta}, {config, slot: 'real-build'});
   const lines = [];
   const result = await compileWorkspace(1, dir, {config, onLine: line => lines.push(line)});
   assert.equal(result.ok, true, result.diagnostics.map(d => d.message).join('\n'));
@@ -96,7 +97,7 @@ test('rewritePlatformioIni bakes the cloud server URL into the AI environment on
 test('prepareWorkspace passes the configured public URL through to the workspace ini', async () => {
   const config = {...tempConfig(), publicUrl: 'https://api.example.com'};
   const meta = {buildId: 'deadbeef', appName: 'Test', appVersion: 3, targetDeviceId: ''};
-  const {dir} = await prepareWorkspace(1, {code: '#include <AtechApp.h>\nvoid appSetup() {}\nvoid appLoop() {}\n', meta}, {config});
+  const {dir} = await prepareWorkspace(1, {code: '#include <AtechApp.h>\nvoid appSetup() {}\nvoid appLoop() {}\n', meta}, {config, slot: 'test-url'});
   const ini = fs.readFileSync(path.join(dir, 'platformio.ini'), 'utf8');
   assert.match(ini, /ATECH_CLOUD_URL="https:\/\/api\.example\.com"/);
   assert.match(ini, new RegExp(`extra_scripts = post:${config.sharedDir.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}/tools/check_ota_size\\.py`));
@@ -122,7 +123,7 @@ test('rewritePlatformioIni bakes the signing public key into the AI environment 
 
 test('prepareWorkspace passes the signing public key through to the workspace ini', async () => {
   const config = {...tempConfig(), publicUrl: 'https://api.example.com', signingPublicKey: '04' + 'ab'.repeat(64)};
-  const {dir} = await prepareWorkspace(1, {code: '// app', meta: {buildId: 'deadbeef', appName: 'Test', appVersion: 3, targetDeviceId: ''}}, {config});
+  const {dir} = await prepareWorkspace(1, {code: '// app', meta: {buildId: 'deadbeef', appName: 'Test', appVersion: 3, targetDeviceId: ''}}, {config, slot: 'test-key'});
   const ini = fs.readFileSync(path.join(dir, 'platformio.ini'), 'utf8');
   assert.match(ini, /\[env:ai\][\s\S]*ATECH_FW_PUBKEY="04abab/);
 });
@@ -147,26 +148,71 @@ test('a job locks the per-demo workspace while it holds it, so two builds never 
   assert.equal(b.dir, a.dir);
   assert.equal(fs.readFileSync(path.join(b.dir, 'src', 'app', 'user_app.cpp'), 'utf8'), 'B');
   await releaseWorkspace(1, {config, slot: 'bbbbbbbbbbbb'});
-  // Without a slot nothing is locked (the installer and the warm-cache script keep today's behaviour).
-  const plain = await prepareWorkspace(1, {code: 'P', meta}, {config});
-  assert.equal(plain.lock, null);
+  // Every writer takes the lock: a caller without a slot is a bug, not an unlocked write.
+  await assert.rejects(prepareWorkspace(1, {code: 'P', meta}, {config}), /needs a slot/);
   assert.equal(readWorkspaceLock(config, 1), null);
   fs.rmSync(config.buildsDir, {recursive: true, force: true});
 });
 
-test('a stale lock (dead process or too old) is taken over, a live one from this process is a bug', async () => {
+test('a lock is stale only when its process is gone or its heartbeat stopped; a live build is never reclaimed by age', async () => {
   const config = tempConfig();
   const meta = {buildId: 'deadbeef', appName: 'Test', appVersion: 3, targetDeviceId: ''};
   const lockPath = path.join(config.buildsDir, 'workspaces', 'demo2.lock');
   fs.mkdirSync(path.dirname(lockPath), {recursive: true});
-  fs.writeFileSync(lockPath, JSON.stringify({slot: 'deadjobdeadj', pid: 2147483000, at: new Date().toISOString()}));
-  const taken = await prepareWorkspace(2, {code: 'X', meta}, {config, slot: 'cccccccccccc'});
+  const write = record => fs.writeFileSync(lockPath, JSON.stringify(record));
+  const ageMtime = ms => { const t = (Date.now() - ms) / 1000; fs.utimesSync(lockPath, t, t); };
+  // Dead process: taken over.
+  write({slot: 'deadjobdeadj', pid: 2147483000, at: new Date().toISOString()});
+  await prepareWorkspace(2, {code: 'X', meta}, {config, slot: 'cccccccccccc'});
   assert.equal(readWorkspaceLock(config, 2).slot, 'cccccccccccc', 'a lock whose process is gone is taken over');
   await releaseWorkspace(2, {config, slot: 'cccccccccccc'});
-  fs.writeFileSync(lockPath, JSON.stringify({slot: 'oldjoboldjob', pid: process.pid, at: new Date(Date.now() - LOCK_MAX_AGE_MS - 1).toISOString()}));
+  // Live process, heartbeat stopped (mtime older than LOCK_STALE_MS): taken over.
+  write({slot: 'stalejobstal', pid: process.pid, at: new Date().toISOString()});
+  ageMtime(LOCK_STALE_MS + 60000);
   await prepareWorkspace(2, {code: 'Y', meta}, {config, slot: 'dddddddddddd'});
-  assert.equal(readWorkspaceLock(config, 2).slot, 'dddddddddddd', 'a lock older than the maximum age is taken over');
+  assert.equal(readWorkspaceLock(config, 2).slot, 'dddddddddddd', 'a lock whose heartbeat stopped is taken over');
   await releaseWorkspace(2, {config, slot: 'dddddddddddd'});
-  assert.ok(taken.dir.endsWith(path.join('workspaces', 'demo2')));
+  // Live process, fresh heartbeat, but started hours ago: still held (a long build is not reclaimed by age).
+  write({slot: 'longjoblongj', pid: process.pid, at: new Date(Date.now() - 3 * 3600 * 1000).toISOString()});
+  await assert.rejects(prepareWorkspace(2, {code: 'Z', meta}, {config, slot: 'eeeeeeeeeeee'}), /held by job longjoblongj/);
+  assert.equal(readWorkspaceLock(config, 2).slot, 'longjoblongj');
+  // The holder's heartbeat moves the mtime forward.
+  const before = fs.statSync(lockPath).mtimeMs;
+  ageMtime(120000);
+  const hold = holdWorkspaceLock(lockPath, {intervalMs: 20});
+  await new Promise(resolve => setTimeout(resolve, 70));
+  hold.stop();
+  assert.ok(fs.statSync(lockPath).mtimeMs >= before - 1000, 'the heartbeat refreshed the lock');
+  const after = fs.statSync(lockPath).mtimeMs;
+  await new Promise(resolve => setTimeout(resolve, 50));
+  assert.equal(fs.statSync(lockPath).mtimeMs, after, 'stop() ends the heartbeat');
+  fs.rmSync(config.buildsDir, {recursive: true, force: true});
+});
+
+test('two real processes racing for one workspace lock: exactly one wins', async () => {
+  const config = tempConfig();
+  const go = path.join(config.buildsDir, 'go');
+  const script = path.join(config.buildsDir, 'race.js');
+  fs.writeFileSync(script, `
+    const fs = require('node:fs');
+    const {prepareWorkspace} = require(process.argv[2]);
+    const config = JSON.parse(fs.readFileSync(process.argv[3], 'utf8'));
+    const deadline = Date.now() + 5000;
+    while (!fs.existsSync(process.argv[5]) && Date.now() < deadline) {}
+    prepareWorkspace(1, {code: 'x', meta: {buildId: 'race', appName: 'race', appVersion: 3, targetDeviceId: ''}}, {config, slot: process.argv[4]})
+      .then(() => console.log('ok'), error => console.log(/held by job/.test(error.message) ? 'held' : 'error: ' + error.message));
+  `);
+  const configFile = path.join(config.buildsDir, 'config.json');
+  fs.writeFileSync(configFile, JSON.stringify(config));
+  const run = slot => new Promise(resolve => execFile(process.execPath, [script, require.resolve('../lib/workspace'), configFile, slot, go],
+                                                      {timeout: 20000}, (error, stdout, stderr) => resolve({error, out: stdout.trim(), stderr})));
+  const children = [run('racer-aaaaaa'), run('racer-bbbbbb')];
+  await new Promise(resolve => setTimeout(resolve, 400));   // both children are waiting on the go file
+  fs.writeFileSync(go, 'go');
+  const results = await Promise.all(children);
+  const outcomes = results.map(r => r.out).sort();
+  assert.deepEqual(outcomes, ['held', 'ok'], JSON.stringify(results.map(r => ({out: r.out, err: r.stderr.slice(0, 200)}))));
+  const lock = readWorkspaceLock(config, 1);
+  assert.ok(lock && lock.slot.startsWith('racer-'), 'the winner holds the lock');
   fs.rmSync(config.buildsDir, {recursive: true, force: true});
 });

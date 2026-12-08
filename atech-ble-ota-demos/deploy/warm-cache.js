@@ -31,29 +31,38 @@ function parseArgs(argv) {
 }
 
 async function warm({installOnly, base}, {config = loadConfig(process.env), deps = {}, log = console.log} = {}) {
-  const {prepareWorkspace, compileWorkspace, ensureBaseBuild, runPio} = {
-    prepareWorkspace: workspace.prepareWorkspace, compileWorkspace: workspace.compileWorkspace,
+  const {prepareWorkspace, compileWorkspace, releaseWorkspace, ensureBaseBuild, runPio} = {
+    prepareWorkspace: workspace.prepareWorkspace, compileWorkspace: workspace.compileWorkspace, releaseWorkspace: workspace.releaseWorkspace,
     ensureBaseBuild: installer.ensureBaseBuild, runPio: pio.runPio, ...deps,
   };
+  // The warm-cache run is a workspace writer like any job: it holds the demo's lock while it works.
+  const SLOT = 'warm-cache';
   const onLine = line => log(redactSecrets(line));
   let ok = true;
   for (const demo of [1, 2]) {
     const entry = config.demos[demo];
     const code = fs.readFileSync(path.join(entry.dir, 'src', 'app', 'user_app.cpp'), 'utf8');
     log(`== Demo ${demo}: preparing the AI workspace with the stock app`);
-    const {dir} = await prepareWorkspace(demo, {code, meta: META}, {config});
-    const installed = await runPio(['pkg', 'install', '-e', 'ai'], {cwd: dir, onLine, pioBin: config.pio, timeoutMs: 600000});
-    if (installed.code !== 0) { log(`== Demo ${demo}: package install failed (exit ${installed.code})`); ok = false; continue; }
-    if (!installOnly) {
-      const compiled = await compileWorkspace(demo, dir, {config, onLine});
-      if (!compiled.ok) {
-        const errors = (compiled.diagnostics || []).filter(d => d.severity === 'error').map(d => d.message);
-        log(`== Demo ${demo}: compile failed (exit ${compiled.code}${compiled.timedOut ? ', timed out' : ''}) ${errors.join('; ')}`);
-        ok = false;
-        continue;
+    const {dir} = await prepareWorkspace(demo, {code, meta: META}, {config, slot: SLOT});
+    let prepared = false;
+    try {
+      const installed = await runPio(['pkg', 'install', '-e', 'ai'], {cwd: dir, onLine, pioBin: config.pio, timeoutMs: 600000});
+      if (installed.code !== 0) { log(`== Demo ${demo}: package install failed (exit ${installed.code})`); ok = false; continue; }
+      if (!installOnly) {
+        const compiled = await compileWorkspace(demo, dir, {config, onLine});
+        if (!compiled.ok) {
+          const errors = (compiled.diagnostics || []).filter(d => d.severity === 'error').map(d => d.message);
+          log(`== Demo ${demo}: compile failed (exit ${compiled.code}${compiled.timedOut ? ', timed out' : ''}) ${errors.join('; ')}`);
+          ok = false;
+          continue;
+        }
+        log(`== Demo ${demo}: compiled ${compiled.firmwarePath}`);
       }
-      log(`== Demo ${demo}: compiled ${compiled.firmwarePath}`);
+      prepared = true;
+    } finally {
+      await releaseWorkspace(demo, {config, slot: SLOT});
     }
+    if (!prepared) continue;
     if (base) {
       try {
         await ensureBaseBuild(demo, {config, force: true, onLine});

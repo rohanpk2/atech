@@ -11,6 +11,7 @@ function makeStore({responses, compileResults = [], config = tempConfig()}) {
   const workspace = fakeWorkspace(compileResults);
   const store = new JobStore({config, provider, deps: {
     prepareWorkspace: workspace.prepareWorkspace, compileWorkspace: workspace.compileWorkspace, releaseWorkspace: workspace.releaseWorkspace,
+    holdWorkspaceLock: workspace.holdWorkspaceLock,
     readApiHeader: () => '// header\n',
   }});
   return {store, provider, workspace, config};
@@ -233,6 +234,8 @@ test('each job holds the per-demo workspace for its id and releases it once the 
   assert.equal(done.state, 'ready', done.error);
   assert.equal(workspace.prepared[0].slot, job.id);
   assert.deepEqual(workspace.released, [{demo: 1, slot: job.id}]);
+  assert.deepEqual(workspace.held, [path.join(config.buildsDir, 'workspaces', 'demo1.lock')], 'the job heartbeats its lock while it compiles');
+  assert.deepEqual(workspace.stopped, workspace.held, 'the heartbeat stops before the release');
   assert.ok(fs.existsSync(path.join(config.buildsDir, 'jobs', job.id, 'firmware.bin')), 'the artifact lives with the job, not in the workspace');
   assert.ok(fs.existsSync(path.join(config.buildsDir, 'jobs', job.id, 'attempt-1', 'user_app.cpp')), 'the sources live with the job too');
 });

@@ -13,10 +13,11 @@ function fakes({compileOk = true, installCode = 0} = {}) {
   return {
     calls,
     deps: {
-      prepareWorkspace: async (demo, {code, meta}, {config}) => {
-        calls.push(['prepare', demo, meta.buildId, code.length > 0]);
-        return {dir: path.join(config.buildsDir, 'workspaces', `demo${demo}`)};
+      prepareWorkspace: async (demo, {code, meta}, {config, slot = null}) => {
+        calls.push(['prepare', demo, meta.buildId, code.length > 0, slot]);
+        return {dir: path.join(config.buildsDir, 'workspaces', `demo${demo}`), lock: slot ? `demo${demo}.lock` : null};
       },
+      releaseWorkspace: async (demo, {slot}) => { calls.push(['release', demo, slot]); },
       runPio: async (args, {cwd}) => { calls.push(['pio', ...args, path.basename(cwd)]); return {code: installCode, log: ''}; },
       compileWorkspace: async (demo, dir) => { calls.push(['compile', demo, path.basename(dir)]); return {ok: compileOk, log: '', diagnostics: []}; },
       ensureBaseBuild: async (demo, {force}) => { calls.push(['base', demo, force]); return {built: true}; },
@@ -36,15 +37,16 @@ test('warm prepares both workspaces with the stock app, installs their packages 
   const ok = await warm({installOnly: false, base: false}, {config: loadConfig({}), deps, log: () => {}});
   assert.equal(ok, true);
   assert.deepEqual(calls, [
-    ['prepare', 1, 'warmcache', true], ['pio', 'pkg', 'install', '-e', 'ai', 'demo1'], ['compile', 1, 'demo1'],
-    ['prepare', 2, 'warmcache', true], ['pio', 'pkg', 'install', '-e', 'ai', 'demo2'], ['compile', 2, 'demo2'],
+    ['prepare', 1, 'warmcache', true, 'warm-cache'], ['pio', 'pkg', 'install', '-e', 'ai', 'demo1'], ['compile', 1, 'demo1'], ['release', 1, 'warm-cache'],
+    ['prepare', 2, 'warmcache', true, 'warm-cache'], ['pio', 'pkg', 'install', '-e', 'ai', 'demo2'], ['compile', 2, 'demo2'], ['release', 2, 'warm-cache'],
   ]);
 });
 
 test('warm --install-only skips the compile and --base rebuilds the USB installer images', async () => {
   const {calls, deps} = fakes();
   assert.equal(await warm({installOnly: true, base: true}, {config: loadConfig({}), deps, log: () => {}}), true);
-  assert.deepEqual(calls.filter(c => c[0] !== 'prepare' && c[0] !== 'pio'), [['base', 1, true], ['base', 2, true]]);
+  assert.deepEqual(calls.filter(c => c[0] !== 'prepare' && c[0] !== 'pio' && c[0] !== 'release'), [['base', 1, true], ['base', 2, true]]);
+  assert.deepEqual(calls.filter(c => c[0] === 'release'), [['release', 1, 'warm-cache'], ['release', 2, 'warm-cache']], 'the lock is released even without a compile');
 });
 
 test('warm reports failure when a compile or install fails', async () => {

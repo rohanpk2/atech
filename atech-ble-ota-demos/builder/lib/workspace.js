@@ -20,8 +20,11 @@ const {runPio, parseDiagnostics} = require('./pio');
 const AI_ENV_BLOCK = '\n; AI firmware builder target (added by the backend).\n[env:ai]\n' +
                      'build_flags = ${env.build_flags} -DDEMO_VERSION=3 -DATECH_AI_BUILD=1\n';
 const GENERATED_FILES = new Set(['user_app.cpp', 'app_build.h']);
-// A lock older than this belongs to a job that never finished (a crash mid-compile); it is taken over.
-const LOCK_MAX_AGE_MS = 2 * 60 * 60 * 1000;
+// A holder refreshes its lock's mtime every LOCK_HEARTBEAT_MS while it compiles; a lock whose process is
+// gone, or whose heartbeat stopped LOCK_STALE_MS ago (a crash mid-compile), is taken over. Age alone
+// never reclaims a live, heartbeating build.
+const LOCK_HEARTBEAT_MS = 30 * 1000;
+const LOCK_STALE_MS = 5 * 60 * 1000;
 
 // The build flag that tells the firmware's cloud agent where to report; quoted for PlatformIO's
 // shell-style build_flags parsing.
@@ -108,25 +111,49 @@ function processAlive(pid) {
   catch (error) { return error.code === 'EPERM'; }
 }
 
-function lockIsStale(lock) {
-  const age = Date.now() - Date.parse(lock.at);
-  return !processAlive(lock.pid) || !Number.isFinite(age) || age > LOCK_MAX_AGE_MS;
+function lockIsStale(file, lock) {
+  if (!processAlive(lock.pid)) return true;
+  try { return Date.now() - fs.statSync(file).mtimeMs > LOCK_STALE_MS; }
+  catch { return true; }
 }
 
-// Takes the demo's workspace for `slot`; refuses while another live job holds it.
+// Takes the demo's workspace for `slot`: the lock file is created atomically (O_EXCL), so two processes
+// racing for it see exactly one winner; the loser is refused while the holder is alive and heartbeating,
+// and takes over a stale lock. A caller that already holds the lock refreshes it.
 function acquireWorkspaceLock(config, demo, slot) {
+  if (slot == null || String(slot).trim() === '') throw new Error('prepareWorkspace needs a slot (the job id, "warm-cache", ...): every workspace writer takes the lock');
   const file = lockPath(config, demo);
   fs.mkdirSync(path.dirname(file), {recursive: true});
-  const current = readWorkspaceLock(config, demo);
-  if (current && current.slot !== slot && !lockIsStale(current)) {
-    throw new Error(`Workspace demo${demo} is held by job ${current.slot} (pid ${current.pid} since ${current.at}); ` +
-                    'one build of a demo at a time');
+  const record = JSON.stringify({slot: String(slot), pid: process.pid, at: new Date().toISOString()});
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      const fd = fs.openSync(file, 'wx');
+      try { fs.writeSync(fd, record); } finally { fs.closeSync(fd); }
+      return file;
+    } catch (error) {
+      if (error.code !== 'EEXIST') throw error;
+    }
+    const current = readWorkspaceLock(config, demo);
+    if (!current) continue;   // released between the open and the read: try again
+    if (current.slot === String(slot)) { fs.writeFileSync(file, record); return file; }
+    if (!lockIsStale(file, current)) {
+      throw new Error(`Workspace demo${demo} is held by job ${current.slot} (pid ${current.pid} since ${current.at}); ` +
+                      'one build of a demo at a time');
+    }
+    try { fs.unlinkSync(file); } catch (error) { if (error.code !== 'ENOENT') throw error; }   // stale: take it over
   }
-  const record = {slot: String(slot), pid: process.pid, at: new Date().toISOString()};
-  const temp = `${file}.${process.pid}.tmp`;
-  fs.writeFileSync(temp, JSON.stringify(record));
-  fs.renameSync(temp, file);
-  return file;
+  throw new Error(`Workspace demo${demo} lock could not be acquired`);
+}
+
+// Keeps a held lock fresh while a long compile runs; stop() ends the heartbeat.
+function holdWorkspaceLock(file, {intervalMs = LOCK_HEARTBEAT_MS} = {}) {
+  const touch = () => {
+    const now = new Date();
+    try { fs.utimesSync(file, now, now); } catch { /* released or taken over */ }
+  };
+  const timer = setInterval(touch, intervalMs);
+  if (timer.unref) timer.unref();
+  return {stop() { clearInterval(timer); }};
 }
 
 // Releases the demo's workspace when `slot` holds it; a release by anyone else is a no-op.
@@ -135,12 +162,12 @@ async function releaseWorkspace(demo, {config = loadConfig(), slot} = {}) {
   if (current && current.slot === String(slot)) await fsp.rm(lockPath(config, demo), {force: true});
 }
 
-// slot: the job id that will hold the workspace until releaseWorkspace(); null (the installer, the
-// warm-cache script) prepares without locking.
+// slot: who holds the workspace until releaseWorkspace(): the job id, or a name such as "warm-cache".
+// Required: every writer locks.
 async function prepareWorkspace(demo, {code, meta}, {config = loadConfig(), slot = null} = {}) {
   const entry = config.demos[demo];
   if (!entry) throw new Error(`Unknown demo ${demo}`);
-  const lock = slot ? acquireWorkspaceLock(config, demo, slot) : null;
+  const lock = acquireWorkspaceLock(config, demo, slot);
   const dir = workspaceDir(config, demo);
   const srcDir = path.join(dir, 'src');
   await fsp.mkdir(path.join(srcDir, 'app'), {recursive: true});
@@ -172,4 +199,4 @@ async function compileWorkspace(demo, dir, {config = loadConfig(), onLine, timeo
 }
 
 module.exports = {rewritePlatformioIni, renderAppBuildHeader, prepareWorkspace, compileWorkspace, releaseWorkspace, readWorkspaceLock,
-                  workspaceDir, LOCK_MAX_AGE_MS, cloudUrlFlag, signingKeyFlag};
+                  holdWorkspaceLock, workspaceDir, LOCK_STALE_MS, LOCK_HEARTBEAT_MS, cloudUrlFlag, signingKeyFlag};
