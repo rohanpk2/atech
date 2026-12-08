@@ -302,11 +302,16 @@ python3 shared/tools/two_board_harness.py --skip-reboot                # without
 ```
 
 Steps, in order, each timed and each with a pass/fail detail: `banner` (both boards answer `sync status`
-with `radio: true`), `unpair-both`, `code-on-A`, `pair-on-B` (both report `-> connected` within 10 s),
-`status-paired`, `set-from-A` (B logs the change within 2 s; the latency is recorded), `toggle-from-B`,
-`rapid-10-toggles` (both boards agree afterwards, `queued` 0, `stats.dropped` 0), `counters-clean`
-(`authFailures`, `unknownSenders`, `rxOverflows` all 0), `reboot-B` (A sees offline then connected, B
-restores its pairing and state from NVS). A failed step skips the rest. The run writes
+with `radio: true`; retried for 15 s while a board is still booting; two ports that answer as the same
+board fail here), `unpair-both`, `code-on-A`, `pair-on-B` (both report `-> connected` within 10 s),
+`status-paired` (also snapshots the counters), `set-from-A` (B logs the change within 2 s; the latency is
+recorded), `toggle-from-B`, `rapid-10-toggles` (both boards agree afterwards, `queued` 0, nothing dropped
+during the run), `counters-clean` (`authFailures`, `unknownSenders`, `rxOverflows` did not grow since
+pairing), `reboot-B` (A sees offline then connected, B restores its pairing and state from NVS). A failed
+step skips the rest. Ports are opened with DTR and RTS low so attaching does not reset a board; the
+UART-bridge ports (`usbserial`, `wchusbserial`, `ttyUSB`) are preferred over the native USB port
+(`usbmodem`, `ttyACM`), and on a native USB port `reboot-B` is skipped unless `--force-reboot` is given,
+because its DTR/RTS lines do not reset the chip and the device re-enumerates. The run writes
 `reports/hardware/<UTC timestamp>/report.json`, `report.md`, `serial-A.log` and `serial-B.log`; the report
 is marked `kind: hardware` so it is never confused with the host or simulation results. Exit code 0 means
 every step passed, 1 a step failed, 2 fewer than two boards were found (the report then says `skipped`).

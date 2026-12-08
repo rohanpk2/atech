@@ -30,7 +30,10 @@ import threading
 import time
 
 CODE_RE = re.compile(r"(ATSYNC1-[0-9A-F]{12}-[0-9a-f]{2}-[0-9a-f]{32})")
-PORT_GLOBS = ["/dev/cu.usbmodem*", "/dev/cu.usbserial*", "/dev/cu.wchusbserial*", "/dev/ttyACM*", "/dev/ttyUSB*"]
+# UART-bridge ports first: the DevKitC also exposes its native USB-Serial-JTAG port (usbmodem), whose
+# DTR/RTS lines do not reset the chip and which re-enumerates across a reboot.
+PORT_GLOBS = ["/dev/cu.usbserial*", "/dev/cu.wchusbserial*", "/dev/ttyUSB*", "/dev/cu.usbmodem*", "/dev/ttyACM*"]
+NATIVE_USB_MARKERS = ("usbmodem", "ttyACM")
 DEMO_DIRS = {1: "demo1-custom-gatt", 2: "demo2-bleota-library"}
 DEFAULT_OPTIONS = {
     "settle_s": 3.0,             # after the toggle burst, before reading both boards
@@ -40,6 +43,7 @@ DEFAULT_OPTIONS = {
     "latency_timeout_s": 2.0,    # a change reaches the other board
     "offline_timeout_s": 15.0,   # A notices B rebooting (8 s receive timeout plus heartbeat)
     "reconnect_timeout_s": 30.0,
+    "boot_timeout_s": 15.0,      # a board may still be booting when the harness attaches
     "skip_reboot": False,
 }
 
@@ -48,11 +52,28 @@ def utc_now():
     return datetime.datetime.now(datetime.timezone.utc)
 
 
+def port_rank(port):
+    for index, pattern in enumerate(PORT_GLOBS):
+        prefix = pattern.rstrip("*")
+        if port.startswith(prefix):
+            return index
+    return len(PORT_GLOBS)
+
+
+def order_ports(ports):
+    """UART-bridge ports before native USB ports, alphabetical within a kind."""
+    return sorted(set(ports), key=lambda port: (port_rank(port), port))
+
+
 def find_ports(globs=None):
     found = []
     for pattern in globs if globs is not None else PORT_GLOBS:
         found.extend(glob.glob(pattern))
-    return sorted(set(found))
+    return order_ports(found)
+
+
+def is_native_usb(port):
+    return any(marker in port for marker in NATIVE_USB_MARKERS)
 
 
 def parse_code(text):
@@ -137,23 +158,46 @@ class ScriptedBoard(Board):
 
 
 class SerialBoard(Board):
-    """A real board over pyserial, read by a background thread."""
+    """A real board over pyserial, read by a background thread. The port is opened with DTR and RTS low
+    so a UART bridge does not reset the board on attach; reset() pulses RTS (EN) and then reopens the
+    port, because the device node can vanish and come back while the board reboots."""
 
-    def __init__(self, name, port, baud=115200):
+    def __init__(self, name, port, baud=115200, serial_module=None, reopen_timeout_s=8.0):
         super().__init__(name)
-        import serial  # pyserial, lazily: the tests never open a port
+        if serial_module is None:
+            import serial as serial_module  # pyserial, lazily: the tests never open a real port
+        self._module = serial_module
         self.port = port
-        self.serial = serial.Serial(port, baud, timeout=0.1)
+        self.baud = baud
+        self.reopen_timeout_s = reopen_timeout_s
+        self.serial = None
         self._stop = False
-        self._thread = threading.Thread(target=self._reader, name="serial-%s" % name, daemon=True)
+        self._thread = None
+        self._open()
+
+    def _open(self):
+        port = self._module.Serial()
+        port.port = self.port
+        port.baudrate = self.baud
+        port.timeout = 0.1
+        port.dtr = False   # a UART bridge drives IO0 with DTR and EN with RTS: both low means "run"
+        port.rts = False
+        port.open()
+        self.serial = port
+        self._stop = False
+        self._thread = threading.Thread(target=self._reader, name="serial-%s" % self.name, daemon=True)
         self._thread.start()
+
+    def reader_alive(self):
+        return self._thread is not None and self._thread.is_alive()
 
     def _reader(self):
         buffer = b""
-        while not self._stop:
+        port = self.serial
+        while not self._stop and port is self.serial:
             try:
-                data = self.serial.read(256)
-            except Exception:  # the port vanished (the CH343 is known to do that)
+                data = port.read(256)
+            except Exception:  # the port vanished (a reboot re-enumerates the native USB port)
                 self.emit("[harness] serial read failed on %s" % self.port)
                 return
             if not data:
@@ -169,16 +213,38 @@ class SerialBoard(Board):
         self.serial.flush()
 
     def reset(self):
-        # DevKitC auto-reset: RTS drives EN, DTR drives IO0. Pulse EN low with IO0 high: a plain reboot.
-        self.serial.setDTR(False)
-        self.serial.setRTS(True)
+        # Auto-reset circuit: RTS drives EN, DTR drives IO0. Pulse EN low with IO0 high: a plain reboot.
+        self.serial.dtr = False
+        self.serial.rts = True
         time.sleep(0.1)
-        self.serial.setRTS(False)
+        self.serial.rts = False
+        self._reopen()
+
+    def _reopen(self):
+        self._stop = True
+        try:
+            self.serial.close()
+        except Exception:
+            pass
+        deadline = time.monotonic() + self.reopen_timeout_s
+        while time.monotonic() < deadline and not glob.glob(self.port):
+            time.sleep(0.1)   # the device node may disappear while the board reboots
+        last = None
+        while True:
+            try:
+                self._open()
+                return
+            except Exception as error:
+                last = error
+                if time.monotonic() >= deadline:
+                    raise RuntimeError("could not reopen %s after the reset: %r" % (self.port, last))
+                time.sleep(0.2)
 
     def close(self):
         self._stop = True
         try:
-            self.serial.close()
+            if self.serial:
+                self.serial.close()
         except Exception:
             pass
 
@@ -198,14 +264,29 @@ def status_of(board, opt):
     return status
 
 
+def status_when_booted(board, opt):
+    """A board may still be booting (input typed during boot is lost): retry until boot_timeout_s."""
+    deadline = time.monotonic() + opt["boot_timeout_s"]
+    while True:
+        try:
+            return status_of(board, opt)
+        except StepFailed:
+            if time.monotonic() >= deadline:
+                raise StepFailed("%s never answered `sync status` within %.1f s (still booting, or not an Atech board)"
+                                 % (board.name, opt["boot_timeout_s"]))
+
+
 def step_banner(a, b, ctx, opt):
     ids = {}
     for board in (a, b):
-        status = status_of(board, opt)
+        status = status_when_booted(board, opt)
         if not status.get("radio"):
             raise StepFailed("%s reports radio false (ESP-NOW not started)" % board.name)
         ids[board.name] = status.get("id", "?")
         board.board_id = ids[board.name]
+    if ids["A"] == ids["B"]:
+        raise StepFailed("both ports answer as the same board %s (a DevKitC has a UART-bridge and a native USB port; "
+                         "pass --ports with one port per board)" % ids["A"])
     ctx["boards"] = ids
     return "A %s, B %s, both with ESP-NOW ready" % (ids["A"], ids["B"])
 
@@ -240,11 +321,22 @@ def step_pair_on_b(a, b, ctx, opt):
     return "both connected in %d ms" % int((time.monotonic() - started) * 1000)
 
 
+COUNTERS = ("authFailures", "unknownSenders", "rxOverflows", "dropped")
+
+
+def counters_of(status):
+    stats = status.get("stats") or {}
+    return {k: int(stats.get(k) or 0) for k in COUNTERS}
+
+
 def step_status_paired(a, b, ctx, opt):
+    ctx["baseline"] = {}
     for board in (a, b):
         status = status_of(board, opt)
         if not (status.get("paired") and status.get("connected")):
             raise StepFailed("%s status: paired=%s connected=%s" % (board.name, status.get("paired"), status.get("connected")))
+        # Counters are cumulative since boot; the checks below judge what this run adds.
+        ctx["baseline"][board.name] = counters_of(status)
     return "paired and connected on both"
 
 
@@ -283,19 +375,20 @@ def step_rapid_toggles(a, b, ctx, opt):
     if value_a != value_b:
         raise StepFailed("after ten quick toggles A holds %s and B holds %s" % (value_a, value_b))
     status = status_of(a, opt)
-    dropped = (status.get("stats") or {}).get("dropped", -1)
+    dropped = counters_of(status)["dropped"] - ctx.get("baseline", {}).get("A", {}).get("dropped", 0)
     if status.get("queued") != 0 or dropped != 0:
-        raise StepFailed("A after the burst: queued=%s dropped=%s" % (status.get("queued"), dropped))
+        raise StepFailed("A after the burst: queued=%s, dropped %d frame(s) during this run" % (status.get("queued"), dropped))
     return "both hold %s, queue empty, nothing dropped" % value_a
 
 
 def step_counters_clean(a, b, ctx, opt):
     for board in (a, b):
-        stats = status_of(board, opt).get("stats") or {}
-        bad = {k: stats.get(k) for k in ("authFailures", "unknownSenders", "rxOverflows") if stats.get(k) != 0}
+        now = counters_of(status_of(board, opt))
+        base = ctx.get("baseline", {}).get(board.name, {})
+        bad = {k: now[k] - base.get(k, 0) for k in ("authFailures", "unknownSenders", "rxOverflows") if now[k] - base.get(k, 0) != 0}
         if bad:
-            raise StepFailed("%s counters not clean: %s" % (board.name, json.dumps(bad)))
-    return "authFailures, unknownSenders and rxOverflows are 0 on both"
+            raise StepFailed("%s counters grew during this run: %s" % (board.name, json.dumps(bad)))
+    return "authFailures, unknownSenders and rxOverflows did not grow on either board"
 
 
 def step_reboot_b(a, b, ctx, opt):
@@ -376,6 +469,8 @@ def render_markdown(report):
     if report.get("skipped") is True:
         lines += ["Result: **skipped**: %s" % report.get("reason", ""), ""]
         return "\n".join(lines) + "\n"
+    for note in report.get("notes", []):
+        lines += ["Note: %s" % note, ""]
     lines += ["Started %s, finished %s." % (report.get("startedAt"), report.get("finishedAt")),
               "Boards: A `%s`, B `%s`." % (report["boards"].get("A"), report["boards"].get("B")),
               "Result: **%s** (%d passed, %d failed, %d skipped)." % ("pass" if report["ok"] else "FAIL", report["passed"], report["failed"], report["skipped"]),
@@ -418,7 +513,7 @@ def flash(port, demo, env):
 
 # ---- entry point --------------------------------------------------------------------------------------------
 
-def main(argv=None, port_finder=find_ports):
+def main(argv=None, port_finder=find_ports, board_factory=None):
     parser = argparse.ArgumentParser(description="Drive two Atech boards through the BOARD_SYNC.md section 7 checks.")
     parser.add_argument("--ports", default="", help="two serial ports, comma separated (default: the first two found)")
     parser.add_argument("--baud", type=int, default=115200)
@@ -426,11 +521,13 @@ def main(argv=None, port_finder=find_ports):
     parser.add_argument("--demo", type=int, choices=(1, 2), default=1)
     parser.add_argument("--env", default="base")
     parser.add_argument("--report-dir", default=os.path.join("reports", "hardware"))
-    parser.add_argument("--skip-reboot", action="store_true")
+    parser.add_argument("--skip-reboot", action="store_true", help="never reset board B")
+    parser.add_argument("--force-reboot", action="store_true", help="reset board B even on a native USB (usbmodem) port")
+    parser.add_argument("--settle", type=float, default=DEFAULT_OPTIONS["settle_s"], help="seconds to wait after the toggle burst")
     parser.add_argument("--list", action="store_true", help="print the serial ports that look like boards and exit")
     args = parser.parse_args(argv)
 
-    ports = [p for p in args.ports.split(",") if p.strip()] if args.ports else port_finder()
+    ports = [p.strip() for p in args.ports.split(",") if p.strip()] if args.ports else order_ports(port_finder())
     if args.list:
         for port in ports:
             print(port)
@@ -450,14 +547,23 @@ def main(argv=None, port_finder=find_ports):
                 print("flashing %s failed" % port)
                 return 1
         time.sleep(3.0)   # both boards boot
-    boards = (SerialBoard("A", port_a, args.baud), SerialBoard("B", port_b, args.baud))
+    notes = []
+    skip_reboot = args.skip_reboot
+    if not skip_reboot and not args.force_reboot and (is_native_usb(port_a) or is_native_usb(port_b)):
+        skip_reboot = True
+        notes.append("reboot-B skipped: a native USB port (usbmodem/ttyACM) does not reset the chip from DTR/RTS and "
+                     "re-enumerates across a reboot; use the UART-bridge ports or pass --force-reboot")
+    factory = board_factory or SerialBoard
+    boards = (factory("A", port_a, args.baud), factory("B", port_b, args.baud))
     try:
-        time.sleep(1.0)   # let the consoles settle
-        report = run_steps(boards[0], boards[1], options={"skip_reboot": args.skip_reboot})
+        if factory is SerialBoard:
+            time.sleep(1.0)   # let the consoles settle
+        report = run_steps(boards[0], boards[1], options={"skip_reboot": skip_reboot, "settle_s": args.settle})
     finally:
         for board in boards:
             board.close()
     report["ports"] = {"A": port_a, "B": port_b}
+    report["notes"] = notes
     run_dir = write_report(report, args.report_dir, boards=boards)
     print(render_markdown(report))
     print("report in %s" % run_dir)
