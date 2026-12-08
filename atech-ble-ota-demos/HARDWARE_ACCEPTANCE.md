@@ -100,6 +100,21 @@ Pass: the `ota-coexistence` step after `counters-clean`: A reports `paused` with
 `connected -> offline` and `-> connected` within 120 s each, and `demo.power` agrees on both boards
 afterwards. The report's `ota` block records the deployment id and the three timings.
 
+### Run 5: benchmarks
+
+Numbers for the stock exchange: delivery rate over 100 sets, the latency distribution of 20 round trips
+(polled every 20 ms, so the figures carry that granularity), free heap on both boards, and the
+reconnection time over three resets of board B. The resets are DTR/RTS resets, not a mains power cycle;
+a mains power cycle is done by hand and its reconnection noted in the table. The steps measure and
+never fail a run on a number.
+
+```sh
+python3 shared/tools/two_board_harness.py --bench
+```
+
+Pass: every step passes; the report's `bench` block and its Markdown line are filled in. Record
+delivery rate, p50/p95/max latency, heap and reconnection in the notes column.
+
 ## Results
 
 | run | status | date | report | notes |
@@ -108,6 +123,7 @@ afterwards. The report's `ota` block records the deployment id and the three tim
 | 2. generated two-board application | pending | | | BOOT on A toggles LED on B: not observed |
 | 3. offline exchange | pending | | | |
 | 4. OTA coexistence | pending | | | |
+| 5. benchmarks | pending | | | delivery rate, p50/p95/max latency, heap, reconnection, mains power cycle by hand |
 
 ## Already proven without hardware (for orientation, not acceptance)
 

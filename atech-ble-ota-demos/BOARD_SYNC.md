@@ -347,6 +347,11 @@ python3 shared/tools/two_board_harness.py --ota-build <jobId> --backend http://l
 - `--flash-bin A.bin,B.bin` writes two application images (a builder `firmware.bin` each) to the app slot
   at `0x10000` (`ota_0`) with esptool before the run, erasing otadata first so the bootloader starts that
   slot. `--flash` (PlatformIO upload of a stock environment) is unchanged.
+- `--bench` adds `bench-delivery`, `bench-latency`, `bench-memory` and `bench-reconnect` after
+  `status-paired`: 100 sets of `bench.seq` (delivery rate from A's `dropped` delta and B's final value),
+  20 round trips of `bench.ping` polled every 20 ms (p50, p95, max), both boards' `heap`/`minHeap`, and the
+  time A takes to see B back after three resets. They measure and never fail the run; the report's `bench`
+  block carries the numbers.
 - `--ota-build <jobId> --backend <url>` adds `ota-coexistence` after `counters-clean`: the backend deploys
   the build to A (`POST /api/builds/<jobId>/deploy`) while the boards are paired; A must report `paused`
   within 60 s, B must see `connected -> offline` and `-> connected` within 120 s each, and `demo.power`

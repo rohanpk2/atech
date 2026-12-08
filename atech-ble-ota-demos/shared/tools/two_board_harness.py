@@ -13,6 +13,7 @@ results. Nothing in it talks to the Node backend or the simulated boards.
                                               [--profile offline|wifi|any]            # network-profile step
                                               [--flash-bin left.bin,right.bin]        # generated images over USB first
                                               [--ota-build <jobId> --backend http://host:3000 [--backend-key K] [--device-a ATECH-…]]
+                                              [--bench [--bench-sets N] [--bench-pings N] [--bench-resets N]]   # measurements
 
 Generated applications log no `[app] key = value` lines, so the state steps are judged by polling
 `sync get` (the stock log line is accepted too, whichever comes first). `--ota-build` adds the
@@ -30,6 +31,7 @@ import argparse
 import datetime
 import glob
 import json
+import math
 import os
 import re
 import subprocess
@@ -64,6 +66,12 @@ DEFAULT_OPTIONS = {
     "ota_offline_timeout_s": 120.0,  # B sees A reboot into the new image
     "ota_reconnect_timeout_s": 120.0,
     "ota_poll_s": 0.5,
+    "bench": False,              # the benchmark steps after status-paired (they measure, they do not judge)
+    "bench_sets": 100,           # bench-delivery: sets of bench.seq from A
+    "bench_gap_s": 0.02,
+    "bench_pings": 20,           # bench-latency: round trips of bench.ping polled on B
+    "bench_poll_s": 0.02,
+    "bench_resets": 3,           # bench-reconnect: resets of B
 }
 APP_SLOT_OFFSET = "0x10000"          # ota_0 in the demos' partitions.csv
 OTADATA_OFFSET, OTADATA_SIZE = "0xE000", "0x2000"
@@ -71,6 +79,13 @@ OTADATA_OFFSET, OTADATA_SIZE = "0xE000", "0x2000"
 
 def utc_now():
     return datetime.datetime.now(datetime.timezone.utc)
+
+
+def percentile(values, p):
+    """Nearest-rank percentile of a non-empty list."""
+    ordered = sorted(values)
+    rank = max(1, int(math.ceil(p / 100.0 * len(ordered))))
+    return ordered[min(rank, len(ordered)) - 1]
 
 
 def port_rank(port):
@@ -416,6 +431,82 @@ def expect_value(board, key, value, timeout_s, opt, log_pattern=None, log_hint=N
         time.sleep(opt.get("poll_s", 0.1))
 
 
+# ---- benchmarks (measure, never judge) -----------------------------------------------------------------
+
+def bench_record(ctx, name, value):
+    ctx.setdefault("bench", {})[name] = value
+
+
+def step_bench_delivery(a, b, ctx, opt):
+    """A sets bench.seq 1..N with a small gap; B's final value and A's dropped/retries deltas say how many arrived."""
+    n = int(opt["bench_sets"])
+    base = counters_of(status_of(a, opt))
+    retries_base = int((status_of(a, opt).get("stats") or {}).get("retries") or 0)
+    for i in range(1, n + 1):
+        a.write_line("sync set bench.seq %d" % i)
+        if opt["bench_gap_s"]:
+            time.sleep(opt["bench_gap_s"])
+    time.sleep(opt["settle_s"])
+    try:
+        received = int(value_of(b, "bench.seq", opt))
+    except (StepFailed, ValueError):
+        received = 0
+    after = status_of(a, opt)
+    dropped = counters_of(after)["dropped"] - base.get("dropped", 0)
+    retries = int((after.get("stats") or {}).get("retries") or 0) - retries_base
+    rate = round(max(0.0, 1.0 - float(dropped) / n), 4) if n else 1.0
+    bench_record(ctx, "delivery", {"sent": n, "received": received, "dropped": dropped, "retries": retries, "rate": rate})
+    return "%d sets: B holds %d, A dropped %d and retried %d (delivery rate %.1f %%)" % (n, received, dropped, retries, rate * 100)
+
+
+def step_bench_latency(a, b, ctx, opt):
+    """Round trips: A sets bench.ping, B is polled with `sync get`; the distribution of the waits."""
+    samples = []
+    polled = dict(opt, poll_s=opt["bench_poll_s"])
+    for k in range(1, int(opt["bench_pings"]) + 1):
+        value = "p%d" % k
+        a.write_line("sync set bench.ping %s" % value)
+        try:
+            samples.append(expect_value(b, "bench.ping", value, opt["latency_timeout_s"], polled))
+        except StepFailed:
+            samples.append(int(opt["latency_timeout_s"] * 1000))   # a lost round trip counts as the timeout
+    bench_record(ctx, "latency", {"samples": len(samples), "p50Ms": percentile(samples, 50), "p95Ms": percentile(samples, 95), "maxMs": max(samples),
+                                  "pollMs": int(opt["bench_poll_s"] * 1000)})
+    return "%d round trips: p50 %d ms, p95 %d ms, max %d ms (polled every %d ms)" % (len(samples), percentile(samples, 50), percentile(samples, 95), max(samples),
+                                                                                  int(opt["bench_poll_s"] * 1000))
+
+
+def step_bench_memory(a, b, ctx, opt):
+    memory = {}
+    for board in (a, b):
+        status = status_of(board, opt)
+        memory[board.name] = {"heap": status.get("heap"), "minHeap": status.get("minHeap")}
+    bench_record(ctx, "memory", memory)
+    return "free heap A %s (min %s), B %s (min %s) bytes" % (memory["A"]["heap"], memory["A"]["minHeap"], memory["B"]["heap"], memory["B"]["minHeap"])
+
+
+def step_bench_reconnect(a, b, ctx, opt):
+    """Resets B a few times and times how long A takes to see it back. These are DTR/RTS resets, not a
+    mains power cycle; the report says so."""
+    if opt["skip_reboot"]:
+        bench_record(ctx, "reconnect", {"skipped": "reboot disabled (--skip-reboot or a native USB port)"})
+        return "skipped: reboot disabled"
+    samples = []
+    for _ in range(int(opt["bench_resets"])):
+        b.reset()
+        match, _ = a.expect(r"connected -> offline", opt["offline_timeout_s"])
+        if not match:
+            raise StepFailed("A did not see B go offline within %.1f s of the reset" % opt["offline_timeout_s"])
+        started = time.monotonic()
+        match, _ = a.expect(r"-> connected", opt["reconnect_timeout_s"])
+        if not match:
+            raise StepFailed("A did not see B reconnect within %.1f s" % opt["reconnect_timeout_s"])
+        samples.append(int((time.monotonic() - started) * 1000))
+    bench_record(ctx, "reconnect", {"samples": len(samples), "minMs": min(samples), "medianMs": percentile(samples, 50), "maxMs": max(samples),
+                                    "note": "DTR/RTS resets of B, not a mains power cycle"})
+    return "%d resets: back after %d/%d/%d ms (min/median/max)" % (len(samples), min(samples), percentile(samples, 50), max(samples))
+
+
 def step_set_from_a(a, b, ctx, opt):
     a.write_line("sync set demo.power true")
     ctx["latencyMs"] = expect_value(b, "demo.power", "true", opt["latency_timeout_s"], opt,
@@ -528,6 +619,10 @@ STEPS = [
     ("code-on-A", step_code_on_a),
     ("pair-on-B", step_pair_on_b),
     ("status-paired", step_status_paired),
+    ("bench-delivery", step_bench_delivery),
+    ("bench-latency", step_bench_latency),
+    ("bench-memory", step_bench_memory),
+    ("bench-reconnect", step_bench_reconnect),
     ("set-from-A", step_set_from_a),
     ("toggle-from-B", step_toggle_from_b),
     ("rapid-10-toggles", step_rapid_toggles),
@@ -547,6 +642,8 @@ def run_steps(a, b, options=None):
         if name == "reboot-B" and opt["skip_reboot"]:
             continue
         if name == "ota-coexistence" and not opt.get("ota_job"):
+            continue
+        if name.startswith("bench-") and not opt.get("bench"):
             continue
         entry = {"name": name, "ok": False, "skipped": False, "ms": 0, "detail": ""}
         if failed_step:
@@ -576,6 +673,7 @@ def run_steps(a, b, options=None):
     report["firmware"] = ctx.get("firmware", {})
     report["profile"] = ctx.get("profile")
     report["ota"] = ctx.get("ota")
+    report["bench"] = ctx.get("bench") if opt.get("bench") else None
     report["code"] = ctx.get("code")
     report["finishedAt"] = utc_now().isoformat()
     report["ok"] = report["failed"] == 0
@@ -602,6 +700,22 @@ def render_markdown(report):
     if report.get("profile"):
         lines.append("Network profile: requested `%s`; wifi A %s, B %s." % (report["profile"].get("requested"), report["profile"]["wifi"].get("A"),
                                                                             report["profile"]["wifi"].get("B")))
+    if report.get("bench"):
+        bench = report["bench"]
+        parts = []
+        if bench.get("delivery"):
+            d = bench["delivery"]
+            parts.append("delivery %s/%s (rate %.1f %%, %s dropped, %s retries)" % (d.get("received"), d.get("sent"), float(d.get("rate", 0)) * 100, d.get("dropped"), d.get("retries")))
+        if bench.get("latency"):
+            l = bench["latency"]
+            parts.append("latency over %s round trips p50 %s ms, p95 %s ms, max %s ms (polled every %s ms)" % (l.get("samples"), l.get("p50Ms"), l.get("p95Ms"), l.get("maxMs"), l.get("pollMs")))
+        if bench.get("memory"):
+            m = bench["memory"]
+            parts.append("free heap A %s (min %s), B %s (min %s)" % (m.get("A", {}).get("heap"), m.get("A", {}).get("minHeap"), m.get("B", {}).get("heap"), m.get("B", {}).get("minHeap")))
+        if bench.get("reconnect"):
+            r = bench["reconnect"]
+            parts.append("reconnect skipped (%s)" % r["skipped"] if "skipped" in r else "reconnect after %s resets min %s / median %s / max %s ms (%s)" % (r.get("samples"), r.get("minMs"), r.get("medianMs"), r.get("maxMs"), r.get("note", "")))
+        lines.append("Benchmarks: " + "; ".join(parts) + ".")
     if report.get("ota"):
         ota = report["ota"]
         lines.append("OTA coexistence: deployment `%s` of build `%s` to %s; A paused after %s ms, B saw it offline after %s ms and back after %s ms; "
@@ -711,6 +825,10 @@ def main(argv=None, port_finder=find_ports, board_factory=None, flasher=None, ba
     parser.add_argument("--backend", default="", help="the builder backend for --ota-build, e.g. http://localhost:3000")
     parser.add_argument("--backend-key", default="", help="the backend's dashboard key, when it has one")
     parser.add_argument("--device-a", default="", help="board A's id for --ota-build (default: what A reports)")
+    parser.add_argument("--bench", action="store_true", help="add the benchmark steps: delivery rate, latency distribution, memory, reconnection")
+    parser.add_argument("--bench-sets", type=int, default=DEFAULT_OPTIONS["bench_sets"], help="bench-delivery: how many sets")
+    parser.add_argument("--bench-pings", type=int, default=DEFAULT_OPTIONS["bench_pings"], help="bench-latency: how many round trips")
+    parser.add_argument("--bench-resets", type=int, default=DEFAULT_OPTIONS["bench_resets"], help="bench-reconnect: how many resets of B")
     args = parser.parse_args(argv)
     if args.ota_build and not args.backend:
         print("--ota-build needs --backend <url>")
@@ -762,7 +880,8 @@ def main(argv=None, port_finder=find_ports, board_factory=None, flasher=None, ba
         if factory is SerialBoard:
             time.sleep(1.0)   # let the consoles settle
         report = run_steps(boards[0], boards[1], options={"skip_reboot": skip_reboot, "settle_s": args.settle, "profile": args.profile,
-                                                          "ota_job": args.ota_build or None, "backend_client": client, "device_a": args.device_a or None})
+                                                          "ota_job": args.ota_build or None, "backend_client": client, "device_a": args.device_a or None,
+                                                          "bench": args.bench, "bench_sets": args.bench_sets, "bench_pings": args.bench_pings, "bench_resets": args.bench_resets})
     finally:
         for board in boards:
             board.close()

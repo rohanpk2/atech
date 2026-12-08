@@ -31,6 +31,8 @@ class ScriptedPair:
         self.state = {self.a: {}, self.b: {}}     # each board's own state table (one radio between them)
         self.wifi = {self.a: "wifi-both" in self.quirks, self.b: "wifi-both" in self.quirks or "wifi-on-B" in self.quirks}
         self.paused = {self.a: False, self.b: False}
+        self.heap = {self.a: (210000, 190000), self.b: (205000, 185000)}
+        self.sets = 0          # sets so far, for the lossy quirk (every fifth set is lost on the air)
         self.stats = {"authFailures": 0, "unknownSenders": 1 if "pre-run-noise" in self.quirks else 0, "rxOverflows": 0,
                       "dropped": 1 if "pre-run-noise" in self.quirks else 0}
         self.status_calls = 0
@@ -44,7 +46,8 @@ class ScriptedPair:
     def status_json(self, board):
         return json.dumps({
             "sync": 1, "id": board.board_id, "channel": 1, "wifi": self.wifi[board], "radio": True, "paused": self.paused[board],
-            "fw": "scripted demo1 build test-%s" % board.name, "paired": self.paired, "connected": self.paired,
+            "fw": "scripted demo1 build test-%s" % board.name, "heap": self.heap[board][0], "minHeap": self.heap[board][1],
+            "paired": self.paired, "connected": self.paired,
             "peer": self.peer[board].board_id if self.paired else "", "state": {k: {"v": v} for k, v in self.state[board].items()},
             "queued": 0, "stats": dict(self.stats),
         }, separators=(",", ":"))
@@ -55,6 +58,10 @@ class ScriptedPair:
         self.state[board][key] = value
         if logs:
             board.emit("[app] %s = %s (set here, revision 1 by %s)" % (key, value, board.board_id))
+        self.sets += 1
+        if "lossy" in self.quirks and self.sets % 5 == 0:
+            self.stats["dropped"] += 1       # the frame never made it, and the board gave up on it
+            return
         if self.paired and "silent-peer" not in self.quirks:
             self.state[self.peer[board]][key] = value
             if logs:
@@ -342,6 +349,72 @@ class OtaCoexistenceTest(unittest.TestCase):
         client = FakeBackendClient(pair)
         h.run_steps(pair.a, pair.b, options=dict(OTA_FAST, backend_client=client, device_a="ATECH-000000000001"))
         self.assertEqual(client.calls, [("job1", "ATECH-000000000001")])
+
+
+BENCH_FAST = dict(FAST, bench=True, bench_sets=20, bench_gap_s=0.0, bench_pings=5, bench_poll_s=0.0, bench_resets=2)
+
+
+class BenchmarkTest(unittest.TestCase):
+    def test_bench_steps_follow_status_paired_and_record_numbers(self):
+        pair = ScriptedPair()
+        report = h.run_steps(pair.a, pair.b, options=BENCH_FAST)
+        names = [s["name"] for s in report["steps"]]
+        at = names.index("status-paired")
+        self.assertEqual(names[at + 1:at + 5], ["bench-delivery", "bench-latency", "bench-memory", "bench-reconnect"])
+        self.assertEqual(report["failed"], 0, [s for s in report["steps"] if not s["ok"]])
+        bench = report["bench"]
+        self.assertEqual(bench["delivery"]["sent"], 20)
+        self.assertEqual(bench["delivery"]["received"], 20)
+        self.assertEqual(bench["delivery"]["dropped"], 0)
+        self.assertEqual(bench["delivery"]["rate"], 1.0)
+        self.assertEqual(bench["latency"]["samples"], 5)
+        for key in ("p50Ms", "p95Ms", "maxMs"):
+            self.assertIsInstance(bench["latency"][key], int)
+        self.assertEqual(bench["latency"]["pollMs"], 0)
+        self.assertEqual(bench["memory"], {"A": {"heap": 210000, "minHeap": 190000}, "B": {"heap": 205000, "minHeap": 185000}})
+        self.assertEqual(bench["reconnect"]["samples"], 2)
+        for key in ("minMs", "medianMs", "maxMs"):
+            self.assertIsInstance(bench["reconnect"][key], int)
+        self.assertIn("p95", h.render_markdown(report))
+        self.assertIn("reconnect", h.render_markdown(report))
+
+    def test_bench_measures_loss_without_judging_it(self):
+        pair = ScriptedPair(quirks={"lossy"})
+        report = h.run_steps(pair.a, pair.b, options=dict(BENCH_FAST, skip_reboot=True, latency_timeout_s=0.3))
+        delivery = next(s for s in report["steps"] if s["name"] == "bench-delivery")
+        self.assertTrue(delivery["ok"], delivery["detail"])
+        bench = report["bench"]["delivery"]
+        self.assertLess(bench["rate"], 1.0)
+        self.assertEqual(bench["dropped"], 4)
+        self.assertEqual(bench["received"], int(pair.state[pair.b]["bench.seq"]))
+
+    def test_bench_reconnect_is_recorded_as_skipped_without_the_reset(self):
+        pair = ScriptedPair()
+        report = h.run_steps(pair.a, pair.b, options=dict(BENCH_FAST, skip_reboot=True))
+        self.assertIn("skipped", report["bench"]["reconnect"])
+        self.assertEqual(report["failed"], 0)
+
+    def test_without_bench_there_are_no_bench_steps(self):
+        pair = ScriptedPair()
+        report = h.run_steps(pair.a, pair.b, options=dict(FAST, skip_reboot=True))
+        self.assertFalse(any(s["name"].startswith("bench-") for s in report["steps"]))
+        self.assertIsNone(report["bench"])
+
+    def test_percentile_is_nearest_rank(self):
+        self.assertEqual(h.percentile([10, 20, 30, 40], 50), 20)
+        self.assertEqual(h.percentile([10, 20, 30, 40], 95), 40)
+        self.assertEqual(h.percentile([7], 50), 7)
+
+    def test_main_passes_the_bench_flag(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            code = h.main(["--ports", "/dev/cu.usbserial-1,/dev/cu.usbserial-2", "--report-dir", tmp, "--settle", "0", "--bench",
+                           "--bench-sets", "10", "--bench-pings", "3"], board_factory=scripted_factory([]), boot_wait_s=0)
+            self.assertEqual(code, 0)
+            run = os.listdir(tmp)[0]
+            with open(os.path.join(tmp, run, "report.json")) as f:
+                report = json.load(f)
+        self.assertEqual(report["bench"]["delivery"]["sent"], 10)
+        self.assertEqual(report["bench"]["latency"]["samples"], 3)
 
 
 class FlashBinTest(unittest.TestCase):
