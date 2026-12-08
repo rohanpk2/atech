@@ -9,19 +9,20 @@ abstraction the boards sync through, and how the boards of one project find each
 [BOARD_SYNC.md](BOARD_SYNC.md); what has and has not run on physical boards is in
 [HARDWARE_ACCEPTANCE.md](HARDWARE_ACCEPTANCE.md).
 
-**Status (2026-12-08):** the whole flow runs end to end against simulated boards (backend tests) and
-the dashboards have a project panel. Role images compile for both demos. No board was attached while
-this was built: every hardware result is pending (HARDWARE_ACCEPTANCE.md).
+**Status (2026-12-08, V4):** the whole flow runs end to end against simulated boards (backend tests)
+over both transports the platform offers, ESP-NOW and Wi-Fi LAN (section 13), and the dashboards have a
+project panel with the transport choice. Role images compile for both demos. No board was attached
+while this was built: every hardware result is pending (HARDWARE_ACCEPTANCE.md).
 
 ## 1. The entities
 
 | Entity | Shape | Where |
 | --- | --- | --- |
-| Project | `{id, name, ownerId, roles[], contract, assignments{role: boardId}, revisions[], plan?, active?, deployed{}, mixed}` plus a secret `groupKey` that is never served | `.ai-builds/projects/<id>/project.json` |
+| Project | `{id, name, ownerId, transport, roles[], contract, assignments{role: boardId}, revisions[], plan?, active?, deployed{}, mixed}` plus a secret `groupKey` that is never served | `.ai-builds/projects/<id>/project.json` |
 | Role | `{role, demo, description}`: a slug `^[a-z][a-z0-9-]{0,23}$`, demo 1 or 2; 1 to 4 roles per project | in the project |
 | Contract | typed shared keys and events, section 4 | in the project; a revision may override it |
 | Assignment | role to board id (`ATECH-XXXXXXXXXXXX`); the board the role's firmware is built for (`ATECH-TARGET`) | in the project |
-| Revision | `{rev, prompt, roles[{role, demo, prompt, deviceId}], contract, contractHash, builds{role: jobId}}`; immutable once recorded | in the project |
+| Revision | `{rev, prompt, roles[{role, demo, prompt, deviceId}], contract, contractHash, transport, builds{role: jobId}}`; immutable once recorded | in the project |
 | Plan | `{prompt, manifest, model, plannedAt}`: what the planner proposed for a project created from a prompt | in the project |
 | Per-role artifact | the role's ordinary build job (`/api/builds/:jobId`, `firmware.bin`, `package`), carrying `project: {id, name, rev, role, roles, contract}` | `.ai-builds/jobs/<jobId>/` |
 | Group deployment | one revision onto every board of the project, section 6 | `.ai-builds/group-deployments.json` |
@@ -31,14 +32,18 @@ everyone; a caller without a principal is `local`.
 
 ## 2. The flow (dashboard or API)
 
-1. **Plan.** `POST /api/projects/plan {prompt, dryRun: true}` answers the manifest: name, summary,
-   boards (role, demo, description, hardware, the per-board application brief), the contract, and
-   `unsupported` (what the request needs that the platform cannot build). Nothing is created.
-2. **Create and build.** `POST /api/projects/plan {prompt}` creates the project from the manifest and
-   its first revision, and starts one build per role (`202 {project, rev, builds, manifest}`). A plan
-   the platform cannot build is refused (`400 {error, errors[{rule, message}], manifest}`), and so is
-   a request the planner marked unsupported: a camera, a display, MQTT, Wi-Fi or Bluetooth between
-   the boards.
+1. **Plan.** `POST /api/projects/plan {prompt, dryRun: true, transport?}` answers the manifest: name,
+   summary, `connection` (the transport, section 13), boards (role, demo, description, hardware, the
+   per-board application brief), the contract, and `unsupported` (what the request needs that the
+   platform cannot build). A `transport` preference is passed to the model and enforced on its answer.
+   Nothing is created.
+2. **Create and build.** `POST /api/projects/plan {manifest, prompt}` creates the project from the
+   manifest the user reviewed, verbatim and validated, with no second model call, and its first
+   revision, and starts one build per role (`202 {project, rev, builds, manifest}`); the dashboard's
+   Create always sends the previewed manifest. `{prompt}` alone plans and creates in one call for API
+   callers. A plan the platform cannot build is refused (`400 {error, errors[{rule, message}],
+   manifest}`), and so is a request the planner marked unsupported: a camera, a display, MQTT,
+   Bluetooth between the boards.
 3. **Follow the builds.** `GET /api/projects/:id/revisions/:rev` gives each role's build and the
    cross-board validation.
 4. **Assign boards.** `POST /api/projects/:id/assign {role, deviceId}` once per role, with boards
@@ -68,7 +73,8 @@ returns the manifest:
  "unsupported": []}
 ```
 
-`validateManifest` refuses, naming the rule: any `connection` but `esp-now`; fewer than 1 or more than
+`validateManifest` refuses, naming the rule: a `connection` that is not a registry transport
+(`esp-now`, `wifi-lan`), or one that differs from the transport the user chose; fewer than 1 or more than
 4 boards (`board-count`); a bad or duplicate role slug (`role`); a demo this backend does not build
 (`demo`); hardware outside the vocabulary (`onboard-led`, `boot-button`, `gpio:<pin>:<led|button|pwm|analog|digital-in|digital-out>`)
 or on a reserved pin (`hardware`); an empty or overlong board brief (`prompt`); anything the planner
@@ -134,6 +140,8 @@ A role build's `app_build.h` carries, next to the build id and target:
 | `ATECH_PROJECT_MEMBERS` | how many boards the project has |
 | `ATECH_CONTRACT_HASH` | the revision's contract hash, 8 hex digits |
 | `ATECH_PROJECT_KEY` | the project's **group key**, 32 hex digits |
+| `ATECH_PROJECT_ROSTER` | `role=MAC12HEX;...`: the boards assigned when the revision was created (roles with a board only) |
+| `ATECH_PROJECT_TRANSPORT` | `espnow` or `wifi`: the link the image uses between boards (section 13) |
 
 A stock image has empty constants and none of the behaviour below. Both demo mains pass the constants
 to `AtechSync`, which parses them into a `ProjectMembership` (`shared/AtechSync/src/ProjectDiscovery.h`).
@@ -152,7 +160,11 @@ to `AtechSync`, which parses them into a `ProjectMembership` (`shared/AtechSync/
   over the air.
 - **Roles over the air.** The DISCOVER names the sender's role; `PeerDirectory` binds it, so a board
   knows which role each peer is (`atech::sync::role()`, `atech::sync::peerRoleAt(i)`; status JSON
-  `project.role` and `peers[].role`).
+  `project.role` and `peers[].role`). The **roster** pins roles to boards: a member (it holds the group
+  key) that claims a role the roster gives to another address, or an address the roster lists under
+  another role, is rejected (`rosterRejected`), and when every seat is named no other address may
+  pair. The image also embeds `ATECH-PROJECT:<id>:<rev>:<role>` and `ATECH-TRANSPORT:<kind>` marker
+  strings, so a flashing tool (and the simulated board) can read membership off the binary.
 - **Incompatible revisions.** A DISCOVER of the same project with another revision or contract hash is
   reported (`project.incompatible` in the status: peer, role, revision, contract) and, when it comes
   from a known peer, that peer is unpaired: two revisions of one project never operate together. The
@@ -166,9 +178,15 @@ to `AtechSync`, which parses them into a `ProjectMembership` (`shared/AtechSync/
   counts as found only once its role is known, so discovery also runs, and names the roles, when a
   pairing already exists. Manual pairing (`sync code` / `sync pair`) still works on a role image; the
   engine, codec, store, OTA, provisioning, rollback and identity are unchanged.
-- **Replays.** The session keeps the last `(salt, counter)` IV per sender and drops a frame whose
-  counter does not advance (`replays` counter), DISCOVER included, so a recorded announcement cannot
-  reopen pairing or unpair a member; a rebooted peer starts a new salt and is accepted.
+- **Replays.** The session keeps the last `(salt, counter)` IV per sender and the salts of that
+  sender's last four boots: a frame whose counter does not advance, or whose salt is a previous
+  boot's, is dropped (`replays` counter), DISCOVER included, so a recorded announcement cannot reopen
+  pairing or unpair a member and a frame recorded before a peer rebooted stays dead after it. A never
+  seen salt is a reboot and is accepted. The receiving board's own reboot empties its tracker; see
+  section 10 for that window.
+- **Status facts for verification.** The status reports `lastEvent` (the last event received from a
+  peer: name, payload, from, age), `stats.eventsRx`, `heap`/`minHeap`, and `link` (the link's own
+  diagnostics: `{"kind":"espnow","channel":…}` or `{"kind":"wifi","ip":…,"port":47365,…}`).
 
 ## 6. Group deployment
 
@@ -188,14 +206,20 @@ one project revision and has one step per role.
   again without reflashing a board that succeeded. `abort` cancels the running underlying deployment.
   A group left `queued`, `deploying` or `verifying` by a backend restart is `interrupted` on load and
   can be retried. States: `queued, deploying, verifying, succeeded, failed, cancelled, interrupted`.
-- **Verification** after the last step: every board must report `paired`, `connected`, a peer that is
-  another member of the group and, when it reports one, this revision, within `discoveryWaitMs`
-  (60 s). If the boards have not paired by themselves after `pairAssistAfterMs` (20 s) the
-  orchestrator pairs them through the sync relay (a code on the first board, `pair` on the others),
-  which is also how simulated boards, which have no radio discovery, get paired (`assistedPairing`).
-  Then one contract key written by one role and read by another is set on the writer and awaited on
-  the reader (`propagation: {key, from, to, ms}`); a contract with no such key skips this check and
-  says so. Only then is the group `succeeded` and the project's `active` revision recorded.
+- **Verification** after the last step, reported in two parts. *Connectivity*: every board must
+  report this project at this revision (a board reporting another project, another revision or none
+  is named: "runs revision 1, not 2", "reports no project (a stock image)"), `paired`, `connected`, a
+  peer that is another member of the group and, for a Wi-Fi LAN revision, the `wifi` link, within
+  `discoveryWaitMs` (60 s). If the boards have not paired by themselves after `pairAssistAfterMs`
+  (20 s) and every board is a member, the orchestrator pairs them through the sync relay (a code on
+  the first board, `pair` on the others), which is also how simulated boards, which have no radio
+  discovery, get paired (`assistedPairing`); a board outside the project is never pulled in.
+  *Application*: one contract key written by one role and read by another is set on the writer and
+  awaited on the reader (`propagation: {key, from, to, ms}`), and one contract event sent by one role
+  and received by another is emitted through the relay and awaited in the receiver's `lastEvent`
+  (`events: {name, from, to, ms}`); a contract without a key, or without an event, skips that half and
+  says so, so an events-only project is still verified. `group.failure` names the part that failed.
+  Only when both pass is the group `succeeded` and the project's `active` revision recorded.
 - **Per-role record.** Each successful step records `deployed[role] = {rev, groupId, deviceId, buildId, at}`
   on the project; `mixed` is true while the deployed roles run different revisions or some roles have
   a revision and others none.
@@ -277,6 +301,11 @@ integrity-checked traffic, a backend trusted by its owner.
 
 ## 10. Limits and what is not here yet
 
+- Replay protection after the *receiving* board's own reboot: its tracker starts empty, so for the
+  first frames after it boots a recorded frame from a peer could be accepted once (until that peer has
+  spoken under its current salt). Closing it means an NVS high-water mark per peer on a slow debounce;
+  it is the next hardening step, not built here.
+
 - At most 4 roles and 16 shared keys, the firmware's peer and key limits.
 - Three or more boards pair in a star through assisted pairing; project discovery pairs every member
   with every other member it hears.
@@ -298,6 +327,46 @@ node shared/AtechSync/wiring.test.js                     # structure: membership
 node web-shared/atech-builder.test.js                    # dashboard structure: ids, rules of the project panel
 python3 -I shared/tools/two_board_harness_test.py        # the hardware harness against scripted boards
 ```
+
+## 13. Transports: ESP-NOW and Wi-Fi LAN
+
+`builder/lib/transports.js` is the registry of what boards can connect with; the planner, projects,
+builds, the group deployment and the dashboard read it, and `workspace.js` maps each id to the firmware
+id baked into `app_build.h` (`esp-now` → `espnow`, `wifi-lan` → `wifi`; a test pins the two tables to
+each other). `GET /api/transports` serves it.
+
+| id | firmware | needs | summary |
+| --- | --- | --- | --- |
+| `esp-now` | `espnow` | boards in radio range; no router | the ESP32 radio directly (the default; stock images) |
+| `wifi-lan` | `wifi` | every board on the same Wi-Fi network; UDP broadcast allowed | UDP datagrams on the joined network, port 47365 |
+
+- **Planner.** The system prompt lists both with their requirements and when to choose which; a chosen
+  transport is passed as the user's decision and a plan that ignores it is refused (`connection`).
+  `ble`, `matter`, `mesh` and `other` stay refused explicitly.
+- **Projects and revisions.** `project.transport` comes from the manifest (`esp-now` for every project
+  from before, upgraded on load); each revision records it; every role build receives it in its prompt
+  context ("the boards talk over Wi-Fi LAN; the `atech::sync` API is the same") and in
+  `ATECH_PROJECT_TRANSPORT`.
+- **Firmware.** `AtechSync` constructs `WifiLink` (BOARD_SYNC.md section 2a) when the image says
+  `wifi`, `EspNowLink` otherwise. Discovery, derived pairing keys, the roster, incompatible revisions
+  and the replay guard are the same code on both links: only the medium changes.
+- **Deployment.** A role build made for another transport than its revision is refused ("rebuild").
+  For `wifi-lan`, before the group starts and again before each flash, every assigned board must
+  report a joined station, and boards whose addresses are known must share one /24 network (different
+  networks are refused naming both addresses); a board whose address is unknown, one that only reports
+  to the cloud, passes with an entry in `group.warnings`. Verification requires each board's reported
+  `link.kind` to be `wifi`.
+- **Dashboard.** The panel offers the transports with their requirements, names the connection in the
+  plan preview, marks boards that report no Wi-Fi when the project is Wi-Fi LAN, lists each board's link
+  facts (kind, address or channel) and the group's warnings in the diagnostics, and shows the hardware
+  acceptance status (`GET /api/hardware-acceptance`: the latest two-board harness report per run label
+  under `reports/hardware`, pending when none exists).
+- **Conformance.** `shared/AtechSync/test/host/link_conformance.h` runs one set of scenarios against
+  the loopback link (the host stand-in for ESP-NOW) and the UDP link on a fake network: 20 % loss,
+  duplication, reordering, disconnection and reconciliation, a stranger project, an incompatible
+  revision, an address change, refused sends, divergent tables. The real `EspNowLink` needs the
+  ESP-NOW driver and is covered by compiling and the wiring test; `WifiLink` is the UDP core plus a
+  WiFiUDP socket.
 
 ## 12. Workspaces and the build lock
 
