@@ -441,7 +441,8 @@ class GroupDeploymentStore {
         ? {id: String(sync.project.id).toUpperCase(), rev: Number(sync.project.rev) || 0, role: String(sync.project.role || '')} : null;
       const lastEvent = sync.lastEvent && typeof sync.lastEvent === 'object'
         ? {name: String(sync.lastEvent.name || ''), payload: String(sync.lastEvent.payload || ''), from: String(sync.lastEvent.from || ''), agoMs: Number(sync.lastEvent.agoMs) || 0} : null;
-      const link = sync.link && typeof sync.link === 'object' ? {kind: String(sync.link.kind || '')} : null;
+      const link = sync.link && typeof sync.link === 'object'
+        ? {kind: String(sync.link.kind || ''), ip: sync.link.ip ? String(sync.link.ip) : '', channel: Number(sync.link.channel) || 0} : null;
       return {paired: Boolean(sync.paired), connected: Boolean(sync.connected), peer: String(sync.peer || ''),
               peers: Array.isArray(sync.peers) ? sync.peers.map(p => ({id: String(p.id || ''), state: String(p.state || ''), confirmed: Boolean(p.confirmed)})) : null,
               project, link, lastEvent, state, error: null};

@@ -263,6 +263,10 @@
       </div>
       <p class="hint">Describe what two or more boards should do together. The planner proposes the boards, their roles and what they share over ESP-NOW; each board's application is generated and compiled, the boards you assign are flashed one after the other, and the project is checked talking to itself.</p>
       <textarea id="projectPrompt" class="ai-prompt" rows="3" placeholder="Connect two boards over ESP-NOW. Pressing the button on Board A should toggle the LED on Board B."></textarea>
+      <label class="project-transport"><span class="hint">Boards talk over</span>
+        <select id="projectTransport"><option value="esp-now">ESP-NOW</option></select>
+      </label>
+      <p id="projectTransportHint" class="hint"></p>
       <div class="actions">
         <button id="projectPlan" class="btn secondary" type="button">Plan</button>
         <button id="projectCreate" class="btn primary" type="button" disabled>Create and build</button>
@@ -289,8 +293,9 @@
       <p id="projectVerification" class="note" hidden></p>
       <details id="projectDiagnostics" class="disclosure" hidden>
         <summary>Diagnostics</summary>
-        <div class="disclosure-body"><div id="projectDiagLog" class="log" role="log"></div></div>
+        <div class="disclosure-body"><div id="projectDiagLog" class="log" role="log"></div><div id="projectLinkDiag" class="log project-link-diag"></div></div>
       </details>
+      <p id="projectHardwareStatus" class="hint" hidden></p>
       <div id="projectList" class="project-list"></div>
     </section>
 

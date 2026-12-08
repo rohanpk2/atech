@@ -451,6 +451,22 @@ class FlashBinTest(unittest.TestCase):
             self.assertEqual(h.main(["--ports", self.PORTS, "--ota-build", "job1", "--report-dir", tmp],
                                     board_factory=scripted_factory([]), boot_wait_s=0), 1)
 
+    def test_run_label_lands_in_the_report(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            code = h.main(["--ports", self.PORTS, "--report-dir", tmp, "--settle", "0", "--run-label", "stock"], board_factory=scripted_factory([]), boot_wait_s=0)
+            self.assertEqual(code, 0)
+            run = os.listdir(tmp)[0]
+            with open(os.path.join(tmp, run, "report.json")) as f:
+                report = json.load(f)
+            self.assertEqual(report["run"], "stock")
+            self.assertIn("Run: **stock**", h.render_markdown(report))
+            code = h.main(["--ports", self.PORTS, "--report-dir", tmp, "--settle", "0"], board_factory=scripted_factory([]), boot_wait_s=0)
+            self.assertEqual(code, 0)
+            runs = sorted(os.listdir(tmp))
+            with open(os.path.join(tmp, runs[-1], "report.json")) as f:
+                report = json.load(f)
+            self.assertIsNone(report["run"])
+
     def test_main_wires_the_profile_and_the_backend_client(self):
         made = []
         clients = []

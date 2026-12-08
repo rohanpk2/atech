@@ -689,6 +689,8 @@ def render_markdown(report):
     if report.get("skipped") is True:
         lines += ["Result: **skipped**: %s" % report.get("reason", ""), ""]
         return "\n".join(lines) + "\n"
+    if report.get("run"):
+        lines += ["Run: **%s** (HARDWARE_ACCEPTANCE.md)" % report["run"], ""]
     for note in report.get("notes", []):
         lines += ["Note: %s" % note, ""]
     lines += ["Started %s, finished %s." % (report.get("startedAt"), report.get("finishedAt")),
@@ -825,6 +827,7 @@ def main(argv=None, port_finder=find_ports, board_factory=None, flasher=None, ba
     parser.add_argument("--backend", default="", help="the builder backend for --ota-build, e.g. http://localhost:3000")
     parser.add_argument("--backend-key", default="", help="the backend's dashboard key, when it has one")
     parser.add_argument("--device-a", default="", help="board A's id for --ota-build (default: what A reports)")
+    parser.add_argument("--run-label", default="", help="the acceptance run this report records (HARDWARE_ACCEPTANCE.md: stock, generated, offline, ota, bench, wifi-lan)")
     parser.add_argument("--bench", action="store_true", help="add the benchmark steps: delivery rate, latency distribution, memory, reconnection")
     parser.add_argument("--bench-sets", type=int, default=DEFAULT_OPTIONS["bench_sets"], help="bench-delivery: how many sets")
     parser.add_argument("--bench-pings", type=int, default=DEFAULT_OPTIONS["bench_pings"], help="bench-latency: how many round trips")
@@ -846,7 +849,7 @@ def main(argv=None, port_finder=find_ports, board_factory=None, flasher=None, ba
             print("no board-like serial port found (looked for %s)" % ", ".join(PORT_GLOBS))
         return 0
     if len(ports) < 2:
-        report = {"kind": "hardware", "skipped": True, "startedAt": utc_now().isoformat(), "ports": ports,
+        report = {"kind": "hardware", "skipped": True, "startedAt": utc_now().isoformat(), "ports": ports, "run": args.run_label or None,
                   "reason": "fewer than two boards attached (found %d); this run needs two boards on USB" % len(ports)}
         run_dir = write_report(report, args.report_dir)
         print("hardware run skipped: %s (report in %s)" % (report["reason"], run_dir))
@@ -887,6 +890,7 @@ def main(argv=None, port_finder=find_ports, board_factory=None, flasher=None, ba
             board.close()
     report["ports"] = {"A": port_a, "B": port_b}
     report["flashed"] = flashed
+    report["run"] = args.run_label or None
     report["notes"] = notes
     run_dir = write_report(report, args.report_dir, boards=boards)
     print(render_markdown(report))

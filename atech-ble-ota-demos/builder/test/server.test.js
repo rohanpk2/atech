@@ -586,3 +586,23 @@ test('the transport registry is served, and a chosen transport reaches the plann
     server.close();
   }
 });
+
+test('the hardware acceptance status is served from the reports directory', async () => {
+  const config = {...tempConfig(), hardwareReportsDir: path.join(tempConfig().buildsDir, 'reports')};
+  fs.mkdirSync(path.join(config.hardwareReportsDir, '20261210T100000Z'), {recursive: true});
+  fs.writeFileSync(path.join(config.hardwareReportsDir, '20261210T100000Z', 'report.json'),
+                   JSON.stringify({kind: 'hardware', run: 'offline', ok: true, passed: 11, failed: 0, skipped: 0, startedAt: '2026-12-10T10:00:00Z', boards: {}}));
+  const jobs = new JobStore({config, provider: fakeProvider([]), deps: {readApiHeader: () => '//'}});
+  const server = createServer({config, jobs, installer: {manifest: () => ({builds: []}), partFile: () => null, ensureBaseBuild: async () => ({dir: '/nowhere'})}});
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  const base = `http://127.0.0.1:${server.address().port}`;
+  try {
+    const status = await (await fetch(`${base}/api/hardware-acceptance`)).json();
+    assert.equal(status.pending, false);
+    assert.deepEqual(status.runs.map(r => [r.run, r.ok]), [['offline', true]]);
+    assert.ok(!('dir' in status.runs[0]) || !path.isAbsolute(status.runs[0].dir), 'no absolute server paths leave the backend');
+  } finally {
+    server.closeAllConnections();
+    server.close();
+  }
+});

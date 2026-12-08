@@ -14,6 +14,7 @@ const {JobStore} = require('./lib/jobs');
 const {ProjectStore} = require('./lib/projects');
 const {planProject, validateManifest, checkTransportPreference} = require('./lib/planner');
 const {publicTransports} = require('./lib/transports');
+const {readHardwareStatus} = require('./lib/hardware-status');
 const {GroupDeploymentStore, groupFinished} = require('./lib/group-deploy');
 const {DeviceRegistry} = require('./lib/devices');
 const {DeploymentStore} = require('./lib/lan-ota');
@@ -408,6 +409,12 @@ function createServer({config, jobs, devices = null, deployments = null, cloud =
   // first revision are created and every role's build starts.
   // What boards can be connected with, for the dashboard's transport choice and its requirements.
   route('GET', /^\/api\/transports$/, async (req, res) => { sendJson(res, 200, publicTransports()); });
+
+  // The hardware acceptance status: the latest two-board harness report per run (pending when none).
+  route('GET', /^\/api\/hardware-acceptance$/, async (req, res) => {
+    const dir = config.hardwareReportsDir || path.join(config.rootDir, 'reports', 'hardware');
+    sendJson(res, 200, readHardwareStatus(dir));
+  });
 
   route('POST', /^\/api\/projects\/plan$/, async (req, res) => {
     const body = await readJson(req);
