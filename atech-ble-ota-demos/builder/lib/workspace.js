@@ -26,6 +26,7 @@ const GENERATED_FILES = new Set(['user_app.cpp', 'app_build.h']);
 const LOCK_HEARTBEAT_MS = 30 * 1000;
 const LOCK_STALE_MS = 5 * 60 * 1000;
 const LOCK_SETTLE_MS = 2000;   // how long a contender waits to read a lock another process is still creating
+const LOCK_TAKEOVER_GUARD_MS = 10000;   // a takeover guard older than this belongs to a taker that died
 
 // The build flag that tells the firmware's cloud agent where to report; quoted for PlatformIO's
 // shell-style build_flags parsing.
@@ -75,7 +76,11 @@ function cEscape(text) {
     .replace(/[^\x20-\x7e]/g, '');
 }
 
-// project: {id, rev, role, members, contractHash, groupKey} for one role of a multi-board project; the
+// The link a role image uses between boards, by the project's transport id (builder/lib/transports.js
+// must agree): ESP-NOW unless the project says Wi-Fi LAN. Anything else is ESP-NOW, never a guess.
+const FIRMWARE_TRANSPORTS = Object.freeze({'esp-now': 'espnow', 'wifi-lan': 'wifi'});
+
+// project: {id, rev, role, members, contractHash, groupKey, transport} for one role of a multi-board project; the
 // firmware reads these as its ProjectMembership. A malformed field is written empty rather than as
 // garbage the board would then fail to parse. The group key appears here and nowhere else.
 function renderAppBuildHeader({buildId, appName, appVersion, targetDeviceId, project = null}) {
@@ -104,6 +109,7 @@ function renderAppBuildHeader({buildId, appName, appVersion, targetDeviceId, pro
     `#define ATECH_CONTRACT_HASH "${hex(p.contractHash, 8).toUpperCase()}"`,
     `#define ATECH_PROJECT_KEY "${hex(p.groupKey, 32).toLowerCase()}"`,
     `#define ATECH_PROJECT_ROSTER "${roster}"`,
+    `#define ATECH_PROJECT_TRANSPORT "${FIRMWARE_TRANSPORTS[p.transport] || 'espnow'}"`,
     '',
   ].join('\n');
 }
@@ -134,6 +140,21 @@ function processAlive(pid) {
 
 // A lock is live while the backend that took it heartbeats, and while the compiler it started is still
 // running: a backend that died mid-compile leaves a pio process that owns the directory until it exits.
+// The lock's record and the inode of the file it was read from, or null when absent or not yet written.
+function readLockWithIno(file) {
+  let fd = null;
+  try {
+    fd = fs.openSync(file, 'r');
+    const ino = fs.fstatSync(fd).ino;
+    const lock = JSON.parse(fs.readFileSync(fd, 'utf8'));
+    return lock && typeof lock === 'object' ? {lock, ino} : null;
+  } catch {
+    return null;
+  } finally {
+    if (fd !== null) { try { fs.closeSync(fd); } catch { /* closed */ } }
+  }
+}
+
 function lockIsStale(file, lock) {
   if (processAlive(lock.compilerPid)) return false;
   if (!processAlive(lock.pid)) return true;
@@ -163,26 +184,43 @@ function acquireWorkspaceLock(config, demo, slot) {
       if (error.code !== 'EEXIST') throw error;
     }
     if (Date.now() > deadline) break;
-    const current = readWorkspaceLock(config, demo);
-    if (!current) { Atomics.wait(pause, 0, 0, 5); continue; }
+    // Content and inode come from the same open file: what is judged stale is exactly what may be removed.
+    const seen = readLockWithIno(file);
+    if (!seen) { Atomics.wait(pause, 0, 0, 5); continue; }
+    const {lock: current, ino} = seen;
     if (current.slot === String(slot)) { fs.writeFileSync(file, record); return file; }
     if (!lockIsStale(file, current)) {
       throw new Error(`Workspace demo${demo} is held by job ${current.slot} (pid ${current.pid} since ${current.at}); ` +
                       'one build of a demo at a time');
     }
-    takeOverStaleLock(file);   // stale: exactly one caller moves it aside, then the loop retries the atomic create
+    takeOverStaleLock(file, ino);   // stale: one taker removes that very file, then the loop retries the atomic create
   }
   throw new Error(`Workspace demo${demo} lock could not be acquired`);
 }
 
-// Moves a stale lock out of the way. A rename of one file succeeds for exactly one caller, so two
-// processes that both read the same stale lock cannot both "take it over" (an unlink-then-create
-// takeover let the second delete the first's fresh lock). True when this caller moved it.
-function takeOverStaleLock(file) {
-  const aside = `${file}.stale.${process.pid}.${Date.now()}`;
-  try { fs.renameSync(file, aside); } catch (error) { if (error.code === 'ENOENT') return false; throw error; }
-  try { fs.unlinkSync(aside); } catch { /* best effort */ }
-  return true;
+// Removes a stale lock so the caller can create its own. Two guards make this safe against a second
+// contender that judged the same lock stale: a takeover guard file created atomically (one taker at a
+// time; a guard older than LOCK_TAKEOVER_GUARD_MS is a crashed taker's and is cleared), and the inode
+// of the file that was judged stale (a lock another process created since is never removed: a path
+// rename or unlink without that check moved the winner's fresh lock). True when this caller removed it.
+function takeOverStaleLock(file, staleIno = null) {
+  const guard = `${file}.takeover`;
+  let fd = null;
+  try { fd = fs.openSync(guard, 'wx'); } catch (error) {
+    if (error.code !== 'EEXIST') throw error;
+    try { if (Date.now() - fs.statSync(guard).mtimeMs > LOCK_TAKEOVER_GUARD_MS) fs.unlinkSync(guard); } catch { /* gone already */ }
+    return false;
+  }
+  try {
+    fs.closeSync(fd);
+    let current;
+    try { current = fs.statSync(file); } catch (error) { if (error.code === 'ENOENT') return false; throw error; }
+    if (staleIno != null && current.ino !== staleIno) return false;   // replaced since it was judged stale
+    try { fs.unlinkSync(file); } catch (error) { if (error.code === 'ENOENT') return false; throw error; }
+    return true;
+  } finally {
+    try { fs.unlinkSync(guard); } catch { /* best effort */ }
+  }
 }
 
 // Keeps a held lock fresh while a long compile runs; stop() ends the heartbeat. setCompilerPid(pid)
@@ -250,4 +288,4 @@ async function compileWorkspace(demo, dir, {config = loadConfig(), onLine, onSta
 }
 
 module.exports = {rewritePlatformioIni, renderAppBuildHeader, prepareWorkspace, compileWorkspace, releaseWorkspace, readWorkspaceLock,
-                  holdWorkspaceLock, takeOverStaleLock, workspaceDir, LOCK_STALE_MS, LOCK_HEARTBEAT_MS, cloudUrlFlag, signingKeyFlag};
+                  holdWorkspaceLock, takeOverStaleLock, workspaceDir, FIRMWARE_TRANSPORTS, LOCK_STALE_MS, LOCK_HEARTBEAT_MS, cloudUrlFlag, signingKeyFlag};

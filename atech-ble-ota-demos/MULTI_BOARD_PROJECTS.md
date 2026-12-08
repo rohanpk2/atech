@@ -261,9 +261,11 @@ What is protected, and how it is tested:
   owner's relay with the boards' own tokens. Every project, build, device and group route is scoped
   to the dashboard principal that owns it.
 - **Workspace lock.** Created atomically (`wx`), heartbeated every 30 s, stale only when its process
-  is gone or 5 minutes silent; a stale lock is taken over by renaming it aside, which succeeds for
-  exactly one contender; every writer (jobs, the warm-cache script) takes it. Tests race two real
-  processes for a free lock and for a stale one.
+  is gone or 5 minutes silent, and never while the compiler it started is alive; a stale lock is taken
+  over under a takeover guard (one taker at a time) and only when the file is still the one judged
+  stale (its inode), so a contender never removes a lock another process just created; every writer
+  (jobs, the warm-cache script) takes it. Tests race two real processes for a free lock and for a stale
+  one.
 
 What the prototype does not protect against: a party with the role image (or the backend's
 `project.json`) holds the group key and can join or disrupt that project; the group key never
@@ -302,9 +304,11 @@ python3 -I shared/tools/two_board_harness_test.py        # the hardware harness 
 Every build job compiles in the demo's one PlatformIO workspace, `.ai-builds/workspaces/demo<d>`, and
 holds it exclusively from preparation to the moment its firmware is copied into
 `.ai-builds/jobs/<jobId>/firmware.bin`. The lock file `workspaces/demo<d>.lock` is created atomically
-(`wx`) and names the holder (`slot`: the job id or `warm-cache`), its process and the time; the holder
-refreshes the file's mtime every 30 s while it compiles, and a lock is stale only when its process is
-gone or its mtime is older than 5 minutes, so a live build is never reclaimed by an age rule. Every
+(`wx`) and names the holder (`slot`: the job id or `warm-cache`), its process, its compiler's process
+while one runs, and the time; the holder refreshes the file's mtime every 30 s while it compiles, and a
+lock is stale only when both processes are gone or, with the owner alive, its mtime is older than 5
+minutes, so a live build is never reclaimed by an age rule. A stale lock is taken over under a takeover
+guard and an inode check, so two contenders never both succeed. Every
 writer takes it: `prepareWorkspace` requires a slot and `deploy/warm-cache.js` passes its own. A second
 job of the same demo, even from another backend process, is refused with "held by job ..." instead
 of overwriting `user_app.cpp` or `firmware.bin` (a test races two real processes for one lock). The

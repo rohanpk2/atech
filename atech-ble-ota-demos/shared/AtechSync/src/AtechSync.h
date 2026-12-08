@@ -34,6 +34,10 @@ struct AtechSyncConfig {
   uint8_t projectMembers;
   const char *projectRoster;    // "role=MAC12HEX;..." the boards assigned when the image was built ("" none)
   const char *projectMarker;    // the image's "ATECH-PROJECT:<id>:<rev>:<role>" string, kept referenced for tools
+  // The link the image uses between boards: "espnow" (default) or "wifi" (UDP on the joined network);
+  // ignored when `link` is injected. transportMarker is the image's "ATECH-TRANSPORT:<kind>" string.
+  const char *transport;
+  const char *transportMarker;
 };
 
 struct AtechSyncResult {

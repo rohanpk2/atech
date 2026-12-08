@@ -49,3 +49,6 @@
 #ifndef ATECH_PROJECT_ROSTER
 #define ATECH_PROJECT_ROSTER ""
 #endif
+#ifndef ATECH_PROJECT_TRANSPORT
+#define ATECH_PROJECT_TRANSPORT "espnow"
+#endif

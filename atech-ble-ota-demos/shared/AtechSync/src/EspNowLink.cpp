@@ -8,6 +8,7 @@
 #include <esp_mac.h>
 #include <esp_wifi.h>
 
+#include <stdio.h>
 #include <string.h>
 
 using namespace atech::syncproto;
@@ -190,6 +191,14 @@ LinkStatus EspNowLink::status() const {
   s.sendFailures = _sendFailures;
   s.rxOverflows = _rxOverflows;
   return s;
+}
+
+size_t EspNowLink::diagnostics(char *out, size_t cap) const {
+  const int n = snprintf(out, cap, "{\"kind\":\"espnow\",\"channel\":%u,\"channelMismatch\":%s,\"stationJoined\":%s,\"sendFailures\":%u,\"rxOverflows\":%u}",
+                         unsigned(_channel), _channelMismatch ? "true" : "false", _staConnected ? "true" : "false",
+                         unsigned(_sendFailures), unsigned(_rxOverflows));
+  if (n < 0 || size_t(n) >= cap) { if (cap) out[0] = 0; return 0; }
+  return size_t(n);
 }
 
 void EspNowLink::end() {

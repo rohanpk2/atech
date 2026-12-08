@@ -19,6 +19,7 @@
 #include "PeerDirectory.h"
 #include "PreferencesStorage.h"
 #include "ProjectDiscovery.h"
+#include "WifiLink.h"
 #include "SyncAppBridge.h"
 #include "SyncEngine.h"
 #include "SyncPersistence.h"
@@ -199,7 +200,7 @@ struct AtechSync::Impl : public SyncListener {
   ProjectDiscovery discovery;
   ProjectMembership membership = {};
   GcmSealer gcm;
-  EspNowLink *ownedLink = nullptr;
+  SyncLink *ownedLink = nullptr;   // EspNowLink or WifiLink, chosen by the image's transport
   PreferencesStorage *ownedStorage = nullptr;
   SyncLink *link = nullptr;
   FrameSealer *sealer = nullptr;
@@ -637,9 +638,9 @@ struct AtechSync::Impl : public SyncListener {
     }
     json += F(",\"heap\":"); json += String(ESP.getFreeHeap());
     json += F(",\"minHeap\":"); json += String(ESP.getMinFreeHeap());
-    json += F(",\"link\":{\"kind\":\""); json += link ? link->name() : "none";
-    json += F("\",\"channel\":"); json += String(radio.channel);
-    json += '}';
+    char diag[256];
+    if (!link || !link->diagnostics(diag, sizeof diag)) strcpy(diag, "{}");
+    json += F(",\"link\":"); json += diag;
     json += F(",\"state\":{");
     const SyncStore &store = engine.store();
     for (size_t i = 0; i < store.count(); ++i) {
@@ -933,9 +934,11 @@ bool AtechSync::begin(const AtechSyncConfig &config) {
   }
   impl.link = config.link;
   if (!impl.link) {
-    impl.ownedLink = new EspNowLink(config.lan);
+    if (config.transport && strcmp(config.transport, "wifi") == 0) impl.ownedLink = new WifiLink(config.lan, config.otaBusy);
+    else impl.ownedLink = new EspNowLink(config.lan);
     impl.link = impl.ownedLink;
   }
+  Serial.printf("[sync] link %s%s%s\n", impl.link->name(), config.transportMarker ? " " : "", config.transportMarker ? config.transportMarker : "");
   impl.session.attach(*impl.sealer, *impl.link);
   impl.session.setClock(clockMillis);
   if (!impl.link->begin(impl.session, millis())) { impl.error = F("Could not start the sync link"); return false; }
