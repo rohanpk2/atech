@@ -5,7 +5,7 @@
 // `ant auth login` profile; nothing is hardcoded here.
 const Anthropic = require('@anthropic-ai/sdk');
 const {zodOutputFormat} = require('@anthropic-ai/sdk/helpers/zod');
-const {GENERATION_SCHEMA} = require('../llm-common');
+const {GENERATION_SCHEMA, PLAN_SCHEMA} = require('../llm-common');
 
 // A provider failure described for the person running the builder: what went
 // wrong, which setting to check, and whether retrying can help. The message
@@ -94,10 +94,8 @@ function createAnthropicProvider({model, client, createClient = () => new Anthro
     if (!api) api = createClient();
     return api;
   };
-  return {
-    name: 'anthropic',
-    model,
-    async generate({system, messages}) {
+  // One structured call; generate() and plan() differ only in their schema.
+  async function structured(schema, {system, messages}) {
       let current;
       try { current = getClient(); } catch (error) { throw describeProviderError(error, {model}); }
       // Server-side refusal fallbacks are a beta on the beta messages surface;
@@ -109,7 +107,7 @@ function createAnthropicProvider({model, client, createClient = () => new Anthro
         system,
         messages,
         thinking: {type: 'adaptive'},
-        output_config: {effort: 'high', format: zodOutputFormat(GENERATION_SCHEMA)},
+        output_config: {effort: 'high', format: zodOutputFormat(schema)},
       };
       if (surface === current.beta?.messages) {
         params.betas = ['server-side-fallback-2026-07-01'];
@@ -122,8 +120,13 @@ function createAnthropicProvider({model, client, createClient = () => new Anthro
         const reason = response.stop_reason === 'max_tokens' ? ' (max_tokens reached)' : '';
         throw new Error(`The model returned no parsable output${reason}`);
       }
-      return {...GENERATION_SCHEMA.parse(response.parsed_output), usage: response.usage, model: response.model};
-    },
+      return {...schema.parse(response.parsed_output), usage: response.usage, model: response.model};
+  }
+  return {
+    name: 'anthropic',
+    model,
+    generate(args) { return structured(GENERATION_SCHEMA, args); },
+    plan(args) { return structured(PLAN_SCHEMA, args); },
   };
 }
 

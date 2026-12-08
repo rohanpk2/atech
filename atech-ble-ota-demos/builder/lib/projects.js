@@ -10,6 +10,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const {loadConfig} = require('./config');
 const {ROLE_PATTERN, LIMITS, normalizeContract, validateContract, crossBoardReport} = require('./contracts');
+const {validateManifest} = require('./planner');
 const {DEVICE_ID} = require('./devices');
 
 const MAX_NAME = 80;
@@ -206,6 +207,26 @@ class ProjectStore {
     project.revisions.push(revision);
     this.persist(project);
     return {revision: clone(revision), builds: {...revision.builds}, done: Promise.all(runs)};
+  }
+
+  // A planner manifest (planner.js) becomes a project (roles, contract, the plan itself for the
+  // topology view) and its first revision, built at once with the per-board prompts.
+  createFromManifest(manifest, {ownerId = null, prompt, model = null} = {}) {
+    const check = validateManifest(manifest, {config: this.config});
+    if (!check.ok) throw new Error(`The plan cannot be built: ${check.errors.map(e => `${e.rule}: ${e.message}`).join('; ')}`);
+    const created = this.create({
+      name: manifest.name, ownerId,
+      roles: manifest.boards.map(b => ({role: b.role, demo: b.demo, description: b.description})),
+      contract: manifest.contract,
+    });
+    const project = this.lookup(created.id);
+    project.plan = {prompt: String(prompt ?? '').trim(), manifest: clone(manifest), model, plannedAt: new Date().toISOString()};
+    this.persist(project);
+    const {revision, builds, done} = this.createRevision(project.id, {
+      prompt: String(prompt ?? '').trim() || manifest.summary,
+      roles: manifest.boards.map(b => ({role: b.role, prompt: b.prompt})),
+    });
+    return {project: publicProject(project), revision, builds, done};
   }
 
   // Creates the jobs of a revision (none runs yet); throws before any job runs when one cannot be created.

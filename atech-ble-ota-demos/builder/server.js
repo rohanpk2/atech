@@ -12,6 +12,7 @@ const {loadConfig, loadDotEnv} = require('./lib/config');
 const gpio = require('./lib/gpio-policy');
 const {JobStore} = require('./lib/jobs');
 const {ProjectStore} = require('./lib/projects');
+const {planProject} = require('./lib/planner');
 const {DeviceRegistry} = require('./lib/devices');
 const {DeploymentStore} = require('./lib/lan-ota');
 const {CloudDeviceService} = require('./lib/cloud-devices');
@@ -397,6 +398,26 @@ function createServer({config, jobs, devices = null, deployments = null, cloud =
     try {
       sendJson(res, 201, projects.create({name: body.name, roles: body.roles, contract: body.contract ?? null, ownerId: principalOf(req, config)}));
     } catch (error) { sendJson(res, 400, {error: error.message}); }
+  });
+
+  // One prompt to a planned project: dryRun answers the manifest only; otherwise the project and its
+  // first revision are created and every role's build starts.
+  route('POST', /^\/api\/projects\/plan$/, async (req, res) => {
+    const body = await readJson(req);
+    const prompt = String(body.prompt || '').trim();
+    if (!prompt) { sendJson(res, 400, {error: 'A prompt is required'}); return; }
+    let planned;
+    try { planned = await planProject({prompt, provider: jobs.provider, config}); }
+    catch (error) { sendJson(res, 502, {error: redactSecrets(error.message)}); return; }
+    if (!planned.ok) {
+      sendJson(res, 400, {error: `The plan cannot be built: ${planned.errors.map(e => e.message).join('; ')}`, errors: planned.errors, manifest: planned.manifest});
+      return;
+    }
+    if (body.dryRun === true || body.dryRun === '1') { sendJson(res, 200, {manifest: planned.manifest, model: planned.model}); return; }
+    try {
+      const {project, revision, builds} = projects.createFromManifest(planned.manifest, {ownerId: principalOf(req, config), prompt, model: planned.model});
+      sendJson(res, 202, {project, rev: revision.rev, builds, manifest: planned.manifest});
+    } catch (error) { sendJson(res, 400, {error: redactSecrets(error.message)}); }
   });
 
   route('GET', /^\/api\/projects\/([0-9a-f]+)$/, async (req, res, [id]) => {

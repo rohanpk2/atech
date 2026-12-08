@@ -23,10 +23,12 @@ function syntheticFirmware(markers, size = 4096) {
 const GOOD_CODE = '#include <AtechApp.h>\nvoid appSetup() {}\nvoid appLoop() { led.set(0, 0, 40); delay(100); led.off(); delay(100); }\n';
 const BAD_PIN_CODE = GOOD_CODE.replace('void appSetup() {}', 'void appSetup() { pinMode(45, OUTPUT); }');
 
-function fakeProvider(responses) {
+// responses: generate() answers in order; plans: plan() answers in order (manifests or Errors).
+function fakeProvider(responses, {plans = []} = {}) {
   const calls = [];
+  const planCalls = [];
   return {
-    name: 'fake', model: 'fake-model', calls,
+    name: 'fake', model: 'fake-model', calls, planCalls,
     async generate({system, messages}) {
       calls.push({system, messages});
       const next = responses.shift();
@@ -34,8 +36,29 @@ function fakeProvider(responses) {
       if (next instanceof Error) throw next;
       return next;
     },
+    async plan({system, messages}) {
+      planCalls.push({system, messages});
+      const next = plans.shift();
+      if (!next) throw new Error('fake provider has no more plans');
+      if (next instanceof Error) throw next;
+      return {...JSON.parse(JSON.stringify(next)), usage: {input_tokens: 1, output_tokens: 1}, model: 'fake-model'};
+    },
   };
 }
+
+// The planner's doorbell manifest: a button board and a light board over ESP-NOW.
+const DOORBELL_MANIFEST = {
+  name: 'Doorbell', summary: 'A button board rings a light board over ESP-NOW.', connection: 'esp-now',
+  boards: [
+    {role: 'left', demo: 1, description: 'the button board', hardware: ['boot-button', 'onboard-led'],
+     prompt: 'When BOOT is pressed, emit button.pressed and toggle demo.power.'},
+    {role: 'right', demo: 1, description: 'the light board', hardware: ['onboard-led'],
+     prompt: 'Show demo.power on the LED and blink once on button.pressed.'},
+  ],
+  contract: {keys: [{key: 'demo.power', type: 'bool', description: 'the light', writers: ['left'], readers: ['right']}],
+             events: [{name: 'button.pressed', description: 'a short press', from: ['left'], to: ['right']}]},
+  unsupported: [],
+};
 
 // compileResults: array of {ok, diagnostics?, withBuildMarker?} consumed per call.
 function fakeWorkspace(compileResults) {
@@ -100,4 +123,19 @@ void appSetup() { atech::sync::onChange(onChange); atech::sync::onEvent(onEvent)
 void appLoop() { bool on = atech::sync::getBool("demo.power", false); int n = atech::sync::getInt("count.total", 0); (void)on; (void)n; atech::sync::wait(100); }
 `;
 
-module.exports = {tempConfig, syntheticFirmware, GOOD_CODE, BAD_PIN_CODE, fakeProvider, fakeWorkspace, PROJECT_CONTRACT, LEFT_ROLE_CODE, RIGHT_ROLE_CODE};
+// Applications that honour the doorbell manifest's contract (demo.power written by left, read by right;
+// button.pressed from left to right).
+const DOORBELL_LEFT_CODE = `#include <AtechApp.h>
+static void onEvent(const atech::sync::Event &event) { if (strcmp(event.name, "button.pressed") == 0 && !event.remote) atech::sync::setBool("demo.power", !atech::sync::getBool("demo.power", false)); }
+void appSetup() { atech::sync::onEvent(onEvent); }
+void appLoop() { atech::sync::emit("button.pressed"); atech::sync::wait(500); }
+`;
+const DOORBELL_RIGHT_CODE = `#include <AtechApp.h>
+static void onChange(const atech::sync::StateChange &c) { if (strcmp(c.key, "demo.power") == 0) led.set(0, 40, 0); }
+static void onEvent(const atech::sync::Event &event) { if (strcmp(event.name, "button.pressed") == 0) led.set(40, 40, 40); }
+void appSetup() { atech::sync::onChange(onChange); atech::sync::onEvent(onEvent); }
+void appLoop() { if (atech::sync::getBool("demo.power", false)) led.set(0, 40, 0); else led.off(); atech::sync::wait(200); }
+`;
+
+module.exports = {tempConfig, syntheticFirmware, GOOD_CODE, BAD_PIN_CODE, fakeProvider, fakeWorkspace, PROJECT_CONTRACT, LEFT_ROLE_CODE, RIGHT_ROLE_CODE,
+                  DOORBELL_MANIFEST, DOORBELL_LEFT_CODE, DOORBELL_RIGHT_CODE};
