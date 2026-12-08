@@ -59,6 +59,7 @@ DEFAULT_OPTIONS = {
     "poll_s": 0.1,               # between `sync get` polls while waiting for a value
     "skip_reboot": False,
     "profile": "any",            # offline: both boards must report wifi false; wifi: both true; any: recorded only
+    "link": "any",               # espnow|wifi|ble: both boards must report that link kind; any: recorded only
     "ota_job": None,             # a ready build id: adds the ota-coexistence step through backend_client
     "backend_client": None,      # an object with deploy(job_id, device_id) -> dict (BackendClient)
     "device_a": None,            # board A's id for the OTA step (default: what A reports)
@@ -351,6 +352,23 @@ def step_network_profile(a, b, ctx, opt):
     return "any: wifi A %s, B %s (recorded, not judged)" % (str(wifi["A"]).lower(), str(wifi["B"]).lower())
 
 
+def step_link_kind(a, b, ctx, opt):
+    """espnow|wifi|ble: both boards must run that link (`sync status` link.kind, the image's ATECH-TRANSPORT);
+    any: the kinds are recorded. A run that proves a transport must prove the images actually use it."""
+    wanted = opt.get("link") or "any"
+    kinds = {}
+    for board in (a, b):
+        kinds[board.name] = str((status_of(board, opt).get("link") or {}).get("kind") or "unknown")
+    ctx["link"] = {"requested": wanted, "kind": kinds}
+    if wanted == "any":
+        return "any: link A %s, B %s (recorded, not judged)" % (kinds["A"], kinds["B"])
+    wrong = [name for name in ("A", "B") if kinds[name] != wanted]
+    if wrong:
+        raise StepFailed("link %s, but %s report %s; flash images built for the %s transport"
+                         % (wanted, " and ".join(wrong), ", ".join(sorted({kinds[n] for n in wrong})), wanted))
+    return "%s: both boards run the %s link" % (wanted, wanted)
+
+
 def step_unpair_both(a, b, ctx, opt):
     for board in (a, b):
         board.write_line("sync unpair")
@@ -616,6 +634,7 @@ def step_reboot_b(a, b, ctx, opt):
 STEPS = [
     ("banner", step_banner),
     ("network-profile", step_network_profile),
+    ("link-kind", step_link_kind),
     ("unpair-both", step_unpair_both),
     ("code-on-A", step_code_on_a),
     ("pair-on-B", step_pair_on_b),
@@ -673,6 +692,7 @@ def run_steps(a, b, options=None):
     report["boards"] = ctx.get("boards", {"A": a.board_id, "B": b.board_id})
     report["firmware"] = ctx.get("firmware", {})
     report["profile"] = ctx.get("profile")
+    report["link"] = ctx.get("link")
     report["ota"] = ctx.get("ota")
     report["bench"] = ctx.get("bench") if opt.get("bench") else None
     report["code"] = ctx.get("code")
@@ -703,6 +723,8 @@ def render_markdown(report):
     if report.get("profile"):
         lines.append("Network profile: requested `%s`; wifi A %s, B %s." % (report["profile"].get("requested"), report["profile"]["wifi"].get("A"),
                                                                             report["profile"]["wifi"].get("B")))
+    if report.get("link"):
+        lines.append("Link: requested `%s`; kind A %s, B %s." % (report["link"].get("requested"), report["link"]["kind"].get("A"), report["link"]["kind"].get("B")))
     if report.get("bench"):
         bench = report["bench"]
         parts = []
@@ -823,6 +845,8 @@ def main(argv=None, port_finder=find_ports, board_factory=None, flasher=None, ba
     parser.add_argument("--list", action="store_true", help="print the serial ports that look like boards and exit")
     parser.add_argument("--profile", choices=("offline", "wifi", "any"), default="any",
                         help="offline: both boards must report wifi false; wifi: both true; any: record only")
+    parser.add_argument("--link", choices=("espnow", "wifi", "ble", "any"), default="any",
+                        help="the link both boards must report in `sync status` (link.kind: the image's transport); any records it")
     parser.add_argument("--flash-bin", default="", help="two application images, A then B, comma separated: written to the app slot at %s over USB first" % APP_SLOT_OFFSET)
     parser.add_argument("--ota-build", default="", help="a ready build id: adds the ota-coexistence step (the backend deploys it to A while paired)")
     parser.add_argument("--backend", default="", help="the builder backend for --ota-build, e.g. http://localhost:3000")
@@ -883,7 +907,7 @@ def main(argv=None, port_finder=find_ports, board_factory=None, flasher=None, ba
     try:
         if factory is SerialBoard:
             time.sleep(1.0)   # let the consoles settle
-        report = run_steps(boards[0], boards[1], options={"skip_reboot": skip_reboot, "settle_s": args.settle, "profile": args.profile,
+        report = run_steps(boards[0], boards[1], options={"skip_reboot": skip_reboot, "settle_s": args.settle, "profile": args.profile, "link": args.link,
                                                           "ota_job": args.ota_build or None, "backend_client": client, "device_a": args.device_a or None,
                                                           "bench": args.bench, "bench_sets": args.bench_sets, "bench_pings": args.bench_pings, "bench_resets": args.bench_resets})
     finally:

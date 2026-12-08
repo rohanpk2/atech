@@ -47,6 +47,7 @@ class ScriptedPair:
         return json.dumps({
             "sync": 1, "id": board.board_id, "channel": 1, "wifi": self.wifi[board], "radio": True, "paused": self.paused[board],
             "fw": "scripted demo1 build test-%s" % board.name, "heap": self.heap[board][0], "minHeap": self.heap[board][1],
+            "link": {"kind": "ble", "connections": 1 if self.paired else 0, "mtu": 247} if "ble-link" in self.quirks else {"kind": "espnow", "channel": 1},
             "paired": self.paired, "connected": self.paired,
             "peer": self.peer[board].board_id if self.paired else "", "state": {k: {"v": v} for k, v in self.state[board].items()},
             "queued": 0, "stats": dict(self.stats),
@@ -156,12 +157,12 @@ class HarnessTest(unittest.TestCase):
         self.assertEqual(report["kind"], "hardware")
         self.assertEqual(report["boards"], {"A": ID_A, "B": ID_B})
         names = [s["name"] for s in report["steps"]]
-        self.assertEqual(names, ["banner", "network-profile", "unpair-both", "code-on-A", "pair-on-B", "status-paired", "set-from-A",
+        self.assertEqual(names, ["banner", "network-profile", "link-kind", "unpair-both", "code-on-A", "pair-on-B", "status-paired", "set-from-A",
                                  "toggle-from-B", "rapid-10-toggles", "counters-clean", "reboot-B"])
         failed = [s for s in report["steps"] if not s["ok"]]
         self.assertEqual(failed, [], failed)
         self.assertEqual(report["failed"], 0)
-        self.assertEqual(report["passed"], 11)
+        self.assertEqual(report["passed"], 12)
         self.assertEqual(report["firmware"], {"A": "scripted demo1 build test-A", "B": "scripted demo1 build test-B"})
         self.assertEqual(report["profile"], {"requested": "any", "wifi": {"A": False, "B": False}})
         self.assertIsNone(report["ota"])
@@ -171,10 +172,10 @@ class HarnessTest(unittest.TestCase):
         self.assertIn("latencyMs", set_step)
         self.assertTrue(all(isinstance(s["ms"], (int, float)) for s in report["steps"]))
 
-    def test_skip_reboot_leaves_ten_steps(self):
+    def test_skip_reboot_leaves_eleven_steps(self):
         pair = ScriptedPair()
         report = h.run_steps(pair.a, pair.b, options=dict(FAST, skip_reboot=True))
-        self.assertEqual(len(report["steps"]), 10)
+        self.assertEqual(len(report["steps"]), 11)
         self.assertEqual(report["failed"], 0)
 
     def test_pairing_failure_skips_the_later_steps(self):
@@ -187,7 +188,7 @@ class HarnessTest(unittest.TestCase):
         self.assertEqual(by_name["set-from-A"]["detail"], "skipped: pair-on-B failed")
         self.assertEqual(report["failed"], 1)
         self.assertEqual(report["skipped"], 6)
-        self.assertEqual(report["passed"], 4)
+        self.assertEqual(report["passed"], 5)   # banner, network-profile, link-kind, unpair-both, code-on-A
 
     def test_a_silent_peer_fails_the_latency_step_with_the_timeout_in_the_detail(self):
         pair = ScriptedPair(quirks={"silent-peer"})
@@ -242,6 +243,28 @@ class HarnessTest(unittest.TestCase):
 class ProfileTest(unittest.TestCase):
     def step(self, report):
         return next(s for s in report["steps"] if s["name"] == "network-profile")
+
+    def test_link_ble_passes_when_both_boards_report_the_ble_link(self):
+        pair = ScriptedPair(quirks={"ble-link"})
+        report = h.run_steps(pair.a, pair.b, options=dict(FAST, link="ble"))
+        self.assertEqual(report["failed"], 0, [s for s in report["steps"] if not s["ok"]])
+        self.assertEqual(report["link"], {"requested": "ble", "kind": {"A": "ble", "B": "ble"}})
+        self.assertIn("link-kind", [s["name"] for s in report["steps"]])
+        self.assertIn("Link: requested `ble`; kind A ble, B ble.", h.render_markdown(report))
+
+    def test_link_ble_fails_naming_the_boards_on_another_kind(self):
+        pair = ScriptedPair()
+        report = h.run_steps(pair.a, pair.b, options=dict(FAST, link="ble"))
+        step = next(s for s in report["steps"] if s["name"] == "link-kind")
+        self.assertFalse(step["ok"])
+        self.assertIn("A and B report espnow", step["detail"])
+        self.assertTrue(all(s["skipped"] for s in report["steps"] if s["name"] not in ("banner", "network-profile", "link-kind")), "the later steps are skipped")
+
+    def test_link_any_records_the_kinds_without_judging(self):
+        pair = ScriptedPair()
+        report = h.run_steps(pair.a, pair.b, options=FAST)
+        self.assertEqual(report["link"], {"requested": "any", "kind": {"A": "espnow", "B": "espnow"}})
+        self.assertEqual(report["failed"], 0)
 
     def test_offline_profile_passes_when_neither_board_is_on_wifi(self):
         pair = ScriptedPair()
@@ -417,6 +440,18 @@ class BenchmarkTest(unittest.TestCase):
                 report = json.load(f)
         self.assertEqual(report["bench"]["delivery"]["sent"], 10)
         self.assertEqual(report["bench"]["latency"]["samples"], 3)
+
+
+    def test_main_passes_the_link_option(self):
+        made = []
+        with tempfile.TemporaryDirectory() as tmp:
+            code = h.main(["--ports", "/dev/cu.usbserial-1,/dev/cu.usbserial-2", "--report-dir", tmp, "--settle", "0", "--link", "ble"],
+                          board_factory=scripted_factory(made), boot_wait_s=0)
+            self.assertEqual(code, 1, "the scripted pair runs ESP-NOW, so a run that must prove Bluetooth fails")
+            run = os.listdir(tmp)[0]
+            with open(os.path.join(tmp, run, "report.json")) as f:
+                report = json.load(f)
+        self.assertEqual(report["link"], {"requested": "ble", "kind": {"A": "espnow", "B": "espnow"}})
 
 
 class FlashBinTest(unittest.TestCase):

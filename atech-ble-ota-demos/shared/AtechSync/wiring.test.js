@@ -213,6 +213,25 @@ for (const [name, main] of Object.entries(mains)) {
   assert.ok(main.includes('syncConfig.bleAdvertisedService ='), `${name} main.cpp hands its advertised service to the sync module`);
 }
 
+// ---- the SDK: README and the three example applications (V5) ----
+const readme = read('README.md');
+for (const needle of ['SyncLink', 'EspNowLink', 'WifiLink', 'EspBleLink', 'ESP-NOW', 'Wi-Fi LAN', 'Bluetooth LE', 'examples/EspNowPair', 'examples/WifiLanPair', 'examples/BlePair', 'HARDWARE_ACCEPTANCE.md']) {
+  assert.ok(readme.includes(needle), `shared/AtechSync/README.md must mention ${needle}`);
+}
+for (const [name, transport, extra] of [['EspNowPair', 'espnow', 'EspNowLink'], ['WifiLanPair', 'wifi', 'AtechWifiLan'], ['BlePair', 'ble', 'syncConfig.server = server']]) {
+  const main = read(`examples/${name}/src/main.cpp`);
+  const app = read(`examples/${name}/src/app.cpp`);
+  const ini = read(`examples/${name}/platformio.ini`);
+  assert.ok(main.includes('#include <AtechSync.h>'), `${name} includes AtechSync`);
+  assert.ok(main.includes(`syncConfig.transport = "${transport}";`), `${name} selects the ${transport} link`);
+  assert.ok(main.includes(extra), `${name} mentions ${extra}`);
+  assert.ok(main.includes('"op=toggle&key=example.power"'), `${name} toggles the shared value from BOOT`);
+  assert.ok(app.includes('atech::sync::onChange(') && app.includes('"example.power"') && app.includes('atech::sync::wait('), `${name} app.cpp drives the LED through the application API`);
+  assert.doesNotMatch(app, /#include\s+["<](?!AtechApp\.h)/, `${name} app.cpp includes only AtechApp.h, like a generated application`);
+  assert.doesNotMatch(main + app, /ATECH_PROJECT_KEY|groupKey/, `${name} carries no project key`);
+  assert.ok(ini.includes('lib_extra_dirs = ../../..') && ini.includes('esp32-s3-devkitc-1'), `${name} builds against the shared tree on the S3 board`);
+}
+
 // ---- project membership and discovery (2026-12-08) ----
 // A role image carries its project as build constants; the wrapper turns them into a ProjectMembership,
 // runs discovery under the engine lock, forgets the peers of a previous project at boot, and reports
