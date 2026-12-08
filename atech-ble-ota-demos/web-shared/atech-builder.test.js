@@ -35,7 +35,7 @@ const KNOWN_IDS = new Set(['aiPrompt', 'aiBuild', 'aiStatus', 'aiBadge', 'aiSumm
   'projectsPanel', 'projectBadge', 'projectPrompt', 'projectPlan', 'projectPreview', 'projectPreviewName', 'projectPreviewBoards',
   'projectPreviewContract', 'projectCreate', 'projectStatus', 'projectProgress', 'projectProgressBar', 'projectRoles', 'projectAssignHint',
   'projectFlash', 'projectRetry', 'projectDeployStatus', 'projectDeployPhases', 'projectConnectivity', 'projectVerification', 'projectDiagnostics',
-  'projectDiagLog', 'projectList']);
+  'projectDiagLog', 'projectList', 'projectApplication']);
 const referenced = [...source.matchAll(/\$\('([^']+)'\)/g)].map(match => match[1]);
 assert.ok(referenced.length > 10, 'module must address the builder card by element id');
 assert.deepEqual(referenced.filter(id => !KNOWN_IDS.has(id)), [], 'every referenced id must be documented');

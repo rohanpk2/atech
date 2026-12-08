@@ -240,3 +240,13 @@ test('parseSyncReport passes the project a board reports through, and leaves it 
   assert.equal(parseSyncReport(JSON.stringify({paired: false})).project, null);
   assert.equal(parseSyncReport(JSON.stringify({paired: false, project: 'garbage'})).project, null);
 });
+
+test('parseSyncReport passes the last event and the link through, and nulls when absent', () => {
+  const full = parseSyncReport(JSON.stringify({paired: true, connected: true, peer: 'ATECH-A1B2C3D4E5F7', state: {},
+                                               lastEvent: {name: 'button.pressed', payload: 'verify-1', from: 'ATECH-A1B2C3D4E5F7', agoMs: 120}, link: {kind: 'wifi'}}));
+  assert.deepEqual(full.lastEvent, {name: 'button.pressed', payload: 'verify-1', from: 'ATECH-A1B2C3D4E5F7', agoMs: 120});
+  assert.deepEqual(full.link, {kind: 'wifi'});
+  const bare = parseSyncReport(JSON.stringify({paired: false, connected: false, peer: '', state: {}}));
+  assert.equal(bare.lastEvent, null);
+  assert.equal(bare.link, null);
+});

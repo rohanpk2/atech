@@ -68,8 +68,18 @@ const VERIFIED = {
     [A]: {role: 'left', ok: true, paired: true, connected: true, peer: B, peerRole: 'right', rev: 1, error: null},
     [B]: {role: 'right', ok: true, paired: true, connected: true, peer: A, peerRole: 'left', rev: 1, error: null},
   }},
-  propagation: {ok: true, skipped: false, key: 'demo.power', from: 'left', to: 'right', ms: 140, value: 'true', error: null},
+  application: {ok: true, error: null,
+                propagation: {ok: true, skipped: false, key: 'demo.power', from: 'left', to: 'right', ms: 140, value: 'true', error: null},
+                events: {ok: true, skipped: false, name: 'button.pressed', from: 'left', to: 'right', ms: 90, payload: 'verify-1', error: null}},
   assistedPairing: false, verifiedAt: '2026-12-08T00:00:10Z',
+};
+const APPLICATION_FAILED = {
+  connectivity: VERIFIED.connectivity,
+  application: {ok: false, error: 'ATECH-A1B2C3D4E5F7 did not report event button.pressed from left within 15000 ms',
+                propagation: {ok: true, skipped: true, reason: 'no key', key: null, from: null, to: null, ms: null, error: null},
+                events: {ok: false, skipped: false, name: 'button.pressed', from: 'left', to: 'right', ms: 15000, payload: 'verify-2',
+                         error: 'ATECH-A1B2C3D4E5F7 did not report event button.pressed from left within 15000 ms'}},
+  assistedPairing: true, verifiedAt: '2026-12-08T00:00:20Z',
 };
 
 function groupView(state, [left, right], extra = {}) {
@@ -200,8 +210,11 @@ for (const demo of [1, 2]) {
     assert.match(doc.getElementById('projectDeployStatus').textContent, /verified/i);
     assert.equal(doc.getElementById('projectConnectivity').hidden, false);
     assert.match(doc.getElementById('projectConnectivity').textContent, /left[\s\S]*Connected[\s\S]*right[\s\S]*Connected/);
-    assert.match(doc.getElementById('projectVerification').textContent, /demo\.power[\s\S]*left[\s\S]*right[\s\S]*140 ms/);
+    assert.match(doc.getElementById('projectApplication').textContent, /Application verified[\s\S]*demo\.power[\s\S]*left[\s\S]*right[\s\S]*140 ms/);
+    assert.match(doc.getElementById('projectApplication').textContent, /button\.pressed[\s\S]*90 ms/);
+    assert.equal(doc.getElementById('projectApplication').className, 'state success');
     assert.match(doc.getElementById('projectVerification').textContent, /found each other/);
+    assert.doesNotMatch(doc.getElementById('projectVerification').textContent, /demo\.power/, 'connectivity and application are reported apart');
     assert.equal(doc.getElementById('projectBadge').textContent, 'Verified');
     assert.equal(doc.getElementById('projectRetry').hidden, true);
     const polls = calls.filter(c => c.url === '/api/group-deployments/g1').length;
@@ -249,6 +262,34 @@ test('an existing project is listed and selectable; a failed group shows diagnos
   assert.ok(calls.some(c => c.url === '/api/group-deployments/g1/retry' && c.method === 'POST'));
   assert.equal(doc.getElementById('projectBadge').textContent, 'Verified');
   assert.equal(doc.getElementById('projectRetry').hidden, true);
+  assert.deepEqual(errors, [], errors.join(' | '));
+});
+
+test('a failed application check is shown apart from a healthy connection', async () => {
+  const calls = [];
+  const assigned = project(1, {assignments: {left: A, right: B}});
+  const routes = {
+    '/api/devices': DEVICES(1),
+    '/api/projects': [assigned],
+    '/api/projects/p1': assigned,
+    '/api/projects/p1/revisions/1': revisionView(1, 'ready', 'ready', {assignments: {left: A, right: B}}),
+    '/api/projects/p1/revisions/1/deploy': {status: 202, body: {id: 'g1', group: groupView('queued', ['queued', 'queued'])}},
+    '/api/group-deployments/g1': groupView('failed', ['succeeded', 'succeeded'], {verification: APPLICATION_FAILED, failure: 'application',
+                                                                                 error: 'Deployed and connected, but the application check failed: event not seen'}),
+    '/api/group-deployments': [],
+  };
+  const {doc, errors} = await bootDashboard(1, {routes, calls});
+  doc.getElementById('projectList').querySelector('button').click();
+  await wait(100);
+  doc.getElementById('projectFlash').click();
+  await wait(150);
+  assert.equal(doc.getElementById('projectBadge').textContent, 'Failed');
+  assert.match(doc.getElementById('projectConnectivity').textContent, /left: Connected[\s\S]*right: Connected/, 'the boards talk');
+  assert.match(doc.getElementById('projectApplication').textContent, /Application check failed[\s\S]*button\.pressed/);
+  assert.equal(doc.getElementById('projectApplication').className, 'state error');
+  assert.match(doc.getElementById('projectVerification').textContent, /dashboard relay/);
+  assert.match(doc.getElementById('projectDiagLog').textContent, /Events: .*button\.pressed/);
+  assert.equal(doc.getElementById('projectRetry').hidden, false);
   assert.deepEqual(errors, [], errors.join(' | '));
 });
 

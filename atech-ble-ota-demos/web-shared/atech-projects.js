@@ -448,6 +448,7 @@
       const diagLog = $('projectDiagLog');
       $('projectRetry').hidden = !(group && GROUP_RETRYABLE.includes(group.state));
       if (!group) {
+        $('projectApplication').hidden = true;
         status.hidden = true;
         phases.hidden = true;
         phases.replaceChildren();
@@ -479,6 +480,8 @@
         phases.append(chip);
       }
       const result = group.verification;
+      // Older stored groups carry propagation at the top level; newer ones report the application apart.
+      const application = result ? (result.application || (result.propagation ? {ok: result.propagation.ok || result.propagation.skipped, propagation: result.propagation, events: {skipped: true}, error: result.propagation.error} : null)) : null;
       const boards = result && result.connectivity && result.connectivity.boards ? result.connectivity.boards : null;
       connectivity.replaceChildren();
       if (boards && Object.keys(boards).length) {
@@ -488,18 +491,28 @@
           connectivity.append(el('span', `badge ${tone}`, `${step.role}: ${label}`));
         }
       } else connectivity.hidden = true;
+      const applicationNode = $('projectApplication');
       if (result) {
         const parts = [];
-        const propagation = result.propagation || {};
-        if (propagation.ok && !propagation.skipped) parts.push(`${propagation.key} travelled from ${propagation.from} to ${propagation.to} in ${propagation.ms} ms.`);
-        else if (propagation.skipped) parts.push(`No state check: ${propagation.reason || 'nothing to check'}.`);
-        else if (propagation.error) parts.push(`State did not propagate: ${propagation.error}`);
-        if (result.connectivity && result.connectivity.error) parts.push(`Pairing: ${result.connectivity.error}`);
+        if (result.connectivity && result.connectivity.error) parts.push(`Connectivity: ${result.connectivity.error}`);
         if (result.assistedPairing) parts.push('The boards were paired through the dashboard relay; they did not find each other on their own.');
         else if (result.connectivity && result.connectivity.ok) parts.push('The boards found each other through project discovery.');
         verification.hidden = parts.length === 0;
         verification.textContent = parts.join(' ');
       } else verification.hidden = true;
+      if (application) {
+        const parts = [];
+        const propagation = application.propagation || {};
+        const events = application.events || {};
+        if (propagation.ok && !propagation.skipped) parts.push(`${propagation.key} travelled from ${propagation.from} to ${propagation.to} in ${propagation.ms} ms.`);
+        else if (propagation.error) parts.push(`State did not propagate: ${propagation.error}`);
+        if (events.ok && !events.skipped) parts.push(`Event ${events.name} reached ${events.to} from ${events.from} in ${events.ms} ms.`);
+        else if (events.error) parts.push(`Event not seen: ${events.error}`);
+        if (propagation.skipped && events.skipped) parts.push('Nothing to check: the boards share no state and no event.');
+        applicationNode.hidden = false;
+        applicationNode.textContent = `Application ${application.ok ? 'verified' : 'check failed'}: ${parts.join(' ')}`;
+        applicationNode.className = `state ${application.ok ? 'success' : 'error'}`;
+      } else applicationNode.hidden = true;
       const lines = [];
       for (const step of group.steps) {
         const detail = step.error || step.lastError;
@@ -510,7 +523,8 @@
       if (group.error) lines.push(group.error);
       if (result && result.connectivity && result.connectivity.error) lines.push(`Connectivity: ${result.connectivity.error}`);
       if (result && result.connectivity && result.connectivity.assistError) lines.push(`Assisted pairing: ${result.connectivity.assistError}`);
-      if (result && result.propagation && result.propagation.error) lines.push(`Propagation: ${result.propagation.error}`);
+      if (application && application.propagation && application.propagation.error) lines.push(`Propagation: ${application.propagation.error}`);
+      if (application && application.events && application.events.error) lines.push(`Events: ${application.events.error}`);
       diagLog.replaceChildren();
       for (const line of lines) diagLog.append(el('div', '', line));
       diagnostics.hidden = lines.length === 0;

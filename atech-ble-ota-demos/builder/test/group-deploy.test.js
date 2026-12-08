@@ -31,11 +31,19 @@ test('a two-board project deploys role by role over the LAN, pairs the boards an
     assert.equal(done.verification.connectivity.boards[A].paired, true);
     assert.equal(done.verification.connectivity.boards[A].peer, B);
     assert.equal(done.verification.assistedPairing, true, 'simulated boards do not discover each other: the relay pairs them');
-    assert.equal(done.verification.propagation.ok, true, JSON.stringify(done.verification.propagation));
-    assert.equal(done.verification.propagation.key, 'demo.power');
-    assert.equal(done.verification.propagation.from, 'left');
-    assert.equal(done.verification.propagation.to, 'right');
-    assert.ok(done.verification.propagation.ms >= 0);
+    assert.equal(done.verification.connectivity.boards[A].project.rev, 1, 'each board reports the project it runs');
+    const application = done.verification.application;
+    assert.equal(application.ok, true, JSON.stringify(application));
+    assert.equal(application.propagation.ok, true, JSON.stringify(application.propagation));
+    assert.equal(application.propagation.key, 'demo.power');
+    assert.equal(application.propagation.from, 'left');
+    assert.equal(application.propagation.to, 'right');
+    assert.ok(application.propagation.ms >= 0);
+    assert.equal(application.events.ok, true, JSON.stringify(application.events));
+    assert.equal(application.events.name, 'button.pressed');
+    assert.equal(application.events.from, 'left');
+    assert.equal(application.events.to, 'right');
+    assert.equal(done.failure, null);
     assert.equal(f.devA.state.build, f.jobA.buildId, 'A runs the left build');
     assert.equal(f.devB.state.build, f.jobB.buildId, 'B runs the right build');
     const project = f.projects.get(f.project.id);
@@ -50,6 +58,68 @@ test('a two-board project deploys role by role over the LAN, pairs the boards an
     assert.ok(f.logs.length > 0, 'the orchestrator logged its run');
     assert.ok(f.logs.every(line => !line.includes(key)), 'no log line carries the group key');
     assert.ok(!JSON.stringify(done).includes(key), 'no group snapshot carries the group key');
+  } finally { await f.stop(); }
+});
+
+const EVENTS_ONLY = {keys: [], events: [{name: 'button.pressed', description: 'a short press', from: ['left'], to: ['right']}]};
+
+test('an events-only contract is verified through its event, and connectivity is reported apart from the application', async () => {
+  const f = await bootGroupFixture({contract: EVENTS_ONLY});
+  try {
+    const done = await f.groups.run(f.groups.create({projectId: f.project.id, rev: 1, ownerId: 'alice'}).id);
+    assert.equal(done.state, 'succeeded', JSON.stringify(done.verification));
+    assert.equal(done.verification.connectivity.ok, true);
+    assert.equal(done.verification.application.ok, true);
+    assert.equal(done.verification.application.propagation.skipped, true, 'no key to propagate');
+    assert.equal(done.verification.application.events.ok, true);
+    assert.equal(done.verification.application.events.name, 'button.pressed');
+    assert.ok(done.verification.application.events.ms >= 0);
+  } finally { await f.stop(); }
+});
+
+test('a receiver that never reports the event fails the application check while connectivity stays ok', async () => {
+  const f = await bootGroupFixture({contract: EVENTS_ONLY, syncB: {dropEvents: true}});
+  try {
+    const done = await f.groups.run(f.groups.create({projectId: f.project.id, rev: 1, ownerId: 'alice'}).id);
+    assert.equal(done.state, 'failed');
+    assert.equal(done.failure, 'application');
+    assert.equal(done.verification.connectivity.ok, true, 'the boards are paired and connected');
+    assert.equal(done.verification.application.ok, false);
+    assert.equal(done.verification.application.events.ok, false);
+    assert.match(done.verification.application.events.error, /button\.pressed/);
+    assert.match(done.error, /button\.pressed/);
+  } finally { await f.stop(); }
+});
+
+test('a board whose image carries no project is never assisted into the pairing and fails connectivity by name', async () => {
+  const f = await bootGroupFixture({imageProject: {right: null}, groupOptions: {discoveryWaitMs: 600}});
+  try {
+    const done = await f.groups.run(f.groups.create({projectId: f.project.id, rev: 1, ownerId: 'alice'}).id);
+    assert.equal(done.state, 'failed');
+    assert.equal(done.failure, 'connectivity');
+    assert.equal(done.verification.assistedPairing, false, 'a board outside the project is not paired by the relay');
+    assert.ok(!f.devA.state.events.some(line => /sync code/.test(line)), 'no pairing code was issued');
+    assert.match(done.verification.connectivity.error, new RegExp(`${B}.*no project`));
+    assert.equal(done.verification.connectivity.boards[B].project, null);
+  } finally { await f.stop(); }
+});
+
+test('a board running another revision of the project is named by the connectivity check', async () => {
+  const f = await bootGroupFixture({imageProject: {right: {id: null, rev: 2, role: 'right'}}, groupOptions: {discoveryWaitMs: 600}});
+  try {
+    const done = await f.groups.run(f.groups.create({projectId: f.project.id, rev: 1, ownerId: 'alice'}).id);
+    assert.equal(done.state, 'failed');
+    assert.equal(done.failure, 'connectivity');
+    assert.match(done.verification.connectivity.error, /runs revision 2, not 1/);
+    assert.equal(f.projects.get(f.project.id).active, null, 'incompatible revisions never become the active one');
+  } finally { await f.stop(); }
+});
+
+test('reassigning the other role after the build is refused with the rebuild message too', async () => {
+  const f = await bootGroupFixture();
+  try {
+    f.projects.assign(f.project.id, 'right', 'ATECH-000000000009');
+    assert.throws(() => f.groups.create({projectId: f.project.id, rev: 1, ownerId: 'alice'}), /built for ATECH-A1B2C3D4E5F7[^;]*; rebuild/);
   } finally { await f.stop(); }
 });
 
